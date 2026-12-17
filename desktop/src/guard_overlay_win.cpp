@@ -16,35 +16,6 @@ using Microsoft::WRL::ComPtr;
 
 namespace {
 
-constexpr UINT_PTR kTimerGuardAnimId = 5101;
-constexpr float kSpringResponse = 0.34f;
-constexpr float kSpringDamping  = 0.76f;
-constexpr float kFadeInDur      = 0.14f;
-constexpr float kExitDur        = 0.18f;
-
-float ease_out_cubic(float t) noexcept {
-    t = std::clamp(t, 0.0f, 1.0f);
-    const float u = 1.0f - t;
-    return 1.0f - u * u * u;
-}
-
-float ease_in_quad(float t) noexcept {
-    t = std::clamp(t, 0.0f, 1.0f);
-    return t * t;
-}
-
-bool sys_animations_on() noexcept {
-    BOOL en = TRUE;
-    if (SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, &en, 0)) return en != FALSE;
-    return true;
-}
-
-int64_t qpc_now() noexcept {
-    LARGE_INTEGER li{};
-    QueryPerformanceCounter(&li);
-    return li.QuadPart;
-}
-
 RECT visible_window_bounds(HWND target) {
     RECT rc{};
     if (target && IsWindow(target)) {
@@ -66,56 +37,27 @@ GuardOverlayWindow::~GuardOverlayWindow() {
 }
 
 bool GuardOverlayWindow::create(HINSTANCE hInstance, ID2D1Factory* d2d_factory, IDWriteFactory* dwrite, ActionCallback on_action) {
-    d2d_factory_ = d2d_factory;
     dwrite_ = dwrite;
     on_action_ = std::move(on_action);
 
-    LARGE_INTEGER freq{};
-    QueryPerformanceFrequency(&freq);
-    qpc_freq_ = std::max<int64_t>(1, freq.QuadPart);
+    // Wrapping formats: the reason line may take two lines
+    fmt_badge_ = make_overlay_text_format(dwrite_, 11.5f, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_CENTER, false);
+    fmt_title_ = make_overlay_text_format(dwrite_, 21.0f, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_LEADING, false);
+    fmt_body_ = make_overlay_text_format(dwrite_, 13.5f, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_LEADING, false);
+    fmt_btn_ = make_overlay_text_format(dwrite_, 13.0f, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_CENTER, false);
 
-    auto mk_fmt = [&](float sz, DWRITE_FONT_WEIGHT w, DWRITE_TEXT_ALIGNMENT a, ComPtr<IDWriteTextFormat>& out) {
-        dwrite_->CreateTextFormat(L"Segoe UI", nullptr, w, DWRITE_FONT_STYLE_NORMAL,
-                                  DWRITE_FONT_STRETCH_NORMAL, sz, L"en-us", &out);
-        if (out) {
-            out->SetTextAlignment(a);
-            out->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
-            out->SetWordWrapping(DWRITE_WORD_WRAPPING_WRAP);
-        }
-    };
-    mk_fmt(11.5f, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_CENTER, fmt_badge_);
-    mk_fmt(21.0f, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_LEADING, fmt_title_);
-    mk_fmt(13.5f, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_LEADING, fmt_body_);
-    mk_fmt(13.0f, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_CENTER, fmt_btn_);
-
-    WNDCLASSEXW wc{};
-    wc.cbSize = sizeof(wc);
-    wc.lpfnWndProc = &GuardOverlayWindow::wnd_proc;
-    wc.hInstance = hInstance;
-    wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
-    wc.lpszClassName = L"LucentGuardShieldWin";
-    RegisterClassExW(&wc);
-
-    hwnd_ = CreateWindowExW(
-        WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_LAYERED,
-        wc.lpszClassName, L"Lucent Guard",
-        WS_POPUP,
-        0, 0, 10, 10,
-        nullptr, nullptr, hInstance, this);
-    return hwnd_ != nullptr;
+    if (!create_window(hInstance, L"LucentGuardShieldWin", L"Lucent Guard", WS_EX_TOPMOST | WS_EX_TOOLWINDOW, 10, 10)) {
+        return false;
+    }
+    // Software target: the blurred backdrop bitmap is rebuilt per capture and drawn at full window size
+    return create_render_target(d2d_factory, D2D1_RENDER_TARGET_TYPE_SOFTWARE);
 }
 
 void GuardOverlayWindow::destroy() {
-    stop_anim_timer();
-    if (hwnd_) {
-        DestroyWindow(hwnd_);
-        hwnd_ = nullptr;
-    }
+    destroy_window();
     visible_ = false;
-    anim_state_ = AnimState::Hidden;
     blur_pixels_.clear();
 }
-
 void GuardOverlayWindow::capture_and_blur_rect(RECT screen_rc) {
     blur_pixels_.clear();
     blur_w_ = 0;
@@ -250,14 +192,7 @@ void GuardOverlayWindow::show_shield(const GuardShieldEvent& ev, bool immediate_
 
     current_ = ev;
     visible_ = true;
-    hovered_btn_ = -1;
-    pressed_btn_ = -1;
-    focused_btn_ = 0;
-    tracking_mouse_ = false;
-
-    btn_visible_[0] = true;
-    btn_visible_[1] = ev.appeal_enabled;
-    btn_visible_[2] = true;
+    buttons_.reset(/*focus=*/0); // "Return to Focus"
 
     RECT target_rc = visible_window_bounds(ev.blocked_hwnd);
     HMONITOR mon = (ev.blocked_hwnd && IsWindow(ev.blocked_hwnd))
@@ -276,9 +211,8 @@ void GuardOverlayWindow::show_shield(const GuardShieldEvent& ev, bool immediate_
     target_rc.right = std::min(target_rc.right, work_rc.right);
     target_rc.bottom = std::min(target_rc.bottom, work_rc.bottom);
 
-    dpi_ = static_cast<float>(GetDpiForWindow(hwnd_));
-    if (dpi_ < 72.0f) dpi_ = 96.0f;
-    const float sc = dpi_ / 96.0f;
+    refresh_dpi();
+    const float sc = dpi_scale();
 
     const int min_w_px = static_cast<int>(std::ceil((kCardW + 48.0f) * sc));
     const int min_h_px = static_cast<int>(std::ceil((kCardH + 48.0f) * sc));
@@ -303,99 +237,49 @@ void GuardOverlayWindow::show_shield(const GuardShieldEvent& ev, bool immediate_
     // Capture the exact blocked window pixels and apply 8x downscale + 4px Gaussian blur (~32px)!
     capture_and_blur_rect(target_rc);
 
+    pos_ = POINT{target_rc.left, target_rc.top};
     SetWindowPos(hwnd_, HWND_TOPMOST, target_rc.left, target_rc.top, w_px, h_px, SWP_SHOWWINDOW);
     SetForegroundWindow(hwnd_);
 
-    if (immediate_anim || !sys_animations_on()) {
-        stop_anim_timer();
-        anim_state_ = AnimState::Idle;
-        spring_pos_ = 1.0f;
-        spring_vel_ = 0.0f;
-        anim_elapsed_ = 1.0f;
-        paint_layered();
+    const bool animate = !immediate_anim && system_animations_enabled();
+    if (animate) {
+        anim_.begin_in();
     } else {
-        anim_state_ = AnimState::Entering;
-        spring_pos_ = 0.0f;
-        spring_vel_ = 0.0f;
-        anim_elapsed_ = 0.0f;
-        last_qpc_ = qpc_now();
-        paint_layered();
-        start_anim_timer();
+        stop_anim_timer();
+        anim_.snap_shown();
     }
+    paint_layered();
+    if (animate) start_anim_timer();
 }
 
 void GuardOverlayWindow::dismiss(bool immediate) {
     if (!visible_ || !hwnd_) return;
     visible_ = false;
-    if (immediate || !sys_animations_on()) {
+    if (GetCapture() == hwnd_) ReleaseCapture();
+    if (immediate || !system_animations_enabled()) {
         stop_anim_timer();
-        anim_state_ = AnimState::Hidden;
+        anim_.snap_hidden();
         ShowWindow(hwnd_, SW_HIDE);
         return;
     }
-    anim_state_ = AnimState::Exiting;
-    anim_elapsed_ = 0.0f;
-    last_qpc_ = qpc_now();
+    anim_.begin_out();
     start_anim_timer();
 }
 
-void GuardOverlayWindow::start_anim_timer() {
-    if (hwnd_ && !anim_timer_on_) {
-        SetTimer(hwnd_, kTimerGuardAnimId, 8, nullptr);
-        anim_timer_on_ = true;
-    }
-}
-
-void GuardOverlayWindow::stop_anim_timer() {
-    if (hwnd_ && anim_timer_on_) {
-        KillTimer(hwnd_, kTimerGuardAnimId);
-        anim_timer_on_ = false;
-    }
-}
-
 void GuardOverlayWindow::step_animation() {
-    const int64_t now = qpc_now();
-    const float dt = std::clamp(static_cast<float>(now - last_qpc_) / static_cast<float>(qpc_freq_), 0.001f, 0.04f);
-    last_qpc_ = now;
-    anim_elapsed_ += dt;
-
-    if (anim_state_ == AnimState::Entering) {
-        const float omega = 2.0f * 3.14159265f / kSpringResponse;
-        const float acc = -(omega * omega) * (spring_pos_ - 1.0f) - 2.0f * kSpringDamping * omega * spring_vel_;
-        spring_vel_ += acc * dt;
-        spring_pos_ += spring_vel_ * dt;
-
-        if (std::abs(spring_pos_ - 1.0f) < 0.0015f && std::abs(spring_vel_) < 0.015f && anim_elapsed_ >= kFadeInDur) {
-            spring_pos_ = 1.0f;
-            spring_vel_ = 0.0f;
-            anim_state_ = AnimState::Idle;
-            stop_anim_timer();
-        }
-        paint_layered();
-    } else if (anim_state_ == AnimState::Exiting) {
-        if (anim_elapsed_ >= kExitDur) {
-            stop_anim_timer();
-            anim_state_ = AnimState::Hidden;
-            ShowWindow(hwnd_, SW_HIDE);
-            return;
-        }
-        paint_layered();
-    } else {
+    if (anim_.phase() == OverlayAnimator::Phase::Idle) {
         stop_anim_timer();
+        return;
     }
-}
-
-bool GuardOverlayWindow::pt_in_rect(float x, float y, D2D1_RECT_F r) noexcept {
-    return x >= r.left && x <= r.right && y >= r.top && y <= r.bottom;
-}
-
-int GuardOverlayWindow::hit_test_button(float x_dip, float y_dip) const noexcept {
-    for (int i = 0; i < 3; ++i) {
-        if (btn_visible_[i] && pt_in_rect(x_dip, y_dip, btn_rects_[i])) return i;
+    const OverlayAnimator::Step st = anim_.step();
+    if (st == OverlayAnimator::Step::Hidden) {
+        stop_anim_timer();
+        ShowWindow(hwnd_, SW_HIDE);
+        return;
     }
-    return -1;
+    if (st == OverlayAnimator::Step::Shown) stop_anim_timer();
+    paint_layered();
 }
-
 void GuardOverlayWindow::invoke_action(GuardShieldAction act) {
     GuardShieldEvent ev = current_;
     dismiss();
@@ -403,74 +287,27 @@ void GuardOverlayWindow::invoke_action(GuardShieldAction act) {
 }
 
 void GuardOverlayWindow::paint_layered() {
-    if (!hwnd_ || !d2d_factory_) return;
-
-    float scale = 1.0f, offset_y = 0.0f, alpha = 1.0f;
-    if (anim_state_ == AnimState::Entering) {
-        const float p = spring_pos_;
+    // Entrance: spring scale-up and drop-in. Exit: shrink slightly and sink while fading.
+    float scale = 1.0f, offset_y = 0.0f;
+    if (anim_.phase() == OverlayAnimator::Phase::In) {
+        const float p = anim_.spring();
         scale = 0.90f + 0.10f * p;
         offset_y = -16.0f * (1.0f - p);
-        alpha = ease_out_cubic(anim_elapsed_ / kFadeInDur);
-    } else if (anim_state_ == AnimState::Exiting) {
-        const float t = ease_in_quad(anim_elapsed_ / kExitDur);
+    } else if (anim_.phase() == OverlayAnimator::Phase::Out) {
+        const float u = anim_.exit_progress();
+        const float t = u * u;
         scale = 1.0f - 0.06f * t;
         offset_y = 10.0f * t;
-        alpha = 1.0f - t;
     }
-    alpha = std::clamp(alpha, 0.0f, 1.0f);
 
-    const float sc = dpi_ / 96.0f;
+    const float sc = dpi_scale();
     const int w_px = std::max(1, static_cast<int>(std::round(overlay_w_dip_ * sc)));
     const int h_px = std::max(1, static_cast<int>(std::round(overlay_h_dip_ * sc)));
-
-    HDC screen_dc = GetDC(nullptr);
-    HDC mem_dc = CreateCompatibleDC(screen_dc);
-    BITMAPINFO bmi{};
-    bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
-    bmi.bmiHeader.biWidth = w_px;
-    bmi.bmiHeader.biHeight = -h_px;
-    bmi.bmiHeader.biPlanes = 1;
-    bmi.bmiHeader.biBitCount = 32;
-    bmi.bmiHeader.biCompression = BI_RGB;
-
-    void* bits = nullptr;
-    HBITMAP dib = CreateDIBSection(screen_dc, &bmi, DIB_RGB_COLORS, &bits, nullptr, 0);
-    HGDIOBJ old_bmp = SelectObject(mem_dc, dib);
-
-    D2D1_RENDER_TARGET_PROPERTIES props = D2D1::RenderTargetProperties(
-        D2D1_RENDER_TARGET_TYPE_SOFTWARE,
-        D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED),
-        dpi_, dpi_);
-
-    ComPtr<ID2D1DCRenderTarget> dc_rt;
-    if (SUCCEEDED(d2d_factory_->CreateDCRenderTarget(&props, &dc_rt))) {
-        RECT bind_rc{0, 0, w_px, h_px};
-        if (SUCCEEDED(dc_rt->BindDC(mem_dc, &bind_rc))) {
-            dc_rt->BeginDraw();
-            dc_rt->Clear(D2D1::ColorF(0, 0, 0, 0));
-            render_into(dc_rt.Get(), overlay_w_dip_, overlay_h_dip_, scale, offset_y, alpha);
-            dc_rt->EndDraw();
-        }
-    }
-
-    RECT wr{};
-    GetWindowRect(hwnd_, &wr);
-    POINT dst{wr.left, wr.top};
-    SIZE sz{w_px, h_px};
-    POINT src{0, 0};
-    BLENDFUNCTION bf{};
-    bf.BlendOp = AC_SRC_OVER;
-    bf.SourceConstantAlpha = static_cast<BYTE>(std::clamp(alpha * 255.0f, 0.0f, 255.0f));
-    bf.AlphaFormat = AC_SRC_ALPHA;
-    UpdateLayeredWindow(hwnd_, screen_dc, &dst, &sz, mem_dc, &src, 0, &bf, ULW_ALPHA);
-
-    SelectObject(mem_dc, old_bmp);
-    DeleteObject(dib);
-    DeleteDC(mem_dc);
-    ReleaseDC(nullptr, screen_dc);
+    present(pos_, w_px, h_px, anim_.opacity(), [&](ID2D1RenderTarget* rt) {
+        render_into(rt, overlay_w_dip_, overlay_h_dip_, scale, offset_y);
+    });
 }
-
-void GuardOverlayWindow::render_into(ID2D1RenderTarget* rt, float w_dip, float h_dip, float scale, float offset_y, float /*alpha*/) {
+void GuardOverlayWindow::render_into(ID2D1RenderTarget* rt, float w_dip, float h_dip, float scale, float offset_y) {
     ComPtr<ID2D1SolidColorBrush> br;
     rt->CreateSolidColorBrush(kTextPrimary, &br);
     if (!br) return;
@@ -558,28 +395,23 @@ void GuardOverlayWindow::render_into(ID2D1RenderTarget* rt, float w_dip, float h
     br->SetColor(rgba(164, 206, 255, 0.14f));
     rt->DrawLine(D2D1::Point2F(card.left + 18.0f, fy), D2D1::Point2F(card.right - 18.0f, fy), br.Get(), 1.0f);
 
-    // Buttons (KDE HIG trailing alignment: primary + secondary actions grouped cleanly at bottom-right)
+    // Buttons (KDE HIG trailing alignment: primary + secondary actions grouped at bottom-right)
     const float by1 = card.bottom - 48.0f;
     const float by2 = card.bottom - 14.0f;
     float rx = card.right - 20.0f;
-
-    btn_rects_[2] = D2D1::RectF(rx - 134.0f, by1, rx, by2);
+    const D2D1_RECT_F exit_rc = D2D1::RectF(rx - 134.0f, by1, rx, by2);
     rx -= 142.0f;
-    if (btn_visible_[1]) {
-        btn_rects_[1] = D2D1::RectF(rx - 96.0f, by1, rx, by2);
+    D2D1_RECT_F appeal_rc{};
+    if (current_.appeal_enabled) {
+        appeal_rc = D2D1::RectF(rx - 96.0f, by1, rx, by2);
         rx -= 104.0f;
-    } else {
-        btn_rects_[1] = D2D1::RectF(0, 0, 0, 0);
     }
-    btn_rects_[0] = D2D1::RectF(rx - 144.0f, by1, rx, by2);
+    const D2D1_RECT_F return_rc = D2D1::RectF(rx - 144.0f, by1, rx, by2);
 
-    const wchar_t* labels[3] = {L"Return to Focus", L"Appeal…", L"Emergency Exit…"};
-    for (int i = 0; i < 3; ++i) {
-        if (!btn_visible_[i]) continue;
-        const bool primary = (i == 0);
-        const bool hov = (hovered_btn_ == i);
-        const bool foc = (focused_btn_ == i);
-        D2D1_RECT_F r = btn_rects_[i];
+    const auto draw_button = [&](D2D1_RECT_F r, const wchar_t* label, bool primary, GuardShieldAction action) {
+        const int i = buttons_.count();
+        const bool hov = buttons_.hovered(i);
+        const bool foc = buttons_.focused(i);
         if (primary) {
             br->SetColor(hov ? rgba(74, 152, 238, 0.96f) : rgba(52, 128, 218, 0.92f));
         } else {
@@ -589,98 +421,40 @@ void GuardOverlayWindow::render_into(ID2D1RenderTarget* rt, float w_dip, float h
         br->SetColor(foc ? kAccentCyan : (primary ? rgba(164, 218, 255, 0.55f) : rgba(164, 206, 255, 0.24f)));
         rt->DrawRoundedRectangle(inset_rrect(r, 8.0f, foc ? 1.5f : 1.0f), br.Get(), foc ? 1.5f : 1.0f);
         br->SetColor(kTextPrimary);
-        rt->DrawText(labels[i], static_cast<UINT32>(wcslen(labels[i])), fmt_btn_.Get(), r, br.Get());
-    }
+        rt->DrawText(label, static_cast<UINT32>(wcslen(label)), fmt_btn_.Get(), r, br.Get());
+        // Hit rects live in window space, so undo the card's animation transform
+        D2D1::Matrix3x2F m;
+        rt->GetTransform(&m);
+        const D2D1_POINT_2F a = m.TransformPoint(D2D1::Point2F(r.left, r.top));
+        const D2D1_POINT_2F b = m.TransformPoint(D2D1::Point2F(r.right, r.bottom));
+        buttons_.add(D2D1::RectF(a.x, a.y, b.x, b.y), [this, action]() { invoke_action(action); });
+    };
+    // Registration order = keyboard focus order
+    draw_button(return_rc, L"Return to Focus", true, GuardShieldAction::ReturnToFocus);
+    if (current_.appeal_enabled) draw_button(appeal_rc, L"Appeal\u2026", false, GuardShieldAction::Appeal);
+    draw_button(exit_rc, L"Emergency Exit\u2026", false, GuardShieldAction::EmergencyExit);
 
     rt->SetTransform(D2D1::Matrix3x2F::Identity());
-}
-
-LRESULT CALLBACK GuardOverlayWindow::wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
-    GuardOverlayWindow* self = nullptr;
-    if (msg == WM_NCCREATE) {
-        const auto* cs = reinterpret_cast<const CREATESTRUCTW*>(lp);
-        self = static_cast<GuardOverlayWindow*>(cs->lpCreateParams);
-        SetWindowLongPtrW(hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(self));
-        self->hwnd_ = hwnd;
-    } else {
-        self = reinterpret_cast<GuardOverlayWindow*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
-    }
-    return self ? self->handle_message(msg, wp, lp) : DefWindowProcW(hwnd, msg, wp, lp);
 }
 
 LRESULT GuardOverlayWindow::handle_message(UINT msg, WPARAM wp, LPARAM lp) {
     switch (msg) {
     case WM_TIMER:
-        if (wp == kTimerGuardAnimId) step_animation();
+        if (is_anim_timer(wp)) step_animation();
         return 0;
-    case WM_MOUSEMOVE: {
-        if (!tracking_mouse_) {
-            TRACKMOUSEEVENT tme{sizeof(tme), TME_LEAVE, hwnd_, 0};
-            TrackMouseEvent(&tme);
-            tracking_mouse_ = true;
-        }
-        const float sc = dpi_ / 96.0f;
-        const int hit = hit_test_button(static_cast<float>(GET_X_LPARAM(lp)) / sc,
-                                        static_cast<float>(GET_Y_LPARAM(lp)) / sc);
-        if (hit != hovered_btn_) {
-            hovered_btn_ = hit;
-            paint_layered();
-        }
-        return 0;
-    }
+    case WM_MOUSEMOVE:
     case WM_MOUSELEAVE:
-        tracking_mouse_ = false;
-        if (hovered_btn_ != -1) {
-            hovered_btn_ = -1;
-            if (visible_) paint_layered();
-        }
+    case WM_LBUTTONDOWN:
+    case WM_LBUTTONUP:
+        route_pointer(msg, lp, visible_);
         return 0;
-    case WM_LBUTTONDOWN: {
-        const float sc = dpi_ / 96.0f;
-        pressed_btn_ = hit_test_button(static_cast<float>(GET_X_LPARAM(lp)) / sc,
-                                       static_cast<float>(GET_Y_LPARAM(lp)) / sc);
-        hovered_btn_ = pressed_btn_;
-        SetCapture(hwnd_);
-        paint_layered();
-        return 0;
-    }
-    case WM_LBUTTONUP: {
-        if (GetCapture() == hwnd_) ReleaseCapture();
-        const float sc = dpi_ / 96.0f;
-        const int hit = hit_test_button(static_cast<float>(GET_X_LPARAM(lp)) / sc,
-                                        static_cast<float>(GET_Y_LPARAM(lp)) / sc);
-        const int pressed = pressed_btn_;
-        pressed_btn_ = -1;
-        hovered_btn_ = hit;
-        if (hit >= 0 && (pressed == -1 || pressed == hit)) {
-            if (hit == 0) invoke_action(GuardShieldAction::ReturnToFocus);
-            else if (hit == 1) invoke_action(GuardShieldAction::Appeal);
-            else if (hit == 2) invoke_action(GuardShieldAction::EmergencyExit);
-            return 0;
-        }
-        if (visible_) paint_layered();
-        return 0;
-    }
     case WM_KEYDOWN:
-        if (wp == VK_RETURN || wp == VK_SPACE) {
-            if (focused_btn_ == 0) invoke_action(GuardShieldAction::ReturnToFocus);
-            else if (focused_btn_ == 1) invoke_action(GuardShieldAction::Appeal);
-            else if (focused_btn_ == 2) invoke_action(GuardShieldAction::EmergencyExit);
-            return 0;
-        }
+        if (!visible_) return 0;
         if (wp == VK_ESCAPE) {
             invoke_action(GuardShieldAction::ReturnToFocus);
             return 0;
         }
-        if (wp == VK_TAB || wp == VK_LEFT || wp == VK_RIGHT) {
-            const bool back = (wp == VK_LEFT) || (wp == VK_TAB && (GetKeyState(VK_SHIFT) & 0x8000) != 0);
-            for (int step = 0; step < 3; ++step) {
-                focused_btn_ = (focused_btn_ + (back ? 2 : 1)) % 3;
-                if (btn_visible_[focused_btn_]) break;
-            }
-            paint_layered();
-            return 0;
-        }
+        route_button_key(wp);
         return 0;
     default:
         return DefWindowProcW(hwnd_, msg, wp, lp);
