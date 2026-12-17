@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <style name="Theme.Lucent" parent="android:Theme.Material.NoActionBar">
+        <item name="android:windowBackground">@drawable/bg_stage</item>
+        <item name="android:statusBarColor">#081223</item>
+        <item name="android:navigationBarColor">#07101F</item>
+        <item name="android:textColor">@color/text_primary</item>
+        <item name="android:colorAccent">@color/accent_cyan</item>
+    </style>
+</resources>

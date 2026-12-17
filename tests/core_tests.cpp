@@ -1,0 +1,831 @@
+#include "lucent/activity.hpp"
+#include "lucent/decision_cache.hpp"
+#include "lucent/gemini_client.hpp"
+#include "lucent/guard_engine.hpp"
+#include "lucent/pad_synth.hpp"
+#include "lucent/scheduler.hpp"
+#include "lucent/sqlite_store.hpp"
+#include "lucent/state_store.hpp"
+
+#include <cmath>
+#include <cstdlib>
+#include <ctime>
+#include <iostream>
+
+#define CHECK(cond) do { if (!(cond)) { std::cerr << "FAIL at line " << __LINE__ << ": " #cond "\n"; return 1; } } while (0)
+
+int main() {
+    using namespace lucent;
+
+    // 1. Default warm pad config check (user requested 600 Hz warmth & 200-500 Hz pitch range)
+    PadConfig cfg{};
+    CHECK(std::abs(cfg.warmth_hz - 600.0f) < 0.01f);
+    CHECK(std::abs(cfg.min_hz - 200.0f) < 0.01f);
+    CHECK(std::abs(cfg.max_hz - 500.0f) < 0.01f);
+    CHECK(cfg.note_count == 4);
+
+    // 2. Deterministic multi-note motif within pitch range
+    auto motif = PadSynth::compute_motif(cfg);
+    CHECK(motif.size() == 4);
+    for (size_t i = 0; i < motif.size(); ++i) {
+        CHECK(motif[i].freq_hz >= cfg.min_hz && motif[i].freq_hz <= cfg.max_hz);
+        if (i > 0) {
+            CHECK(std::abs(motif[i].freq_hz - motif[i - 1].freq_hz) > 1.0f);
+        }
+    }
+
+    // 3. Random seed changes notes & PCM synthesis produces non-silent bounded audio
+    const std::string s2 = PadSynth::random_seed();
+    CHECK(s2.rfind("PAD-", 0) == 0 && s2.size() == 8);
+    auto pcm = PadSynth::synthesize_pcm16(cfg, 44100);
+    CHECK(pcm.size() > 44100 * 2);
+    int peak = 0;
+    for (int16_t sample : pcm) {
+        peak = std::max(peak, std::abs(static_cast<int>(sample)));
+    }
+    CHECK(peak > 4000 && peak <= 32767);
+
+    // 4. Clean DecisionCache (zero fake pre-seeded entries!) + SQLite persistence
+    {
+        DecisionCache dc;
+        CHECK(dc.size() == 0);
+        CHECK(!dc.lookup("physics", "youtube.com").has_value());
+
+        SqliteStore cdb;
+        CHECK(cdb.open(":memory:", /*seed_if_empty=*/false));
+        dc.put(GuardEntry{"physics", "youtube.com mit 8.01", GuardVerdict::Allow, 0.96f, "decision-1", "study_research", false}, &cdb);
+        CHECK(dc.size() == 1);
+
+        DecisionCache dc2;
+        dc2.load_from_store(cdb);
+        auto hit = dc2.lookup("physics", "youtube.com mit 8.01");
+        CHECK(hit.has_value());
+        CHECK(hit->verdict == GuardVerdict::Allow);
+        CHECK(dc2.hit_rate_percent() == 100);
+    }
+
+    // 5. Embedded SQLite3 WAL Store: Tasks, Habits, Shelves, Settings & CRDT Interval-Union
+    SqliteStore db;
+    CHECK(db.open(":memory:", true));
+    auto seeded_tasks = db.list_tasks();
+    CHECK(seeded_tasks.size() >= 4);
+
+    TaskBlock custom{};
+    custom.id = "t_custom";
+    custom.start_time = "22:15";
+    custom.end_time = "22:45";
+    custom.duration_minutes = 30;
+    custom.title = "Sketch Practice";
+    custom.bucket = LifeBucket::Hobby;
+    custom.strictness = Strictness::L1_Gentle;
+    custom.tiny_action = "Draw 1 cube (5m)";
+    custom.launch_target = "https://krita.org";
+    custom.pad.seed = "PAD-BEEF";
+    CHECK(db.upsert_task(custom));
+    auto fetched = db.get_task("t_custom");
+    CHECK(fetched.has_value());
+    CHECK(fetched->title == "Sketch Practice");
+    CHECK(fetched->tiny_action == "Draw 1 cube (5m)");
+    CHECK(fetched->launch_target == "https://krita.org");
+    CHECK(db.increment_task_snooze("t_custom"));
+    CHECK(db.get_task("t_custom")->snooze_count == 1);
+
+    // Shelf Ep +1 auto-advance
+    const std::string next_ep = db.advance_shelf_progress("s3");
+    CHECK(next_ep == "Ep 13");
+
+    // CRDT Interval-Union (overlapping PC + Android spans must NOT double-count!)
+    const std::string day_b = "2026-12-14";
+    CHECK(db.add_usage_span({"sp1", "svc_x", "win-pc", day_b, 1000, 1600, false}));   // 600s
+    CHECK(db.add_usage_span({"sp2", "svc_x", "android", day_b, 1300, 1900, false}));  // overlaps 300s -> union = 900s
+    CHECK(db.add_usage_span({"sp3", "svc_x", "win-pc", day_b, 2000, 2300, true}));    // contextual exempt -> ignored
+    CHECK(db.compute_used_seconds("svc_x", day_b) == 900);
+
+    // Settings round-trip (including sensible defaults & window geometry persistence)
+    AppSettings set = db.load_settings();
+    CHECK(set.testing_mode == false);
+    CHECK(set.close_to_tray == true);
+    set.off_duty = true;
+    set.sightline_enabled = false;
+    set.close_to_tray = false;
+    set.win_x = 120;
+    set.win_y = 80;
+    set.win_w = 1120;
+    set.win_h = 760;
+    set.win_maximized = true;
+    set.consistency_window_days = 30;
+    set.consistency_target_pct = 85;
+    set.daily_baseline_minutes = 30;
+    set.default_pad.warmth_hz = 640.0f;
+    CHECK(db.save_settings(set));
+    AppSettings set2 = db.load_settings();
+    CHECK(set2.off_duty == true);
+    CHECK(set2.sightline_enabled == false);
+    CHECK(set2.close_to_tray == false);
+    CHECK(set2.win_x == 120 && set2.win_y == 80 && set2.win_w == 1120 && set2.win_h == 760);
+    CHECK(set2.win_maximized == true);
+    CHECK(set2.consistency_window_days == 30 && set2.consistency_target_pct == 85 && set2.daily_baseline_minutes == 30);
+    CHECK(std::abs(set2.default_pad.warmth_hz - 640.0f) < 0.01f);
+
+    // Service group deletion + end-time calculation + zero-initialized TelemetrySnapshot
+    CHECK(db.delete_service_group("svc_x"));
+    CHECK(db.compute_used_seconds("svc_x", day_b) == 0);
+    CHECK(SchedulerEngine::compute_end_hhmm("19:30", 45) == "20:15");
+    CHECK(SchedulerEngine::compute_end_hhmm("23:40", 30) == "00:10");
+    TelemetrySnapshot empty_snap{};
+    CHECK(empty_snap.mouse_meters_week == 0.0 && empty_snap.keystrokes_month == 0 && empty_snap.focus_score == 0);
+
+    // 6. SchedulerEngine: Just 5 Min Tiny Mode, Soft Block End, Event-Anchored Triggers, Sightline & Suggestions
+    SchedulerEngine sched(db);
+    const int64_t now_s = static_cast<int64_t>(std::time(nullptr));
+    CHECK(sched.start_task("t_custom", /*tiny_5min=*/true, now_s));
+    CHECK(sched.session().active);
+    CHECK(sched.session().tiny_mode);
+    CHECK(sched.session().remaining_seconds == 300);
+
+    auto tick_res = sched.fast_forward_seconds(300, now_s + 300);
+    CHECK(tick_res.soft_block_ended);
+    CHECK(sched.session().soft_ended);
+
+    sched.extend_minutes(15);
+    CHECK(!sched.session().soft_ended);
+    CHECK(sched.session().remaining_seconds == 900);
+    CHECK(sched.session().extended_from_tiny);
+
+    // Partial session credit: stopping after >= 3 min logs completed=false instead of discarding focus time
+    sched.fast_forward_seconds(240, now_s + 540);
+    sched.stop_active(now_s + 540, 4, true);
+    CHECK(!sched.session().active);
+    {
+        auto recent_s = db.list_recent_session_logs(4);
+        CHECK(!recent_s.empty());
+        CHECK(!recent_s.front().completed);
+        CHECK(recent_s.front().extended_from_tiny);
+        CHECK(recent_s.front().duration_sec >= 540);
+    }
+
+    // Re-start task for downstream sightline check
+    CHECK(sched.start_task("t_custom", /*tiny_5min=*/true, now_s + 550));
+
+    auto anchor_evs = sched.fire_anchor_event(TriggerType::PcUnlock, now_s + 400);
+    CHECK(anchor_evs.size() == 1);
+    CHECK(anchor_evs[0].strictness == Strictness::L1_Gentle);
+    // Cooldown prevents duplicate firing right away
+    CHECK(sched.fire_anchor_event(TriggerType::PcUnlock, now_s + 410).empty());
+    // Ignore cooldown in testing mode works
+    CHECK(sched.fire_anchor_event(TriggerType::PcUnlock, now_s + 410, true).size() == 1);
+
+    // Sightline cue & Off-Duty Free-Time Suggestion
+    const std::string cue = sched.build_sightline_cue(now_s + 410, false);
+    CHECK(cue.find("Sketch Practice") != std::string::npos);
+
+    auto fun_sugg = sched.pick_free_time_suggestion(/*prefer_fun=*/true, 30, 0);
+    CHECK(fun_sugg.has_value());
+    CHECK(fun_sugg->kind != ShelfKind::Pending);
+
+    // 7. Gemini Decision 2 request builders, response parsers, Hydrogen reflection, and local config token parser
+    {
+        const std::string req = GeminiClient::build_guard_decision_request(
+            "Study Physics", "3 problems", "youtube.com", "MIT 8.01 Lecture");
+        CHECK(req.find("\"model\":\"gemini-decision-2\"") != std::string::npos);
+        CHECK(req.find("\"type\":\"noul\"") != std::string::npos);
+        CHECK(req.find("\"instructions\":") != std::string::npos);
+        CHECK(req.find("\"criteria\":") != std::string::npos);
+        CHECK(req.find("\"options\":") == std::string::npos);
+
+        const std::string vreq = GeminiClient::build_verification_decision_request(
+            "Study Physics", "3 problems", "Solved 1-3", "iVBORw0KGgo=");
+        CHECK(vreq.find("\"model\":\"gemini-decision-2\"") != std::string::npos);
+        CHECK(vreq.find("\"type\":\"text\"") != std::string::npos);
+        CHECK(vreq.find("\"type\":\"image\"") != std::string::npos);
+
+        // Reject error responses cleanly
+        CHECK(!GeminiClient::is_valid_decision_response("{\"error\":{\"code\":400,\"message\":\"Invalid\"}}"));
+
+        // Parse real Decision 2 response with full [0, 1] noul range + choice + spread-aware score confidence
+        const std::string ok_resp = R"({
+            "answers": {
+                "is_relevant": { "type": "noul", "noul": 1.0, "confidence": 0.99 },
+                "activity_class": { "type": "choice", "choice": "study_research", "confidence": 0.96 },
+                "distraction_risk": { "type": "score", "score": 0.15, "confidence": 0.95 }
+            }
+        })";
+        CHECK(GeminiClient::is_valid_decision_response(ok_resp));
+        const GuardEntry ge_ok = GeminiClient::parse_guard_decision_response("Study Physics", "youtube.com MIT 8.01", ok_resp);
+        CHECK(ge_ok.source == "decision-2");
+        CHECK(ge_ok.verdict == GuardVerdict::Allow);
+        CHECK(ge_ok.category == "study_research");
+        CHECK(ge_ok.confidence >= 0.98f);
+
+        // Full 0.0 noul -> confident Block
+        const std::string blk_resp = R"({
+            "answers": {
+                "is_relevant": { "type": "noul", "noul": 0.0, "confidence": 0.98 },
+                "activity_class": { "type": "choice", "choice": "distraction", "confidence": 0.97 },
+                "distraction_risk": { "type": "score", "score": 3.9, "confidence": 0.94 }
+            }
+        })";
+        const GuardEntry ge_blk = GeminiClient::parse_guard_decision_response("Study Physics", "reddit.com", blk_resp);
+        CHECK(ge_blk.verdict == GuardVerdict::Block);
+        CHECK(ge_blk.category == "distraction");
+        CHECK(ge_blk.confidence >= 0.97f);
+
+        // Spread-aware rubric disagreement drops confidence below 0.70, so the result counts as uncertain
+        const std::string amb_resp = R"({
+            "answers": {
+                "is_relevant": { "type": "noul", "noul": 0.82, "confidence": 0.82 },
+                "activity_class": { "type": "choice", "choice": "neutral_tool", "confidence": 0.60 },
+                "distraction_risk": { "type": "score", "score": 3.1, "confidence": 0.52 }
+            }
+        })";
+        const GuardEntry ge_amb = GeminiClient::parse_guard_decision_response("Study Physics", "discord.exe", amb_resp);
+        CHECK(ge_amb.verdict == GuardVerdict::Allow); // Tier 3 leaned Allow...
+        CHECK(ge_amb.confidence < GuardEngine::kTier3UncertainThreshold);
+
+        // ...but uncertain Tier 3 results block by default (no automatic Tier 4 escalation)
+        const GuardEntry ge_amb_resolved = GuardEngine::resolve_tier3_entry(ge_amb);
+        CHECK(ge_amb_resolved.verdict == GuardVerdict::Block);
+        CHECK(ge_amb_resolved.category == GuardEngine::kUncertainCategory);
+        CHECK(ge_amb_resolved.source == "decision-2");
+
+        // Confident results pass through unchanged; exactly 0.70 is not uncertain
+        const GuardEntry ge_ok_resolved = GuardEngine::resolve_tier3_entry(ge_ok);
+        CHECK(ge_ok_resolved.verdict == GuardVerdict::Allow);
+        CHECK(ge_ok_resolved.category == "study_research");
+        CHECK(GuardEngine::resolve_tier3_entry(ge_blk).verdict == GuardVerdict::Block);
+        CHECK(GuardEngine::resolve_tier3_entry(ge_blk).category == "distraction");
+        GuardEntry ge_edge = ge_ok;
+        ge_edge.confidence = 0.70f;
+        CHECK(GuardEngine::resolve_tier3_entry(ge_edge).verdict == GuardVerdict::Allow);
+        ge_edge.confidence = 0.69f;
+        CHECK(GuardEngine::resolve_tier3_entry(ge_edge).verdict == GuardVerdict::Block);
+
+        // Hydrogen text extraction & appeal verdict parsing
+        const std::string hydro_resp = R"({"candidates":[{"content":{"parts":[{"text":"VERDICT: PASS\nClearly relevant to physics homework."}]}}]})";
+        CHECK(GeminiClient::parse_hydrogen_text(hydro_resp) == "VERDICT: PASS Clearly relevant to physics homework.");
+        const VerificationResult vr_pass = GeminiClient::parse_verification_response(hydro_resp, true);
+        CHECK(vr_pass.passed);
+        CHECK(vr_pass.model == "gemini-4-hydrogen");
+
+        const std::string hydro_fail = R"({"candidates":[{"content":{"parts":[{"text":"VERDICT: FAIL Not related to the active block."}]}}]})";
+        CHECK(!GeminiClient::parse_verification_response(hydro_fail, true).passed);
+
+        // Config file token parser (INI, quoted, BOM, JSON, empty)
+        CHECK(GeminiClient::parse_api_key_from_config("# comment\ngemini_api_key = AIzaTestKey123 # inline\n") == "AIzaTestKey123");
+        CHECK(GeminiClient::parse_api_key_from_config("\xEF\xBB\xBFGEMINI_API_KEY=\"AIzaQuoted456\"\r\n") == "AIzaQuoted456");
+        CHECK(GeminiClient::parse_api_key_from_config("{\"gemini_api_key\": \"AIzaJson789\"}") == "AIzaJson789");
+        CHECK(GeminiClient::parse_api_key_from_config("# only comments\ngemini_api_key=\n").empty());
+
+        // Emergency exit reflection persistence round-trip
+        const int64_t exit_id = db.add_emergency_exit_returning_id({"12:15", "Study Physics", "Need a quick break", true});
+        CHECK(exit_id > 0);
+        CHECK(db.update_emergency_exit_reflection(exit_id, "Notice the pattern and try a shorter 15-minute focus block next."));
+        const auto exits_saved = db.list_emergency_exits(5);
+        CHECK(!exits_saved.empty());
+        CHECK(exits_saved.front().id == exit_id);
+        CHECK(exits_saved.front().reflection.find("15-minute") != std::string::npos);
+    }
+
+    // 8. Missed-reminder catch-up (e.g., opened app at 15:10 when reminder was at 15:00) + Power resume
+    {
+        SqliteStore mdb;
+        CHECK(mdb.open(":memory:", /*seed_if_empty=*/false));
+        const int64_t t_1500 = SchedulerEngine::today_epoch_for_hhmm("15:00", now_s);
+        const int64_t t_1510 = t_1500 + 600; // 10 minutes later
+        const int64_t t_0900 = SchedulerEngine::today_epoch_for_hhmm("09:00", now_s);
+
+        TaskBlock recent_t{};
+        recent_t.id = "t_1500";
+        recent_t.title = "Recent 15:00 Block";
+        recent_t.start_time = "15:00";
+        recent_t.scheduled_epoch_s = t_1500;
+        recent_t.duration_minutes = 25;
+        CHECK(mdb.upsert_task(recent_t));
+
+        TaskBlock stale_t{};
+        stale_t.id = "t_0900";
+        stale_t.title = "Stale 09:00 Block";
+        stale_t.start_time = "09:00";
+        stale_t.scheduled_epoch_s = t_0900;
+        stale_t.duration_minutes = 25;
+        CHECK(mdb.upsert_task(stale_t));
+
+        SchedulerEngine ms1(mdb);
+        const auto m1 = ms1.collect_missed_reminders(t_1510, 3600, 4);
+        CHECK(m1.fire_now.size() == 1);
+        CHECK(m1.fire_now[0].title == "Recent 15:00 Block");
+        CHECK(m1.fire_now[0].trigger_reason.find("Missed 10 min ago") != std::string::npos);
+        CHECK(m1.stale_carryover_titles.size() == 1);
+        CHECK(m1.stale_carryover_titles[0] == "Stale 09:00 Block");
+
+        // Fresh SchedulerEngine instance (simulating app restart at 15:12) must NOT double-fire!
+        SchedulerEngine ms2(mdb);
+        const auto m2 = ms2.collect_missed_reminders(t_1510 + 120, 3600, 4);
+        CHECK(m2.fire_now.empty());
+        CHECK(m2.stale_carryover_titles.empty());
+
+        // Power resume: short sleep pauses active session; overnight sleep closes stale session
+        CHECK(ms2.start_task("t_1500", false, t_1510));
+        const auto p_short = ms2.handle_power_resume(/*real_sleep_sec=*/180, t_1510 + 180, 4);
+        CHECK(p_short.paused_short_sleep);
+        CHECK(ms2.session().active && !ms2.session().running);
+
+        const auto p_overnight = ms2.handle_power_resume(/*real_sleep_sec=*/36000, t_1510 + 36000, 4);
+        CHECK(p_overnight.closed_stale_session);
+        CHECK(!ms2.session().active);
+
+        // Sightline visibility: only shown when active OR starting in <5 minutes (<300s)
+        TaskBlock soon_t{};
+        soon_t.id = "t_soon";
+        soon_t.title = "Upcoming Physics";
+        soon_t.start_time = "16:00";
+        soon_t.scheduled_epoch_s = t_1510 + 600; // 10 min from t_1510
+        soon_t.duration_minutes = 30;
+        CHECK(mdb.upsert_task(soon_t));
+
+        const auto st_far = ms2.compute_sightline_status(t_1510, false, 300);
+        CHECK(!st_far.should_show); // 10 min away -> hidden
+        const auto st_edge = ms2.compute_sightline_status(t_1510 + 300, false, 300);
+        CHECK(!st_edge.should_show); // exact 5 min away (not <5m) -> hidden
+        const auto st_soon = ms2.compute_sightline_status(t_1510 + 360, false, 300);
+        CHECK(st_soon.should_show); // 4 min away -> visible
+        CHECK(!st_soon.is_active);
+        CHECK(st_soon.title == "Upcoming Physics");
+        CHECK(st_soon.timing == "in 4 min");
+        const auto st_off = ms2.compute_sightline_status(t_1510 + 360, true, 300);
+        CHECK(!st_off.should_show); // off-duty -> hidden
+
+        // clear_all_user_data clears service_groups & fired_reminders too
+        ServiceGroup sg{};
+        sg.id = "sg1";
+        sg.name = "Test";
+        CHECK(mdb.upsert_service_group(sg));
+        CHECK(mdb.clear_all_user_data());
+        CHECK(mdb.list_service_groups().empty());
+        CHECK(!mdb.has_reminder_fired("task::t_1500::" + std::to_string(t_1500)));
+    }
+
+    // 9. Phase 4: ActivityTracker coalescing, privacy redaction, classification, AW JSON import & batched flush
+    {
+        SqliteStore adb;
+        CHECK(adb.open(":memory:", /*seed_if_empty=*/false));
+        ActivityTracker tracker;
+        std::vector<CategoryRule> rules;
+
+        // Contiguous samples in same window coalesce into 1 single event (0 DB writes per second!)
+        const int64_t t0 = 1765800000;
+        const std::string day = SqliteStore::compute_day_bucket(t0, 4);
+        CHECK(!tracker.on_sample({t0, day, "Code.exe", "main.cpp - VS Code", "", "", false}, rules).has_value());
+        CHECK(!tracker.on_sample({t0 + 1, day, "Code.exe", "main.cpp - VS Code", "", "", false}, rules).has_value());
+        CHECK(!tracker.on_sample({t0 + 5, day, "Code.exe", "main.cpp - VS Code", "", "", false}, rules).has_value());
+        CHECK(tracker.current_event() != nullptr);
+        CHECK(tracker.current_event()->category == "Work");
+        CHECK(tracker.current_event()->end_epoch_s == t0 + 5);
+
+        // Switching to browser emits the finalized Code.exe event and infers domain from title
+        auto fin1 = tracker.on_sample({t0 + 6, day, "chrome.exe", "Home / X - Google Chrome", "", "", false}, rules);
+        CHECK(fin1.has_value());
+        CHECK(fin1->app_exe == "Code.exe");
+        CHECK(adb.upsert_activity_event(*fin1));
+        CHECK(tracker.current_event()->domain == "x.com");
+        CHECK(tracker.current_event()->category == "Mindless Drift");
+
+        // Privacy redaction for incognito / password managers
+        auto fin2 = tracker.on_sample({t0 + 20, day, "chrome.exe", "Secret Bank - Incognito", "bank.com", "https://bank.com", false}, rules);
+        CHECK(fin2.has_value());
+        CHECK(adb.upsert_activity_event(*fin2));
+        CHECK(tracker.current_event()->window_title == "Private window");
+        CHECK(tracker.current_event()->domain.empty());
+        CHECK(tracker.current_event()->url.empty());
+
+        // Single batched periodic WAL flush updates open activity + telemetry + usage span together
+        SqliteStore::PersistedTelemetry pt{};
+        pt.day_bucket = day;
+        pt.keystrokes_today = 42;
+        UsageSpan sp{"sp_batch", "svc_x", "win-pc", day, t0 + 6, t0 + 20, false};
+        CHECK(adb.flush_periodic_batch(&pt, tracker.current_event_mut(), &sp));
+        CHECK(tracker.current_event()->id > 0);
+        CHECK(adb.compute_used_seconds("svc_x", day) == 14);
+
+        // ActivityWatch JSON bucket import & export round-trip
+        const std::string aw_json = R"JSON({
+            "buckets": {
+                "aw-watcher-window_pc": {
+                    "events": [
+                        {"timestamp": "2026-12-15T10:00:00Z", "duration": 120.0, "data": {"app": "blender.exe", "title": "donut.blend"}},
+                        {"timestamp": "2026-12-15T10:02:00Z", "duration": 60.0, "data": {"app": "chrome.exe", "title": "PR #42 - GitHub", "url": "https://github.com/org/repo"}}
+                    ]
+                }
+            }
+        })JSON";
+        auto imported = ActivityTracker::import_activitywatch_json(aw_json, 4, rules);
+        CHECK(imported.size() == 2);
+        CHECK(imported[0].category == "Hobby");
+        CHECK(imported[1].domain == "github.com");
+        CHECK(imported[1].category == "Work");
+        CHECK(adb.insert_activity_events_bulk(imported) == 2);
+
+        const std::string exp_csv = ActivityTracker::export_csv(imported);
+        CHECK(exp_csv.find("blender.exe") != std::string::npos);
+        CHECK(exp_csv.find("github.com") != std::string::npos);
+
+        auto summary = ActivityTracker::summarize(imported);
+        CHECK(summary.active_seconds == 180);
+        CHECK(summary.hobby_seconds == 120);
+        CHECK(summary.work_seconds == 60);
+        CHECK(summary.top_domains.size() == 1 && summary.top_domains[0].label == "github.com");
+
+        // Manual CategoryRule + historical reclassification updates past activity_events immediately
+        CategoryRule custom_r{"cr_blend", "blender.exe", "exe", "3D Work", LifeBucket::Work, 10};
+        CHECK(adb.upsert_category_rule(custom_r));
+        auto rules_loaded = adb.list_category_rules();
+        CHECK(rules_loaded.size() == 1);
+        const int reclass_n = adb.reclassify_activity_events(rules_loaded);
+        CHECK(reclass_n >= 1);
+        auto reclass_evs = adb.list_activity_events({imported[0].day_bucket}, "blender");
+        CHECK(!reclass_evs.empty() && reclass_evs[0].category == "3D Work" && reclass_evs[0].bucket == LifeBucket::Work);
+
+        // Session logs + Non-punitive Rolling Consistency, 5-min breakthroughs, Hobby inclusion, Quotas & Milestones
+        const int64_t p_now = 1765800000;
+        const std::string d0 = SqliteStore::compute_day_bucket(p_now, 4);
+        const std::string d1 = SqliteStore::compute_day_bucket(p_now - 86400, 4);
+        // Leave d2 as an intentional open rest day to prove rolling consistency does NOT reset to 0!
+        const std::string d3 = SqliteStore::compute_day_bucket(p_now - 3 * 86400, 4);
+        const std::string d4 = SqliteStore::compute_day_bucket(p_now - 4 * 86400, 4);
+        CHECK(adb.add_session_log(SessionLog{0, d0, p_now - 1800, p_now - 300, 1500, "Physics Dynamics", LifeBucket::Work, Strictness::L2_Focused, false, true, "block", false}));
+        CHECK(adb.add_session_log(SessionLog{0, d1, p_now - 88000, p_now - 86500, 1500, "C++ Core", LifeBucket::Work, Strictness::L2_Focused, false, true, "block", false}));
+        // 5-min start that extended into 20 min flow on d3
+        CHECK(adb.add_session_log(SessionLog{0, d3, p_now - 260000, p_now - 258800, 1200, "Tiny Breakthrough", LifeBucket::Hobby, Strictness::L1_Gentle, true, true, "block", true}));
+        // Partial session on d4 (4 min) -> counts as light day & focus time
+        CHECK(adb.add_session_log(SessionLog{0, d4, p_now - 346000, p_now - 345760, 240, "Partial Effort", LifeBucket::Work, Strictness::L1_Gentle, false, false, "block", false}));
+
+        // Pure Hobby activity on d5 (20 min Blender) must qualify a day even with 0 Work!
+        const std::string d5 = SqliteStore::compute_day_bucket(p_now - 5 * 86400, 4);
+        CHECK(adb.insert_activity_events_bulk({
+            ActivityEvent{0, d5, p_now - 432000, p_now - 430800, "blender.exe", "sculpt.blend", "", "", "Hobby", LifeBucket::Hobby, false}
+        }) == 1);
+
+        // Milestones: habit_done + shelf_progress + off_duty
+        CHECK(adb.add_milestone_event(MilestoneEvent{0, d0, p_now - 200, "habit_done", "Stretch", "After Block"}));
+        CHECK(adb.add_milestone_event(MilestoneEvent{0, d0, p_now - 150, "shelf_progress", "Frieren", "Ep 13"}));
+        CHECK(adb.add_milestone_event(MilestoneEvent{0, d0, p_now - 100, "off_duty", "Off-Duty Mode", ""}));
+
+        // Service quota adherence: 10m used vs 15m limit on d0 -> within quota!
+        ServiceGroup qsvc{"svc_q", "Short-Form", "tiktok.com", 900, 300, 1800, 4, false};
+        CHECK(adb.upsert_service_group(qsvc));
+        CHECK(adb.add_usage_span(UsageSpan{"sp_q0", "svc_q", "win-pc", d0, p_now - 900, p_now - 300, false}));
+
+        auto b60 = SqliteStore::compute_recent_day_buckets(p_now, 60, 4);
+        auto sess60 = adb.list_session_logs(b60);
+        auto act60 = adb.list_activity_events(b60);
+        auto miles60 = adb.list_milestone_events(b60);
+        auto spans60 = adb.list_usage_spans(b60);
+        auto svcs = adb.list_service_groups();
+
+        ProgressOptions popts{};
+        popts.range_days = 7;
+        popts.consistency_window_days = 20;
+        popts.consistency_target_pct = 75;
+        popts.daily_baseline_minutes = 15;
+
+        auto prog = ActivityTracker::compute_progress(p_now, 4, popts, sess60, act60, miles60, svcs, spans60);
+        CHECK(prog.completed_blocks == 3);
+        CHECK(prog.partial_sessions == 1);
+        CHECK(prog.tiny_starts == 1);
+        CHECK(prog.tiny_breakthroughs == 1);
+        CHECK(prog.tiny_breakthrough_seconds == 1200);
+        CHECK(prog.focus_seconds == 4440);
+        // Qualified days: d0 (block), d1 (block), d3 (block), d5 (20m Hobby) = 4 despite gap on d2!
+        CHECK(prog.qualified_days == 4);
+        CHECK(prog.light_days >= 1); // d4 partial session
+        CHECK(prog.consistency_window_days == 20);
+        CHECK(prog.consistency_target_days == 15);
+        CHECK(prog.rolling_days.size() == 20);
+        CHECK(prog.daily_14d.size() == 14);
+        CHECK(prog.daily_14d.back().completed_blocks == 1);
+        CHECK(prog.habits_done == 1 && prog.top_habit_anchor == "After Block");
+        CHECK(prog.shelf_advances == 1);
+        CHECK(prog.off_duty_evenings == 1);
+        CHECK(prog.quota_tracked_days >= 1 && prog.quota_within_days == prog.quota_tracked_days);
+        CHECK(!prog.best_focus_window.empty());
+
+        // All-time range (range_days = 0, empty day_buckets query) must include history older than 60 days!
+        const int64_t old_ts = p_now - 90 * 86400;
+        const std::string d90 = SqliteStore::compute_day_bucket(old_ts, 4);
+        CHECK(adb.add_session_log(SessionLog{0, d90, old_ts - 1800, old_ts, 1800, "Legacy Session", LifeBucket::Work, Strictness::L2_Focused, false, true, "block", false}));
+        CHECK(adb.insert_activity_events_bulk({
+            ActivityEvent{0, d90, old_ts - 1800, old_ts, "Code.exe", "legacy.cpp", "", "", "Work", LifeBucket::Work, false}
+        }) == 1);
+        CHECK(adb.add_milestone_event(MilestoneEvent{0, d90, old_ts, "shelf_progress", "Old Book", "Ch 5"}));
+        auto all_sess = adb.list_session_logs({});
+        auto all_acts = adb.list_activity_events({});
+        auto all_miles = adb.list_milestone_events({});
+        auto all_spans = adb.list_usage_spans({});
+        ProgressOptions all_opts = popts;
+        all_opts.range_days = 0; // All time
+        auto prog_all = ActivityTracker::compute_progress(p_now, 4, all_opts, all_sess, all_acts, all_miles, svcs, all_spans);
+        CHECK(prog_all.completed_blocks == 4);
+        CHECK(prog_all.focus_seconds == 6240);
+        CHECK(prog_all.shelf_advances == 2);
+        CHECK(prog_all.prior_drift_seconds == -1);
+        auto sum_all = ActivityTracker::summarize(all_acts);
+        CHECK(sum_all.work_seconds >= 1800);
+    }
+
+    // 10. Phase 5: GuardEngine honest service matching, quota enforcement & Focused/Lockdown rules
+    {
+        ServiceGroup discord{"svc_disc", "Discord", "discord.exe, discord.com", 900, 300, 1800, 4, false};
+        std::vector<ServiceGroup> svcs{discord};
+        std::vector<CategoryRule> rules;
+        DecisionCache cache;
+        ActiveSession idle_sess{};
+        std::unordered_map<std::string, int64_t> used_under{{"svc_disc", 300}};
+        std::unordered_map<std::string, int64_t> used_over{{"svc_disc", 900}};
+
+        // Under limit & no strict block -> Allowed with honest matched-quota reason
+        auto d1 = GuardEngine::evaluate({"Discord.exe", "#general - Discord", "", ""}, idle_sess, svcs, used_under, rules, cache, false);
+        CHECK(d1.verdict == GuardVerdict::Allow);
+        CHECK(d1.source == "quota");
+        CHECK(d1.matched_service_id == "svc_disc");
+
+        // Over daily limit -> Blocked by real quota!
+        auto d2 = GuardEngine::evaluate({"Discord.exe", "#general - Discord", "", ""}, idle_sess, svcs, used_over, rules, cache, false);
+        CHECK(d2.verdict == GuardVerdict::Block);
+        CHECK(d2.source == "quota");
+
+        // 0-minute service limit -> always blocked immediately even at 0 seconds used!
+        ServiceGroup full_blk{"svc_x", "X / Twitter", "x.com", 0, 0, 1800, 4, false};
+        std::vector<ServiceGroup> svcs_zero{discord, full_blk};
+        auto d_zero = GuardEngine::evaluate({"chrome.exe", "Home / X", "x.com", "https://x.com"}, idle_sess, svcs_zero, used_under, rules, cache, false);
+        CHECK(d_zero.verdict == GuardVerdict::Block);
+        CHECK(d_zero.source == "quota");
+        CHECK(d_zero.reason.find("0 min limit") != std::string::npos);
+
+        // Unconfigured app when idle -> Allowed (never fake "Blocked 84% decision-1"!)
+        auto d3 = GuardEngine::evaluate({"notepad.exe", "notes.txt", "", ""}, idle_sess, svcs, used_under, rules, cache, false);
+        CHECK(d3.verdict == GuardVerdict::Allow);
+        CHECK(d3.source == "local-allow");
+
+        // During Focused Work block -> Mindless Drift blocked, Work allowed, pinned override works
+        ActiveSession foc{};
+        foc.active = true;
+        foc.running = true;
+        foc.title = "Study Physics";
+        foc.bucket = LifeBucket::Work;
+        foc.strictness = Strictness::L2_Focused;
+
+        auto d4 = GuardEngine::evaluate({"chrome.exe", "Home / X", "x.com", "https://x.com"}, foc, svcs, used_under, rules, cache, false);
+        CHECK(d4.verdict == GuardVerdict::Block);
+        CHECK(d4.source == "tier0-drift");
+
+        auto d5 = GuardEngine::evaluate({"Code.exe", "main.cpp", "", ""}, foc, svcs, used_under, rules, cache, false);
+        CHECK(d5.verdict == GuardVerdict::Allow);
+
+        // System-safe app never blocked
+        auto d6 = GuardEngine::evaluate({"lucent.exe", "Guard - Lucent", "", ""}, foc, svcs, used_over, rules, cache, false);
+        CHECK(d6.verdict == GuardVerdict::Allow);
+        CHECK(d6.source == "system");
+
+        // Coalesced UsageSpan tracker accumulates delta in RAM without per-second DB writes
+        GuardEngine ge;
+        const int64_t t0 = 1765800000;
+        CHECK(!ge.tick_usage_span(t0, "2026-12-15", "win-pc", discord, false, false).has_value());
+        for (int s = 5; s <= 45; s += 5) {
+            CHECK(!ge.tick_usage_span(t0 + s, "2026-12-15", "win-pc", discord, false, false).has_value());
+        }
+        CHECK(ge.open_span_extra_seconds("svc_disc", "2026-12-15") == 45);
+        auto fin = ge.tick_usage_span(t0 + 46, "2026-12-15", "win-pc", std::nullopt, false, false);
+        CHECK(fin.has_value());
+        CHECK(fin->end_epoch_s - fin->start_epoch_s == 46);
+    }
+
+    // 11. Repeating schedules, per-block app whitelists, and exact-page website caching
+    {
+        SqliteStore rdb;
+        CHECK(rdb.open(":memory:", /*seed_if_empty=*/false));
+        const int64_t ref_now = static_cast<int64_t>(std::time(nullptr));
+        const int today_wday = SchedulerEngine::local_wday(ref_now);
+        const int tomorrow_wday = (today_wday + 1) % 7;
+
+        // Bitmask & label checks
+        CHECK(repeat_mask_label(0) == "Once");
+        CHECK(repeat_mask_label(0x7Fu) == "Daily");
+        CHECK(repeat_mask_label(0x3Eu) == "Weekdays");
+        CHECK(repeat_mask_label(0x41u) == "Weekends");
+        CHECK(repeat_mask_label(static_cast<uint8_t>((1u << 1) | (1u << 3) | (1u << 5))) == "Mon, Wed, Fri");
+
+        TaskBlock rep{};
+        rep.id = "t_rep";
+        rep.title = "Study Physics";
+        rep.start_time = "19:00";
+        rep.end_time = "20:00";
+        rep.duration_minutes = 60;
+        rep.bucket = LifeBucket::Work;
+        rep.strictness = Strictness::L2_Focused;
+        rep.repeat_days_mask = static_cast<uint8_t>((1u << today_wday) | (1u << tomorrow_wday));
+        rep.allowed_apps = "code.exe";
+        CHECK(rdb.upsert_task(rep));
+
+        // Add desktop app to task whitelist with case-insensitive deduplication
+        CHECK(rdb.add_task_allowed_app("t_rep", "CODE.EXE"));
+        CHECK(rdb.add_task_allowed_app("t_rep", "blender.exe"));
+        auto loaded = rdb.get_task("t_rep");
+        CHECK(loaded.has_value());
+        CHECK(loaded->repeat_days_mask == rep.repeat_days_mask);
+        CHECK(loaded->allowed_apps == "code.exe, blender.exe");
+
+        // Starting and completing a repeating task marks last_completed_day without permanently retiring it
+        SchedulerEngine rsched(rdb);
+        CHECK(rsched.start_task("t_rep", false, ref_now));
+        CHECK(rsched.session().allowed_apps == "code.exe, blender.exe");
+        CHECK(rsched.session().context_cluster == "Study Physics");
+
+        // Per-block whitelist overrides service quotas & drift at Tier 0
+        ServiceGroup bl_svc{"svc_bl", "Blender", "blender.exe", 0, 0, 1800, 4, false};
+        std::vector<ServiceGroup> rsvcs{bl_svc};
+        std::vector<CategoryRule> rrules;
+        DecisionCache rcache;
+        std::unordered_map<std::string, int64_t> rused;
+
+        auto dwl = GuardEngine::evaluate({"blender.exe", "physics_sim.blend", "", ""}, rsched.session(), rsvcs, rused, rrules, rcache, false);
+        CHECK(dwl.verdict == GuardVerdict::Allow);
+        CHECK(dwl.source == "task-whitelist");
+
+        // Exact URL/page/title cache rule for websites (ONLY approved page allowed; new URL/page/title misses cache!)
+        GuardTarget page1{"chrome.exe", "MIT 8.01 Lecture 1 - YouTube", "youtube.com", "https://www.youtube.com/watch?v=MIT801#t=10"};
+        GuardTarget page2{"chrome.exe", "Funny Cats - YouTube", "youtube.com", "https://www.youtube.com/watch?v=CATS99"};
+        CHECK(GuardEngine::is_web_target(page1));
+        CHECK(!GuardEngine::is_web_target({"blender.exe", "sim.blend", "", ""}));
+
+        // Pin page1 as approved by Tier 4 (no domain whitelisting!)
+        GuardEntry page1_pin{};
+        page1_pin.context_cluster = GuardEngine::session_context_cluster(rsched.session());
+        page1_pin.target = GuardEngine::build_cache_target(page1);
+        page1_pin.verdict = GuardVerdict::Allow;
+        page1_pin.confidence = 0.94f;
+        page1_pin.source = "hydrogen";
+        page1_pin.pinned = true;
+        rcache.put(page1_pin, &rdb);
+
+        auto dp1 = GuardEngine::evaluate(page1, rsched.session(), rsvcs, rused, rrules, rcache, false);
+        CHECK(dp1.verdict == GuardVerdict::Allow);
+        CHECK(dp1.source == "hydrogen");
+        CHECK(!dp1.needs_ai_check);
+
+        // New URL/page/title on the same website misses page1's cache and requests Tier 3 -> Tier 4
+        auto dp2 = GuardEngine::evaluate(page2, rsched.session(), rsvcs, rused, rrules, rcache, false);
+        CHECK(dp2.source == "local-allow");
+        CHECK(dp2.needs_ai_check);
+        CHECK(dp2.cache_target == GuardEngine::build_cache_target(GuardEngine::enrich_target(page2)));
+
+        // Tier 3 check failed (offline): page2 blocks from the in-memory set only, and keeps retrying
+        const std::string rctx = GuardEngine::session_context_cluster(rsched.session());
+        std::unordered_set<std::string> offline{DecisionCache::normalize_key(rctx, dp2.cache_target)};
+        auto dp2_off = GuardEngine::evaluate(page2, rsched.session(), rsvcs, rused, rrules, rcache, false, &offline);
+        CHECK(dp2_off.verdict == GuardVerdict::Block);
+        CHECK(dp2_off.source == "offline");
+        CHECK(dp2_off.needs_ai_check);
+        CHECK(dp2_off.reason.find("Offline") == 0);
+        CHECK(!rcache.lookup(rctx, dp2.cache_target).has_value()); // never cached
+        // Other targets and pinned pages are unaffected by page2's offline block
+        CHECK(GuardEngine::evaluate(page1, rsched.session(), rsvcs, rused, rrules, rcache, false, &offline).verdict == GuardVerdict::Allow);
+        // Once the set is cleared (check succeeded), page2 is back to allow-while-checking
+        offline.clear();
+        CHECK(GuardEngine::evaluate(page2, rsched.session(), rsvcs, rused, rrules, rcache, false, &offline).source == "local-allow");
+
+        // Offline blocks only apply during Focused/Lockdown Work blocks
+        ActiveSession idle_rs{};
+        std::unordered_set<std::string> offline_idle{DecisionCache::normalize_key(
+            GuardEngine::session_context_cluster(idle_rs), GuardEngine::build_cache_target(page2))};
+        CHECK(GuardEngine::evaluate(page2, idle_rs, rsvcs, rused, rrules, rcache, false, &offline_idle).verdict == GuardVerdict::Allow);
+
+        // Desktop app check: uncertain Tier 3 result is cached as a Block with a clear reason...
+        DecisionCache ucache;
+        GuardTarget amb_app{"Discord.exe", "Study group - Discord", "", ""};
+        GuardEntry amb_entry{};
+        amb_entry.context_cluster = rctx;
+        amb_entry.target = GuardEngine::build_cache_target(GuardEngine::enrich_target(amb_app));
+        amb_entry.verdict = GuardVerdict::Allow;
+        amb_entry.confidence = 0.55f;
+        amb_entry.source = "decision-2";
+        ucache.put(GuardEngine::resolve_tier3_entry(amb_entry), nullptr);
+        auto d_unc = GuardEngine::evaluate(amb_app, rsched.session(), rsvcs, rused, rrules, ucache, false);
+        CHECK(d_unc.verdict == GuardVerdict::Block);
+        CHECK(d_unc.source == "decision-2");
+        CHECK(!d_unc.needs_ai_check);
+        CHECK(d_unc.reason == "Unclear if this is on task (55%)");
+        // ...and an approved Tier 4 appeal pin on the same key lifts it
+        GuardEntry amb_pin = amb_entry;
+        amb_pin.verdict = GuardVerdict::Allow;
+        amb_pin.confidence = 0.94f;
+        amb_pin.source = "hydrogen";
+        amb_pin.category = "on_task_override";
+        amb_pin.pinned = true;
+        ucache.put(amb_pin, nullptr);
+        CHECK(GuardEngine::evaluate(amb_app, rsched.session(), rsvcs, rused, rrules, ucache, false).verdict == GuardVerdict::Allow);
+
+        // Browser titles: browser name and unread counters are stripped; browser-only titles are empty
+        CHECK(ActivityTracker::clean_browser_title("Thermodynamics - Wikipedia \xE2\x80\x94 Zen Browser") == "Thermodynamics - Wikipedia");
+        CHECK(ActivityTracker::clean_browser_title("(3) Solving the heat equation - YouTube - Google Chrome") == "Solving the heat equation - YouTube");
+        CHECK(ActivityTracker::clean_browser_title("Docs - Microsoft\xE2\x80\x8B Edge") == "Docs");
+        CHECK(ActivityTracker::clean_browser_title("Thermodynamics - Wikipedia") == "Thermodynamics - Wikipedia");
+        CHECK(ActivityTracker::clean_browser_title("Zen Browser").empty());
+        CHECK(ActivityTracker::clean_browser_title("Mozilla Firefox").empty());
+        CHECK(ActivityTracker::is_browser_internal_title("Add-ons Manager"));
+        CHECK(ActivityTracker::is_browser_internal_title(""));
+        CHECK(!ActivityTracker::is_browser_internal_title("Thermodynamics - Wikipedia"));
+
+        // Desktop window and extension tab produce the same page key (one Tier 3 verdict serves both)
+        const std::string thermo_url = "https://en.wikipedia.org/wiki/Thermodynamics";
+        GuardTarget thermo_win{"zen.exe", "Thermodynamics - Wikipedia \xE2\x80\x94 Zen Browser", "en.wikipedia.org", thermo_url};
+        GuardTarget thermo_tab{"browser", "Thermodynamics - Wikipedia", "", thermo_url};
+        auto d_thermo_win = GuardEngine::evaluate(thermo_win, rsched.session(), rsvcs, rused, rrules, rcache, false);
+        auto d_thermo_tab = GuardEngine::evaluate(thermo_tab, rsched.session(), rsvcs, rused, rrules, rcache, false);
+        CHECK(!d_thermo_win.cache_target.empty());
+        CHECK(d_thermo_win.cache_target == d_thermo_tab.cache_target);
+        // Wikipedia is not auto-allowed during a focus block: each article gets a relevance check
+        CHECK(d_thermo_win.needs_ai_check);
+        CHECK(d_thermo_tab.needs_ai_check);
+
+        // An off-topic article on the same site is blocked by its own Tier 3 verdict; the on-topic one is allowed
+        DecisionCache wcache;
+        GuardTarget game_tab{"browser", "The Operative: No One Lives Forever - Wikipedia", "",
+                             "https://en.wikipedia.org/wiki/The_Operative:_No_One_Lives_Forever"};
+        GuardEntry thermo_ok{rctx, d_thermo_win.cache_target, GuardVerdict::Allow, 0.97f, "decision-2", "study_research", false};
+        GuardEntry game_blk{rctx, GuardEngine::build_cache_target(GuardEngine::enrich_target(game_tab)),
+                            GuardVerdict::Block, 0.98f, "decision-2", "distraction", false};
+        wcache.put(thermo_ok, nullptr);
+        wcache.put(game_blk, nullptr);
+        CHECK(GuardEngine::evaluate(thermo_tab, rsched.session(), rsvcs, rused, rrules, wcache, false).verdict == GuardVerdict::Allow);
+        CHECK(GuardEngine::evaluate(thermo_win, rsched.session(), rsvcs, rused, rrules, wcache, false).verdict == GuardVerdict::Allow);
+        CHECK(GuardEngine::evaluate(game_tab, rsched.session(), rsvcs, rused, rrules, wcache, false).verdict == GuardVerdict::Block);
+
+        // A user-defined rule still allows a whole site locally
+        std::vector<CategoryRule> wiki_rule{CategoryRule{"r_wiki", "wikipedia.org", "domain", "Work", LifeBucket::Work, 10}};
+        auto d_wiki_rule = GuardEngine::evaluate(game_tab, rsched.session(), rsvcs, rused, wiki_rule, rcache, false);
+        CHECK(d_wiki_rule.verdict == GuardVerdict::Allow);
+        CHECK(!d_wiki_rule.needs_ai_check);
+
+        // A browser in the block's allowed apps does not whitelist every page...
+        ActiveSession zen_sess = rsched.session();
+        zen_sess.allowed_apps = "zen.exe, code.exe";
+        auto d_zen = GuardEngine::evaluate(game_tab, zen_sess, rsvcs, rused, rrules, wcache, false);
+        CHECK(d_zen.source != "task-whitelist");
+        CHECK(d_zen.verdict == GuardVerdict::Block);
+        CHECK(GuardEngine::evaluate(thermo_win, zen_sess, rsvcs, rused, rrules, rcache, false).source != "task-whitelist");
+        // ...while desktop apps and explicit sites in the list still are
+        CHECK(GuardEngine::evaluate({"Code.exe", "main.cpp", "", ""}, zen_sess, rsvcs, rused, rrules, rcache, false).source == "task-whitelist");
+        zen_sess.allowed_apps = "wikipedia.org";
+        CHECK(GuardEngine::evaluate(game_tab, zen_sess, rsvcs, rused, rrules, wcache, false).source == "task-whitelist");
+
+        // Browser UI pages (no URL) are allowed without a Tier 3 check
+        auto d_addons = GuardEngine::evaluate({"zen.exe", "Add-ons Manager \xE2\x80\x94 Zen Browser", "", ""},
+                                              rsched.session(), rsvcs, rused, rrules, rcache, false);
+        CHECK(d_addons.verdict == GuardVerdict::Allow);
+        CHECK(!d_addons.needs_ai_check);
+        CHECK(GuardEngine::evaluate({"zen.exe", "Zen Browser", "", ""}, rsched.session(), rsvcs, rused, rrules, rcache, false).verdict == GuardVerdict::Allow);
+
+        // An empty target is never checked or matched against the cache
+        DecisionCache ecache;
+        ecache.put(GuardEntry{rctx, "", GuardVerdict::Block, 0.5f, "decision-2", "uncertain", false}, nullptr);
+        auto d_empty = GuardEngine::evaluate({"", "", "", ""}, rsched.session(), rsvcs, rused, rrules, ecache, false);
+        CHECK(d_empty.verdict == GuardVerdict::Allow);
+        CHECK(!d_empty.needs_ai_check);
+
+        // Tier 3 is asked about the page's topic, not its site
+        const std::string topic_req = GeminiClient::build_guard_decision_request(
+            "Study Physics", "", thermo_url, "Thermodynamics - Wikipedia");
+        CHECK(topic_req.find("not the site it is on") != std::string::npos);
+
+        // If YouTube also has a Service Quota, page1 stays allowed (pinned) while page2 is blocked
+        ServiceGroup yt_svc{"svc_yt", "YouTube", "youtube.com", 900, 300, 1800, 4, true};
+        std::vector<ServiceGroup> rsvcs_yt{bl_svc, yt_svc};
+        CHECK(GuardEngine::evaluate(page1, rsched.session(), rsvcs_yt, rused, rrules, rcache, false).verdict == GuardVerdict::Allow);
+        CHECK(GuardEngine::evaluate(page2, rsched.session(), rsvcs_yt, rused, rrules, rcache, false).verdict == GuardVerdict::Block);
+
+        // Complete today's occurrence of repeating task -> done today, still scheduled for tomorrow!
+        const std::string today_b = SqliteStore::compute_day_bucket(ref_now, 4);
+        const std::string tomorrow_b = SqliteStore::compute_day_bucket(ref_now + 86400, 4);
+        rsched.complete_active(ref_now, 4);
+        auto after_done = rdb.get_task("t_rep");
+        CHECK(after_done.has_value());
+        CHECK(!after_done->completed);
+        CHECK(task_completed_for_day(*after_done, today_b));
+        CHECK(!task_completed_for_day(*after_done, tomorrow_b));
+        const int64_t next_fire = SchedulerEngine::next_epoch_for_task(*after_done, ref_now, 4);
+        CHECK(next_fire > ref_now);
+
+        // New session tomorrow checks SQLite DecisionCache & still allows page1 while page2 re-triggers Tier 3
+        DecisionCache fresh_cache;
+        fresh_cache.load_from_store(rdb);
+        CHECK(rsched.start_task("t_rep", true, ref_now + 86400)); // Even in 5-min mode, context_cluster stays "Study Physics"!
+        auto dp1_next = GuardEngine::evaluate(page1, rsched.session(), rsvcs, rused, rrules, fresh_cache, false);
+        CHECK(dp1_next.verdict == GuardVerdict::Allow);
+        CHECK(!dp1_next.needs_ai_check);
+        auto dp2_next = GuardEngine::evaluate(page2, rsched.session(), rsvcs, rused, rrules, fresh_cache, false);
+        CHECK(dp2_next.needs_ai_check);
+    }
+
+    std::cout << "All lucent_core + SQLite3 + Scheduler + Activity + Guard tests passed! (PCM peak=" << peak << ")\n";
+    return 0;
+}

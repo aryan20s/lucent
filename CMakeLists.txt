@@ -1,0 +1,85 @@
+cmake_minimum_required(VERSION 3.24)
+project(lucent VERSION 0.2.0 LANGUAGES C CXX)
+
+set(CMAKE_CXX_STANDARD 20)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_CXX_EXTENSIONS OFF)
+
+add_subdirectory(core)
+
+if(WIN32)
+    add_executable(lucent WIN32
+        desktop/src/main.cpp
+        desktop/src/audio_win.cpp
+        desktop/src/audio_mute_win.cpp
+        desktop/src/platform_win.cpp
+        desktop/src/telemetry_win.cpp
+        desktop/src/activity_watcher_win.cpp
+        desktop/src/gemini_winhttp.cpp
+        desktop/src/sightline_pill_win.cpp
+        desktop/src/reminder_overlay_win.cpp
+        desktop/src/guard_overlay_win.cpp
+        desktop/src/app_window.cpp
+        desktop/src/app_window_gpu.cpp
+        desktop/src/app_window_qa.cpp
+        desktop/src/app_window_input.cpp
+        desktop/src/app_window_widgets.cpp
+        desktop/src/app_window_pages.cpp
+        desktop/src/app_window_modals.cpp
+        desktop/assets/app.manifest
+    )
+
+    target_include_directories(lucent PRIVATE
+        desktop/src
+    )
+
+    target_compile_definitions(lucent PRIVATE
+        UNICODE
+        _UNICODE
+        NOMINMAX
+        WIN32_LEAN_AND_MEAN
+    )
+
+    target_link_libraries(lucent PRIVATE
+        lucent_core
+        user32
+        gdi32
+        dwmapi
+        d3d11
+        dxgi
+        d2d1
+        dwrite
+        winmm
+        shcore
+        shell32
+        wtsapi32
+        comdlg32
+        ws2_32
+        winhttp
+        ole32
+    )
+
+    if(MSVC)
+        target_compile_options(lucent PRIVATE
+            /W4
+            /permissive-
+            /utf-8
+            $<$<CONFIG:Release>:/O2 /Oi /GL /Gw>
+        )
+        target_link_options(lucent PRIVATE
+            $<$<CONFIG:Release>:/LTCG /OPT:REF /OPT:ICF>
+        )
+    endif()
+endif()
+
+enable_testing()
+
+add_executable(lucent_tests
+    tests/core_tests.cpp
+)
+target_link_libraries(lucent_tests PRIVATE lucent_core)
+if(MSVC)
+    target_compile_options(lucent_tests PRIVATE /W4 /permissive- /utf-8)
+endif()
+
+add_test(NAME lucent_tests COMMAND lucent_tests)

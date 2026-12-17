@@ -1,0 +1,944 @@
+#include "app_window_internal.hpp"
+
+#include <cstring>
+#include <sstream>
+
+namespace lucent::win {
+
+using namespace lucent::ui::theme;
+using namespace lucent::win::detail;
+std::wstring* AppWindow::active_field_buffer() {
+    switch (focused_field_) {
+    case TextFieldId::BlockTitle:     return &in_block_title_;
+    case TextFieldId::BlockTime:      return &in_block_time_;
+    case TextFieldId::BlockTiny:      return &in_block_tiny_;
+    case TextFieldId::BlockLaunch:    return &in_block_launch_;
+    case TextFieldId::BlockAllowedApps: return &in_block_allowed_;
+    case TextFieldId::ShelfTitle:     return &in_shelf_title_;
+    case TextFieldId::ShelfTiny:      return &in_shelf_tiny_;
+    case TextFieldId::ShelfLaunch:    return &in_shelf_launch_;
+    case TextFieldId::ShelfProgress:  return &in_shelf_progress_;
+    case TextFieldId::QuotaName:      return &in_quota_name_;
+    case TextFieldId::QuotaLinks:     return &in_quota_links_;
+    case TextFieldId::QuotaMins:      return &in_quota_mins_;
+    case TextFieldId::GuardTestInput: return &in_guard_test_;
+    case TextFieldId::ExitReason:     return &in_exit_reason_;
+    case TextFieldId::MouseCpiInput:  return &in_mouse_cpi_;
+    case TextFieldId::ActivityFilter: return &in_activity_filter_;
+    case TextFieldId::CatPattern:     return &in_cat_pattern_;
+    case TextFieldId::CatName:        return &in_cat_name_;
+    case TextFieldId::AppealReason:   return &in_appeal_reason_;
+    default: return nullptr;
+    }
+}
+
+void AppWindow::cycle_modal_field(bool reverse) {
+    field_all_selected_ = false;
+    std::vector<TextFieldId> order;
+    if (modal_ == ModalKind::NewBlock) {
+        order = {TextFieldId::BlockTitle, TextFieldId::BlockTime, TextFieldId::BlockTiny, TextFieldId::BlockLaunch};
+        if (comp_strict_ != Strictness::L1_Gentle) {
+            order.push_back(TextFieldId::BlockAllowedApps);
+        }
+    } else if (modal_ == ModalKind::NewHabit) {
+        order = {TextFieldId::BlockTitle, TextFieldId::BlockTiny, TextFieldId::BlockLaunch};
+    } else if (modal_ == ModalKind::NewShelfItem) {
+        order = {TextFieldId::ShelfTitle, TextFieldId::ShelfProgress, TextFieldId::ShelfTiny, TextFieldId::ShelfLaunch};
+    } else if (modal_ == ModalKind::NewQuota) {
+        order = {TextFieldId::QuotaName, TextFieldId::QuotaLinks, TextFieldId::QuotaMins};
+    } else if (modal_ == ModalKind::EmergencyExit && exit_tab_ == 1) {
+        order = {TextFieldId::ExitReason};
+    } else if (modal_ == ModalKind::CalibrateMouse) {
+        order = {TextFieldId::MouseCpiInput};
+    } else if (modal_ == ModalKind::EditCategoryRule) {
+        order = {TextFieldId::CatPattern, TextFieldId::CatName};
+    } else if (modal_ == ModalKind::GuardAppeal) {
+        order = {TextFieldId::AppealReason};
+    }
+    if (order.empty()) return;
+    auto it = std::find(order.begin(), order.end(), focused_field_);
+    if (it == order.end()) {
+        focused_field_ = reverse ? order.back() : order.front();
+        return;
+    }
+    const size_t idx = static_cast<size_t>(it - order.begin());
+    const size_t next = reverse ? ((idx + order.size() - 1) % order.size()) : ((idx + 1) % order.size());
+    focused_field_ = order[next];
+}
+
+std::wstring AppWindow::validate_active_modal() const {
+    if (modal_ == ModalKind::NewBlock) {
+        if (PlatformWin::to_utf8(in_block_title_).empty()) return L"Enter a title for this block.";
+        const std::string tm = PlatformWin::to_utf8(in_block_time_);
+        int h = 0, m = 0;
+        if (!tm.empty() && !SchedulerEngine::parse_hhmm(tm, h, m)) {
+            return L"Use 24-hour HH:MM format for start time (for example, 19:00).";
+        }
+        const auto allowed_tokens = (comp_strict_ != Strictness::L1_Gentle)
+            ? GuardEngine::parse_token_list(PlatformWin::to_utf8(in_block_allowed_))
+            : std::vector<std::string>{};
+        for (const auto& tok : allowed_tokens) {
+            const bool has_exe = tok.size() > 4 && tok.compare(tok.size() - 4, 4, ".exe") == 0;
+            const std::string stem = has_exe ? tok.substr(0, tok.size() - 4) : tok;
+            if (stem.find_first_of("./") != std::string::npos) continue; // sites and paths are fine
+            if (ActivityTracker::is_browser_exe(stem + ".exe")) {
+                return L"Browsers can't be allowed as a whole. Add sites instead, like wikipedia.org.";
+            }
+        }
+    } else if (modal_ == ModalKind::NewHabit) {
+        if (PlatformWin::to_utf8(in_block_title_).empty()) return L"Enter a title for this habit.";
+    } else if (modal_ == ModalKind::NewShelfItem) {
+        if (PlatformWin::to_utf8(in_shelf_title_).empty()) return L"Enter a title for this item.";
+    } else if (modal_ == ModalKind::NewQuota) {
+        if (PlatformWin::to_utf8(in_quota_name_).empty()) return L"Enter a service name.";
+        try {
+            const int mins = std::stoi(PlatformWin::to_utf8(in_quota_mins_));
+            if (mins < 0 || mins > 600) return L"Daily limit must be between 0 and 600 minutes.";
+        } catch (...) {
+            return L"Enter a daily limit in minutes (0–600; 0 blocks always).";
+        }
+    } else if (modal_ == ModalKind::CalibrateMouse) {
+        try {
+            const float cpi = std::stof(PlatformWin::to_utf8(in_mouse_cpi_));
+            if (cpi < 100.0f || cpi > 30000.0f) return L"Mouse sensitivity must be between 100 and 30000 DPI.";
+        } catch (...) {
+            return L"Enter a numeric mouse sensitivity between 100 and 30000 DPI.";
+        }
+    } else if (modal_ == ModalKind::EditCategoryRule) {
+        if (PlatformWin::to_utf8(in_cat_pattern_).empty()) return L"Enter an app name, domain, or title keyword to match.";
+        if (PlatformWin::to_utf8(in_cat_name_).empty()) return L"Enter a category name.";
+    }
+    return {};
+}
+
+void AppWindow::submit_active_modal() {
+    const std::wstring err = validate_active_modal();
+    if (!err.empty()) {
+        modal_submit_attempted_ = true;
+        request_redraw();
+        return;
+    }
+
+    if (modal_ == ModalKind::NewBlock) {
+        const std::string title = PlatformWin::to_utf8(in_block_title_);
+        TaskBlock t{};
+        if (!editing_id_.empty()) {
+            if (auto ex = db_.get_task(editing_id_)) t = *ex;
+            else t.id = editing_id_;
+        } else {
+            t.id = SqliteStore::generate_id("t");
+        }
+        t.title = title;
+        t.start_time = PlatformWin::to_utf8(in_block_time_);
+        if (t.start_time.empty()) t.start_time = "19:00";
+        t.end_time = SchedulerEngine::compute_end_hhmm(t.start_time, comp_dur_min_);
+        {
+            const int64_t now_s = now_epoch();
+            const int64_t today_s = SchedulerEngine::today_epoch_for_hhmm(t.start_time, now_s);
+            t.scheduled_epoch_s = (today_s > 0 && today_s >= now_s - 59)
+                ? today_s
+                : SchedulerEngine::next_epoch_for_hhmm(t.start_time, now_s);
+        }
+        t.duration_minutes = comp_dur_min_;
+        t.bucket = static_cast<LifeBucket>(comp_bucket_);
+        t.strictness = comp_strict_;
+        t.repeat_days_mask = static_cast<uint8_t>(comp_repeat_mask_ & 0x7Fu);
+        if (task_is_repeating(t)) {
+            t.completed = false;
+            t.scheduled_epoch_s = 0; // Always derive from start_time + repeat_days_mask
+        }
+        t.tiny_action = PlatformWin::to_utf8(in_block_tiny_);
+        t.launch_target = PlatformWin::to_utf8(in_block_launch_);
+        t.allowed_apps = PlatformWin::to_utf8(in_block_allowed_);
+        t.pad = comp_pad_;
+        db_.upsert_task(t);
+        if (sched_.session().active && sched_.session().task_id == t.id) {
+            sched_.session().title = sched_.session().tiny_mode ? (t.title + " (5 min)") : t.title;
+            sched_.session().context_cluster = (!t.context_cluster.empty() && t.context_cluster != "general") ? t.context_cluster : t.title;
+            sched_.session().tiny_action = t.tiny_action;
+            sched_.session().launch_target = t.launch_target;
+            sched_.session().allowed_apps = t.allowed_apps;
+            sched_.session().strictness = t.strictness;
+            sched_.session().bucket = t.bucket;
+            sched_.session().pad = t.pad;
+        }
+        in_block_title_.clear(); in_block_tiny_.clear(); in_block_launch_.clear(); in_block_allowed_.clear();
+        comp_repeat_mask_ = 0; comp_repeat_custom_ = false;
+        comp_pad_.seed = PadSynth::random_seed();
+        reload_cache();
+        close_modal();
+    } else if (modal_ == ModalKind::NewHabit) {
+        const std::string title = PlatformWin::to_utf8(in_block_title_);
+        HabitTrigger h{};
+        if (!editing_id_.empty()) {
+            for (const auto& ex : habits_) {
+                if (ex.id == editing_id_) { h = ex; break; }
+            }
+            if (h.id.empty()) h.id = editing_id_;
+        } else {
+            h.id = SqliteStore::generate_id("h");
+        }
+        h.title = title;
+        h.tiny_action = PlatformWin::to_utf8(in_block_tiny_);
+        h.launch_target = PlatformWin::to_utf8(in_block_launch_);
+        h.trigger_type = comp_habit_trigger_;
+        h.trigger_spec = (comp_habit_trigger_ == TriggerType::Clock)
+            ? PlatformWin::to_utf8(in_block_time_)
+            : std::string(trigger_type_label(comp_habit_trigger_));
+        h.strictness = Strictness::L1_Gentle;
+        h.bucket = static_cast<LifeBucket>(comp_bucket_);
+        h.duration_minutes = 5;
+        h.pad = comp_pad_;
+        db_.upsert_habit(h);
+        in_block_title_.clear(); in_block_tiny_.clear(); in_block_launch_.clear();
+        comp_pad_.seed = PadSynth::random_seed();
+        reload_cache();
+        close_modal();
+    } else if (modal_ == ModalKind::NewShelfItem) {
+        const std::string title = PlatformWin::to_utf8(in_shelf_title_);
+        ShelfItem s{};
+        if (!editing_id_.empty()) {
+            for (const auto& ex : shelves_) {
+                if (ex.id == editing_id_) { s = ex; break; }
+            }
+            if (s.id.empty()) s.id = editing_id_;
+        } else {
+            s.id = SqliteStore::generate_id("s");
+            s.est_minutes = (comp_shelf_kind_ == 1) ? 24 : 25;
+            s.energy_level = (comp_shelf_kind_ == 1) ? "Low" : "Med";
+        }
+        s.kind = static_cast<ShelfKind>(std::clamp(comp_shelf_kind_, 0, 3));
+        s.title = title;
+        s.progress_cursor = PlatformWin::to_utf8(in_shelf_progress_);
+        s.tiny_action = in_shelf_tiny_.empty() ? "Start for 5 minutes" : PlatformWin::to_utf8(in_shelf_tiny_);
+        s.launch_target = PlatformWin::to_utf8(in_shelf_launch_);
+        db_.upsert_shelf_item(s);
+        shelf_tab_ = comp_shelf_kind_;
+        in_shelf_title_.clear(); in_shelf_tiny_.clear(); in_shelf_launch_.clear(); in_shelf_progress_.clear();
+        reload_cache();
+        close_modal();
+    } else if (modal_ == ModalKind::NewQuota) {
+        const std::string name = PlatformWin::to_utf8(in_quota_name_);
+        int mins = 15;
+        try { mins = std::clamp(std::stoi(PlatformWin::to_utf8(in_quota_mins_)), 0, 600); } catch (...) {}
+        ServiceGroup g{};
+        if (!editing_id_.empty()) {
+            for (const auto& ex : services_) {
+                if (ex.id == editing_id_) { g = ex; break; }
+            }
+            if (g.id.empty()) g.id = editing_id_;
+        } else {
+            g.id = SqliteStore::generate_id("svc");
+            g.reset_hour_local = settings_.daily_reset_hour;
+        }
+        g.name = name;
+        g.links_summary = PlatformWin::to_utf8(in_quota_links_);
+        if (g.links_summary.empty()) g.links_summary = name;
+        g.daily_limit_sec = mins * 60;
+        db_.upsert_service_group(g);
+        in_quota_name_.clear(); in_quota_links_.clear(); in_quota_mins_ = L"15";
+        reload_cache();
+        close_modal();
+    } else if (modal_ == ModalKind::EditCategoryRule) {
+        CategoryRule r{};
+        r.id = editing_id_.empty() ? SqliteStore::generate_id("cr") : editing_id_;
+        r.pattern = PlatformWin::to_utf8(in_cat_pattern_);
+        static constexpr const char* kFields[4] = {"any", "exe", "domain", "title"};
+        r.match_field = kFields[std::clamp(comp_cat_field_, 0, 3)];
+        r.category = PlatformWin::to_utf8(in_cat_name_);
+        if (comp_cat_bucket_ == 3) {
+            r.bucket = LifeBucket::Fun;
+            // Ensure Mindless Drift bucket always tracks under Mindless Drift if user kept default name
+            if (r.category.empty()) r.category = "Mindless Drift";
+        } else {
+            r.bucket = static_cast<LifeBucket>(std::clamp(comp_cat_bucket_, 0, 2));
+        }
+        r.priority = 50;
+        db_.upsert_category_rule(r);
+        in_cat_pattern_.clear();
+        in_cat_name_ = L"Work";
+        close_modal();
+        reclassify_and_refresh();
+    } else if (modal_ == ModalKind::CalibrateMouse) {
+        const float cpi = std::clamp(std::stof(PlatformWin::to_utf8(in_mouse_cpi_)), 100.0f, 30000.0f);
+        settings_.mouse_cpi = cpi;
+        win_tel_.set_mouse_cpi(cpi);
+        persist_settings();
+        close_modal();
+    } else if (modal_ == ModalKind::ProgressGoals) {
+        settings_.consistency_window_days = std::clamp(comp_goal_window_, 7, 30);
+        settings_.consistency_target_pct = std::clamp(comp_goal_target_pct_, 0, 100);
+        settings_.daily_baseline_minutes = std::clamp(comp_goal_baseline_min_, 5, 120);
+        persist_settings();
+        refresh_progress_summary();
+        close_modal();
+    } else if (modal_ == ModalKind::GuardAppeal) {
+        submit_guard_appeal();
+    } else if (modal_ == ModalKind::ConfirmClearData) {
+        activity_tracker_.finalize_current(now_epoch());
+        guard_engine_.finalize_open_span(now_epoch());
+        db_.clear_all_user_data();
+        guard_cache_.clear();
+        sched_.stop_active(now_epoch(), settings_.daily_reset_hour, /*log_partial=*/false);
+        telemetry_ = SqliteStore::PersistedTelemetry{};
+        telemetry_.day_bucket = SqliteStore::compute_day_bucket(now_epoch(), settings_.daily_reset_hour);
+        telemetry_dirty_ = false;
+        move_heat_dirty_ = true;
+        click_heat_dirty_ = true;
+        settings_.off_duty = false;
+        undo_kind_ = UndoKind::None;
+        in_activity_filter_.clear();
+        guard_test_result_.clear();
+        persist_settings();
+        reload_cache();
+        close_modal();
+        show_toast(L"All local data cleared");
+    }
+}
+
+void AppWindow::perform_undo() {
+    if (undo_kind_ == UndoKind::Task) {
+        db_.upsert_task(undo_task_);
+        undo_kind_ = UndoKind::None;
+        toast_until_ms_ = 0; toast_msg_.clear(); toast_has_undo_ = false;
+        reload_cache();
+    } else if (undo_kind_ == UndoKind::Habit) {
+        db_.upsert_habit(undo_habit_);
+        undo_kind_ = UndoKind::None;
+        toast_until_ms_ = 0; toast_msg_.clear(); toast_has_undo_ = false;
+        reload_cache();
+    } else if (undo_kind_ == UndoKind::Shelf) {
+        db_.upsert_shelf_item(undo_shelf_);
+        undo_kind_ = UndoKind::None;
+        toast_until_ms_ = 0; toast_msg_.clear(); toast_has_undo_ = false;
+        reload_cache();
+    } else if (undo_kind_ == UndoKind::ServiceGroup) {
+        db_.upsert_service_group(undo_service_);
+        undo_kind_ = UndoKind::None;
+        toast_until_ms_ = 0; toast_msg_.clear(); toast_has_undo_ = false;
+        reload_cache();
+    } else if (undo_kind_ == UndoKind::CategoryRule) {
+        db_.upsert_category_rule(undo_cat_rule_);
+        undo_kind_ = UndoKind::None;
+        toast_until_ms_ = 0; toast_msg_.clear(); toast_has_undo_ = false;
+        reclassify_and_refresh();
+    }
+}
+
+void AppWindow::run_guard_rule_tester() {
+    const std::string raw = PlatformWin::to_utf8(in_guard_test_);
+    if (raw.empty()) {
+        show_toast(L"Enter an app name, domain, or window title first.");
+        return;
+    }
+
+    GuardTarget tgt{};
+    const std::string lower = ActivityTracker::to_lower_ascii(raw);
+    if (lower.find("://") != std::string::npos) {
+        tgt.url = raw;
+        tgt.domain = ActivityTracker::extract_domain_from_url(raw);
+        tgt.window_title = raw;
+    } else if (lower.size() > 4 && lower.compare(lower.size() - 4, 4, ".exe") == 0) {
+        tgt.app_exe = raw;
+        tgt.window_title = raw;
+    } else {
+        tgt.window_title = raw;
+        tgt.domain = ActivityTracker::extract_domain_from_url(raw);
+        if (tgt.domain.empty()) {
+            tgt.app_exe = raw;
+        }
+    }
+
+    const int64_t now_s = now_epoch();
+    const std::string day_b = SqliteStore::compute_day_bucket(now_s, settings_.daily_reset_hour);
+    std::unordered_map<std::string, int64_t> eff_used = service_used_sec_;
+    for (const auto& g : services_) {
+        eff_used[g.id] += guard_engine_.open_span_extra_seconds(g.id, day_b);
+    }
+
+    const bool util_open = (utility_unlock_until_epoch_ > now_s);
+    const GuardDecision dec = GuardEngine::evaluate(
+        tgt, sched_.session(), services_, eff_used, category_rules_, guard_cache_, util_open, &offline_blocked_);
+    guard_test_allowed_ = (dec.verdict == GuardVerdict::Allow);
+    guard_test_result_ = to_wide(dec.reason);
+
+    refresh_gemini_key_status();
+    if (dec.needs_ai_check && gemini_key_available_) {
+        const std::string ctx = GuardEngine::session_context_cluster(sched_.session());
+        const std::string dod = !sched_.session().definition_of_done.empty()
+            ? sched_.session().definition_of_done
+            : sched_.session().tiny_action;
+        guard_test_result_ += L" (checking Gemini…)";
+        dispatch_async_gemini_check(ctx, dod, tgt, /*update_tester_ui=*/true);
+    }
+}
+
+std::string AppWindow::build_real_coach_digest() const {
+    char buf[128]{};
+    std::ostringstream oss;
+    oss << "# Lucent AI Coach Digest\n"
+        << "> Review my adherence, app & website activity, quota usage, emergency exits, and focus patterns. Suggest schedule tweaks or flag overwork.\n\n"
+        << "## Live Telemetry (Real)\n";
+    std::snprintf(buf, sizeof(buf), "- Mouse travel: %.1f m today / %.1f m total\n",
+                  telemetry_.mouse_meters_today, telemetry_.mouse_meters_total);
+    oss << buf;
+    oss << "- Keystrokes: " << telemetry_.keystrokes_today << " today / " << telemetry_.keystrokes_total
+        << " total (aggregate counts only)\n"
+        << "- Clicks today: " << telemetry_.clicks_today << "\n"
+        << "- Active focus today: " << (telemetry_.focus_seconds_today / 60) << " min | Blocks shipped: "
+        << telemetry_.shipped_blocks_total << "\n\n";
+
+    const char* range_lbl = (stats_range_ == 0) ? "Today" : (stats_range_ == 1 ? "7 Days" : (stats_range_ == 2 ? "30 Days" : "All"));
+    oss << "## Productivity & Progress (" << range_lbl << ")\n"
+        << "- Consistency: " << progress_summary_.qualified_days << " of "
+        << progress_summary_.consistency_window_days << " days (" << progress_summary_.consistency_pct << "%";
+    if (progress_summary_.consistency_target_pct > 0) {
+        oss << ", target " << progress_summary_.consistency_target_pct << "%";
+        if (progress_summary_.goal_met) oss << ", goal met";
+    }
+    oss << ")\n"
+        << "- Focus time (" << range_lbl << "): " << (progress_summary_.focus_seconds / 60) << " min | Completed blocks: "
+        << progress_summary_.completed_blocks;
+    if (progress_summary_.partial_sessions > 0) {
+        oss << " | Partial sessions: " << progress_summary_.partial_sessions;
+    }
+    if (progress_summary_.tiny_starts > 0) {
+        oss << " | 5-min starts: " << progress_summary_.tiny_starts;
+        if (progress_summary_.tiny_breakthroughs > 0) {
+            oss << " (" << progress_summary_.tiny_breakthroughs << " breakthroughs, "
+                << (progress_summary_.tiny_breakthrough_seconds / 60) << " min)";
+        }
+    }
+    oss << "\n";
+    if (progress_summary_.intentional_pct >= 0) {
+        oss << "- Intentional time (Work + Hobby + Fun vs Drift): " << progress_summary_.intentional_pct << "%\n";
+    }
+    if (progress_summary_.quota_tracked_days > 0) {
+        oss << "- Days within service limits: " << progress_summary_.quota_within_days << " of "
+            << progress_summary_.quota_tracked_days << " days\n";
+    }
+    if (!progress_summary_.best_focus_window.empty()) {
+        oss << "- Peak focus window: " << progress_summary_.best_focus_window
+            << " (" << progress_summary_.best_focus_window_pct << "% of focus/work/hobby)\n";
+    }
+    if (progress_summary_.habits_done > 0 || progress_summary_.shelf_advances > 0 || progress_summary_.off_duty_evenings > 0) {
+        oss << "- Milestones: " << progress_summary_.habits_done << " habits";
+        if (!progress_summary_.top_habit_anchor.empty()) {
+            oss << " (top anchor: " << progress_summary_.top_habit_anchor << ")";
+        }
+        oss << ", " << progress_summary_.shelf_advances << " shelf advances, "
+            << progress_summary_.off_duty_evenings << " Off-Duty evenings\n";
+    }
+    oss << "\n## Activity Breakdown\n"
+        << "- Active time: " << (activity_summary_.active_seconds / 60) << " min | Work: "
+        << (activity_summary_.work_seconds / 60) << " min | Hobby: " << (activity_summary_.hobby_seconds / 60)
+        << " min | Fun: " << (activity_summary_.fun_seconds / 60) << " min | Mindless Drift: "
+        << (activity_summary_.drift_seconds / 60) << " min | AFK: " << (activity_summary_.afk_seconds / 60) << " min\n";
+    if (!activity_summary_.top_apps.empty()) {
+        oss << "- Top Apps: ";
+        for (size_t i = 0; i < std::min<size_t>(5, activity_summary_.top_apps.size()); ++i) {
+            if (i) oss << ", ";
+            oss << activity_summary_.top_apps[i].label << " (" << (activity_summary_.top_apps[i].seconds / 60) << "m)";
+        }
+        oss << "\n";
+    }
+    if (!activity_summary_.top_domains.empty()) {
+        oss << "- Top Websites: ";
+        for (size_t i = 0; i < std::min<size_t>(5, activity_summary_.top_domains.size()); ++i) {
+            if (i) oss << ", ";
+            oss << activity_summary_.top_domains[i].label << " (" << (activity_summary_.top_domains[i].seconds / 60) << "m)";
+        }
+        oss << "\n";
+    }
+
+    oss << "\n## Scheduled Blocks (" << tasks_.size() << ")\n";
+    for (const auto& t : tasks_) {
+        oss << "- " << t.start_time << " [" << (t.completed ? "x" : (t.active ? "*" : " ")) << "] "
+            << t.title << " (" << bucket_label(t.bucket) << ", " << strictness_label(t.strictness) << ")\n";
+    }
+    oss << "\n## Emergency Exits (" << exits_.size() << ")\n";
+    if (exits_.empty()) oss << "- None recorded.\n";
+    else {
+        for (const auto& ex : exits_) {
+            oss << "- " << ex.timestamp << " " << ex.task_title << ": \"" << ex.justification << "\"\n";
+            if (!ex.reflection.empty()) {
+                oss << "  - Reflection: " << ex.reflection << "\n";
+            }
+        }
+    }
+    return oss.str();
+}
+
+void AppWindow::play_pad_preview(const PadConfig& cfg) {
+    motif_playing_cfg_ = PadSynth::sanitized(cfg);
+    motif_play_start_ms_ = GetTickCount64();
+    motif_anim_step_ = 0;
+    audio_.play_async(motif_playing_cfg_);
+    animating_ = true;
+    request_redraw();
+}
+
+void AppWindow::show_toast(const std::wstring& msg, bool with_undo) {
+    toast_msg_ = msg;
+    toast_has_undo_ = with_undo;
+    toast_until_ms_ = GetTickCount64() + (with_undo ? 5500ULL : 2600ULL);
+    request_redraw();
+}
+
+D2D1_RECT_F AppWindow::clip_hit_rect(D2D1_RECT_F r) const noexcept {
+    if (!clipping_hits_ && !modal_clipping_hits_) return r;
+    const D2D1_RECT_F& clip = modal_clipping_hits_ ? modal_body_clip_ : content_clip_;
+    D2D1_RECT_F out{
+        std::max(r.left, clip.left),
+        std::max(r.top, clip.top),
+        std::min(r.right, clip.right),
+        std::min(r.bottom, clip.bottom)
+    };
+    if (out.right <= out.left || out.bottom <= out.top) {
+        return D2D1::RectF(-10000.0f, -10000.0f, -10000.0f, -10000.0f);
+    }
+    return out;
+}
+
+void AppWindow::on_mouse_wheel(int delta) {
+    if (modal_ != ModalKind::None) {
+        if (modal_ == ModalKind::NewBlock || modal_ == ModalKind::NewHabit || modal_ == ModalKind::CategoryRules) {
+            modal_scroll_target_ -= static_cast<float>(delta) * 0.45f;
+            const float max_ms = std::max(0.0f, modal_content_h_ - modal_viewport_h_);
+            modal_scroll_target_ = std::clamp(modal_scroll_target_, 0.0f, max_ms);
+            animating_ = animations_enabled();
+            request_redraw();
+        }
+        return;
+    }
+    scroll_target_ -= static_cast<float>(delta) * 0.45f;
+    const float max_s = std::max(0.0f, content_height_ - viewport_height_);
+    scroll_target_ = std::clamp(scroll_target_, 0.0f, max_s);
+    animating_ = animations_enabled();
+    request_redraw();
+}
+
+void AppWindow::on_key_down(WPARAM vk) {
+    const bool ctrl = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
+    const bool shift = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
+
+    if (ctrl && vk == 'Q') {
+        save_window_geometry();
+        quitting_ = true;
+        DestroyWindow(hwnd_);
+        return;
+    }
+    if (ctrl && vk == 'W') {
+        if (settings_.close_to_tray) hide_to_tray();
+        else { save_window_geometry(); quitting_ = true; DestroyWindow(hwnd_); }
+        return;
+    }
+    if (ctrl && vk == 'Z' && focused_field_ == TextFieldId::None && toast_has_undo_) {
+        perform_undo();
+        return;
+    }
+
+    if (vk == VK_ESCAPE) {
+        if (modal_ != ModalKind::None) { close_modal(); return; }
+        if (focused_field_ != TextFieldId::None) { focused_field_ = TextFieldId::None; field_all_selected_ = false; request_redraw(); return; }
+    }
+
+    if (focused_field_ != TextFieldId::None) {
+        auto* buf = active_field_buffer();
+        if (ctrl && vk == 'A' && buf) {
+            field_all_selected_ = !buf->empty();
+            request_redraw();
+            return;
+        }
+        if (ctrl && vk == 'C' && buf && !buf->empty()) {
+            PlatformWin::copy_to_clipboard(hwnd_, PlatformWin::to_utf8(*buf));
+            return;
+        }
+        if (ctrl && vk == 'X' && buf && !buf->empty()) {
+            PlatformWin::copy_to_clipboard(hwnd_, PlatformWin::to_utf8(*buf));
+            buf->clear();
+            field_all_selected_ = false;
+            if (focused_field_ == TextFieldId::ActivityFilter) refresh_activity_summary();
+            request_redraw();
+            return;
+        }
+        if (ctrl && vk == 'V' && buf) {
+            if (field_all_selected_) { buf->clear(); field_all_selected_ = false; }
+            const std::wstring clip = PlatformWin::paste_from_clipboard(hwnd_);
+            for (wchar_t c : clip) if (buf->size() < 120) buf->push_back(c);
+            if (focused_field_ == TextFieldId::ActivityFilter) refresh_activity_summary();
+            request_redraw();
+            return;
+        }
+        if (ctrl && vk == VK_BACK && buf) {
+            if (field_all_selected_) {
+                buf->clear();
+                field_all_selected_ = false;
+            } else {
+                while (!buf->empty() && buf->back() == L' ') buf->pop_back();
+                while (!buf->empty() && buf->back() != L' ') buf->pop_back();
+            }
+            if (focused_field_ == TextFieldId::ActivityFilter) refresh_activity_summary();
+            request_redraw();
+            return;
+        }
+        if (vk == VK_BACK && buf && !buf->empty()) {
+            if (field_all_selected_) { buf->clear(); field_all_selected_ = false; }
+            else buf->pop_back();
+            if (focused_field_ == TextFieldId::ActivityFilter) refresh_activity_summary();
+            request_redraw();
+            return;
+        }
+        if (vk == VK_TAB) {
+            cycle_modal_field(shift);
+            request_redraw();
+            return;
+        }
+        if (vk == VK_RETURN) {
+            field_all_selected_ = false;
+            if (focused_field_ == TextFieldId::GuardTestInput) {
+                run_guard_rule_tester();
+            } else if (focused_field_ == TextFieldId::ActivityFilter) {
+                refresh_activity_summary();
+                focused_field_ = TextFieldId::None;
+            } else if (modal_ != ModalKind::None) {
+                submit_active_modal();
+            } else {
+                focused_field_ = TextFieldId::None;
+            }
+            request_redraw();
+            return;
+        }
+        return;
+    }
+
+    if (modal_ == ModalKind::CalibrateMouse && focused_field_ == TextFieldId::None && vk == VK_SPACE) {
+        if (!win_tel_.is_calibrating()) {
+            cal_measured_cpi_ = 0.0;
+            win_tel_.start_calibration();
+            animating_ = true;
+        } else {
+            const double counts = win_tel_.calibration_straight_counts();
+            win_tel_.stop_calibration();
+            const double ref_inches[3] = {10.0 / 2.54, 8.56 / 2.54, 1.0};
+            if (counts >= 40.0) {
+                cal_measured_cpi_ = std::clamp(counts / ref_inches[cal_ref_idx_ % 3], 100.0, 30000.0);
+                in_mouse_cpi_ = std::to_wstring(static_cast<int>(std::round(cal_measured_cpi_)));
+            }
+        }
+        request_redraw();
+        return;
+    }
+
+    if (modal_ != ModalKind::None) {
+        if (vk == VK_TAB) { cycle_modal_field(shift); request_redraw(); }
+        else if (vk == VK_RETURN) { submit_active_modal(); }
+        else if (modal_ == ModalKind::NewBlock || modal_ == ModalKind::NewHabit || modal_ == ModalKind::CategoryRules) {
+            const float max_ms = std::max(0.0f, modal_content_h_ - modal_viewport_h_);
+            if (vk == VK_NEXT) { modal_scroll_target_ = std::clamp(modal_scroll_target_ + modal_viewport_h_ * 0.8f, 0.0f, max_ms); animating_ = animations_enabled(); request_redraw(); }
+            else if (vk == VK_PRIOR) { modal_scroll_target_ = std::clamp(modal_scroll_target_ - modal_viewport_h_ * 0.8f, 0.0f, max_ms); animating_ = animations_enabled(); request_redraw(); }
+        }
+        return;
+    }
+
+    // Standard KDE HIG accelerators (modifier + alphanumeric, plus direct navigation when idle)
+    if (ctrl && vk == 'F' && page_ == NavPage::Stats) {
+        stats_mode_ = 1;
+        refresh_activity_summary();
+        focused_field_ = TextFieldId::ActivityFilter;
+        field_all_selected_ = !in_activity_filter_.empty();
+        request_redraw();
+        return;
+    }
+    if (ctrl && vk == VK_TAB) {
+        if (page_ == NavPage::Shelves) {
+            shelf_tab_ = (shelf_tab_ + (shift ? 3 : 1)) % 4;
+            request_redraw();
+            return;
+        }
+        if (page_ == NavPage::Stats) {
+            stats_mode_ = (stats_mode_ + (shift ? 2 : 1)) % 3;
+            if (stats_mode_ == 0) refresh_progress_summary();
+            else if (stats_mode_ == 1) refresh_activity_summary();
+            request_redraw();
+            return;
+        }
+    }
+    if (ctrl && vk == 'N') {
+        if (page_ == NavPage::Shelves) open_modal(ModalKind::NewShelfItem);
+        else if (page_ == NavPage::Guard) open_modal(ModalKind::NewQuota);
+        else open_modal(ModalKind::NewBlock);
+        return;
+    }
+    if (ctrl && vk == VK_OEM_COMMA) {
+        switch_page(NavPage::Settings);
+        return;
+    }
+    if (vk >= '1' && vk <= '6') {
+        switch_page(static_cast<NavPage>(vk - '1'));
+        return;
+    }
+    if (vk == VK_SPACE && page_ == NavPage::Today && sched_.session().active) {
+        if (sched_.session().running) sched_.pause();
+        else sched_.resume();
+        refresh_sightline();
+        request_redraw();
+        return;
+    }
+    // Keyboard scrolling for accessibility
+    const float max_s = std::max(0.0f, content_height_ - viewport_height_);
+    if (vk == VK_NEXT) { scroll_target_ = std::clamp(scroll_target_ + viewport_height_ * 0.8f, 0.0f, max_s); animating_ = animations_enabled(); request_redraw(); }
+    else if (vk == VK_PRIOR) { scroll_target_ = std::clamp(scroll_target_ - viewport_height_ * 0.8f, 0.0f, max_s); animating_ = animations_enabled(); request_redraw(); }
+    else if (vk == VK_DOWN) { scroll_target_ = std::clamp(scroll_target_ + 48.0f, 0.0f, max_s); animating_ = animations_enabled(); request_redraw(); }
+    else if (vk == VK_UP) { scroll_target_ = std::clamp(scroll_target_ - 48.0f, 0.0f, max_s); animating_ = animations_enabled(); request_redraw(); }
+    else if (vk == VK_HOME) { scroll_target_ = 0.0f; animating_ = animations_enabled(); request_redraw(); }
+    else if (vk == VK_END) { scroll_target_ = max_s; animating_ = animations_enabled(); request_redraw(); }
+}
+
+void AppWindow::on_char(wchar_t ch) {
+    if (focused_field_ == TextFieldId::None || ch < 32 || ch == 127) return;
+    if (auto* buf = active_field_buffer(); buf) {
+        if (field_all_selected_) {
+            buf->clear();
+            field_all_selected_ = false;
+        }
+        if (buf->size() < 120) {
+            buf->push_back(ch);
+            if (focused_field_ == TextFieldId::ActivityFilter) refresh_activity_summary();
+            request_redraw();
+        }
+    }
+}
+
+void AppWindow::update_slider_from_x(SliderId id, float x, const HitSlider& hs) {
+    const float w = std::max(1.0f, hs.rect.right - hs.rect.left);
+    const float t = std::clamp((x - hs.rect.left) / w, 0.0f, 1.0f);
+    const float v = hs.min_val + t * (hs.max_val - hs.min_val);
+
+    PadConfig& cfg = (modal_ == ModalKind::NewBlock || modal_ == ModalKind::NewHabit) ? comp_pad_ : settings_.default_pad;
+    switch (id) {
+    case SliderId::PitchMin: cfg.min_hz = std::round(std::min(v, cfg.max_hz - 60.0f) / 10.0f) * 10.0f; break;
+    case SliderId::PitchMax: cfg.max_hz = std::round(std::max(v, cfg.min_hz + 60.0f) / 10.0f) * 10.0f; break;
+    case SliderId::Speed:    cfg.step_sec = std::round(v * 50.0f) / 50.0f; break;
+    case SliderId::Notes:    cfg.note_count = static_cast<int>(std::round(v)); break;
+    case SliderId::Attack:   cfg.attack_sec = std::round(v * 100.0f) / 100.0f; break;
+    case SliderId::Tail:     cfg.release_sec = std::round(v * 10.0f) / 10.0f; break;
+    case SliderId::Warmth:   cfg.warmth_hz = std::round(v / 50.0f) * 50.0f; break;
+    default: break;
+    }
+    cfg = PadSynth::sanitized(cfg);
+    if (&cfg == &settings_.default_pad && sched_.session().active) sched_.session().pad = cfg;
+    request_redraw();
+}
+
+void AppWindow::on_mouse_move(float x, float y) {
+    mouse_x_ = x;
+    mouse_y_ = y;
+    if (dragging_modal_scrollbar_) {
+        const float max_s = std::max(0.0f, modal_content_h_ - modal_viewport_h_);
+        const float track_h = std::max(1.0f, modal_scrollbar_track_.bottom - modal_scrollbar_track_.top);
+        const float thumb_h = std::max(24.0f, track_h * (modal_viewport_h_ / std::max(1.0f, modal_content_h_)));
+        const float ratio = std::clamp((y - modal_scrollbar_track_.top - scrollbar_drag_offset_) / std::max(1.0f, track_h - thumb_h), 0.0f, 1.0f);
+        modal_scroll_target_ = ratio * max_s;
+        modal_scroll_y_ = modal_scroll_target_;
+        request_redraw();
+        return;
+    }
+    if (dragging_scrollbar_) {
+        const float max_s = std::max(0.0f, content_height_ - viewport_height_);
+        const float track_h = std::max(1.0f, scrollbar_track_.bottom - scrollbar_track_.top);
+        const float thumb_h = std::max(28.0f, track_h * (viewport_height_ / std::max(1.0f, content_height_)));
+        const float ratio = std::clamp((y - scrollbar_track_.top - scrollbar_drag_offset_) / std::max(1.0f, track_h - thumb_h), 0.0f, 1.0f);
+        scroll_target_ = ratio * max_s;
+        scroll_y_ = scroll_target_;
+        request_redraw();
+        return;
+    }
+    if (dragging_slider_ != SliderId::None) {
+        update_slider_from_x(dragging_slider_, x, dragging_slider_meta_);
+        return;
+    }
+    bool hover_changed = false;
+    for (const auto& b : buttons_) {
+        const bool hov = b.enabled && pt_in_rect(x, y, b.rect);
+        auto it = hover_anim_.find(b.hash);
+        const float cur = (it != hover_anim_.end()) ? it->second : 0.0f;
+        if ((hov && cur < 0.99f) || (!hov && cur > 0.01f)) {
+            hover_changed = true;
+            break;
+        }
+    }
+    if (modal_ == ModalKind::NewBlock) {
+        const bool nh = pt_in_rect(x, y, strict_help_rect_);
+        if (nh != strict_help_hovered_) { strict_help_hovered_ = nh; hover_changed = true; }
+    } else if (strict_help_hovered_) {
+        strict_help_hovered_ = false;
+        hover_changed = true;
+    }
+    if (page_ == NavPage::Stats && stats_mode_ == 2 && stats_tab_ == 0 && modal_ == ModalKind::None) {
+        int nh = -1;
+        for (size_t i = 0; i < key_rects_.size(); ++i) {
+            if (pt_in_rect(x, y, key_rects_[i])) { nh = static_cast<int>(i); break; }
+        }
+        if (nh != hovered_key_idx_) { hovered_key_idx_ = nh; hover_changed = true; }
+    } else if (hovered_key_idx_ != -1) {
+        hovered_key_idx_ = -1;
+        hover_changed = true;
+    }
+    if (page_ == NavPage::Stats && stats_mode_ == 1 && modal_ == ModalKind::None) {
+        int nt = -1;
+        for (size_t i = 0; i < timeline_hits_.size(); ++i) {
+            if (pt_in_rect(x, y, timeline_hits_[i].rect)) { nt = static_cast<int>(i); break; }
+        }
+        if (nt != hovered_timeline_idx_) { hovered_timeline_idx_ = nt; hover_changed = true; }
+    } else if (hovered_timeline_idx_ != -1) {
+        hovered_timeline_idx_ = -1;
+        hover_changed = true;
+    }
+    if (page_ == NavPage::Stats && stats_mode_ == 0 && modal_ == ModalKind::None) {
+        int np = -1;
+        for (size_t i = 0; i < progress_bar_rects_.size(); ++i) {
+            if (pt_in_rect(x, y, progress_bar_rects_[i])) { np = static_cast<int>(i); break; }
+        }
+        if (np != hovered_progress_bar_) { hovered_progress_bar_ = np; hover_changed = true; }
+        int nc = -1;
+        for (size_t i = 0; i < consistency_tile_rects_.size(); ++i) {
+            if (pt_in_rect(x, y, consistency_tile_rects_[i])) { nc = static_cast<int>(i); break; }
+        }
+        if (nc != hovered_consistency_tile_) { hovered_consistency_tile_ = nc; hover_changed = true; }
+    } else {
+        if (hovered_progress_bar_ != -1) { hovered_progress_bar_ = -1; hover_changed = true; }
+        if (hovered_consistency_tile_ != -1) { hovered_consistency_tile_ = -1; hover_changed = true; }
+    }
+    if (hover_changed) {
+        animating_ = animations_enabled();
+        request_redraw();
+    }
+}
+
+void AppWindow::on_mouse_leave() {
+    mouse_x_ = -1.0f;
+    mouse_y_ = -1.0f;
+    hovered_key_idx_ = -1;
+    hovered_timeline_idx_ = -1;
+    hovered_progress_bar_ = -1;
+    hovered_consistency_tile_ = -1;
+    strict_help_hovered_ = false;
+    animating_ = animations_enabled();
+    request_redraw();
+}
+
+void AppWindow::on_mouse_down(float x, float y) {
+    mouse_x_ = x;
+    mouse_y_ = y;
+    pressed_btn_hash_ = 0;
+
+    // Modal scrollbar thumb drag
+    if ((modal_ == ModalKind::NewBlock || modal_ == ModalKind::NewHabit || modal_ == ModalKind::CategoryRules) && modal_content_h_ > modal_viewport_h_ + 2.0f) {
+        D2D1_RECT_F sb_hit{modal_scrollbar_track_.left - 6.0f, modal_scrollbar_track_.top, modal_scrollbar_track_.right + 6.0f, modal_scrollbar_track_.bottom};
+        if (pt_in_rect(x, y, sb_hit)) {
+            const float track_h = std::max(1.0f, modal_scrollbar_track_.bottom - modal_scrollbar_track_.top);
+            const float thumb_h = std::max(24.0f, track_h * (modal_viewport_h_ / modal_content_h_));
+            const float ratio = modal_scroll_y_ / std::max(1.0f, modal_content_h_ - modal_viewport_h_);
+            const float ty = modal_scrollbar_track_.top + ratio * (track_h - thumb_h);
+            dragging_modal_scrollbar_ = true;
+            scrollbar_drag_offset_ = (y >= ty && y <= ty + thumb_h) ? (y - ty) : (thumb_h * 0.5f);
+            on_mouse_move(x, y);
+            return;
+        }
+    }
+
+    // Scrollbar thumb drag
+    if (modal_ == ModalKind::None && content_height_ > viewport_height_ + 2.0f) {
+        D2D1_RECT_F sb_hit{scrollbar_track_.left - 6.0f, scrollbar_track_.top, scrollbar_track_.right + 6.0f, scrollbar_track_.bottom};
+        if (pt_in_rect(x, y, sb_hit)) {
+            const float track_h = std::max(1.0f, scrollbar_track_.bottom - scrollbar_track_.top);
+            const float thumb_h = std::max(28.0f, track_h * (viewport_height_ / content_height_));
+            const float ratio = scroll_y_ / std::max(1.0f, content_height_ - viewport_height_);
+            const float ty = scrollbar_track_.top + ratio * (track_h - thumb_h);
+            dragging_scrollbar_ = true;
+            scrollbar_drag_offset_ = (y >= ty && y <= ty + thumb_h) ? (y - ty) : (thumb_h * 0.5f);
+            on_mouse_move(x, y);
+            return;
+        }
+    }
+
+    for (auto it = fields_.rbegin(); it != fields_.rend(); ++it) {
+        if (pt_in_rect(x, y, it->rect)) {
+            focused_field_ = it->id;
+            field_all_selected_ = false;
+            request_redraw();
+            return;
+        }
+    }
+    focused_field_ = TextFieldId::None;
+    field_all_selected_ = false;
+
+    for (auto it = sliders_.rbegin(); it != sliders_.rend(); ++it) {
+        D2D1_RECT_F hit = it->rect;
+        hit.top -= 8.0f; hit.bottom += 8.0f;
+        if (pt_in_rect(x, y, hit)) {
+            const PadConfig& cfg = (modal_ == ModalKind::NewBlock || modal_ == ModalKind::NewHabit) ? comp_pad_ : settings_.default_pad;
+            if (it->is_dual) {
+                const float w = std::max(1.0f, it->rect.right - it->rect.left);
+                const float lo_x = it->rect.left + ((cfg.min_hz - it->min_val) / (it->max_val - it->min_val)) * w;
+                const float hi_x = it->rect.left + ((cfg.max_hz - it->min_val) / (it->max_val - it->min_val)) * w;
+                dragging_slider_ = (std::abs(x - lo_x) <= std::abs(x - hi_x)) ? SliderId::PitchMin : SliderId::PitchMax;
+            } else {
+                dragging_slider_ = it->id;
+            }
+            dragging_slider_meta_ = *it;
+            update_slider_from_x(dragging_slider_, x, *it);
+            return;
+        }
+    }
+
+    // Record pressed button — activate on WM_LBUTTONUP (standard desktop & KDE HIG behavior)
+    for (auto it = buttons_.rbegin(); it != buttons_.rend(); ++it) {
+        if (pt_in_rect(x, y, it->rect)) {
+            if (it->enabled) pressed_btn_hash_ = it->hash;
+            request_redraw();
+            return;
+        }
+    }
+    request_redraw();
+}
+
+void AppWindow::on_mouse_up(float x, float y) {
+    mouse_x_ = x;
+    mouse_y_ = y;
+    if (dragging_modal_scrollbar_) {
+        dragging_modal_scrollbar_ = false;
+        return;
+    }
+    if (dragging_scrollbar_) {
+        dragging_scrollbar_ = false;
+        return;
+    }
+    if (dragging_slider_ != SliderId::None) {
+        dragging_slider_ = SliderId::None;
+        if (modal_ == ModalKind::NewBlock || modal_ == ModalKind::NewHabit) {
+            play_pad_preview(comp_pad_);
+        } else {
+            persist_settings();
+            play_pad_preview(settings_.default_pad);
+        }
+        return;
+    }
+    const uint64_t pressed = pressed_btn_hash_;
+    pressed_btn_hash_ = 0;
+    if (pressed != 0) {
+        for (auto it = buttons_.rbegin(); it != buttons_.rend(); ++it) {
+            if (pt_in_rect(x, y, it->rect)) {
+                if (it->hash == pressed && it->enabled && it->on_click) {
+                    auto cb = it->on_click;
+                    cb();
+                }
+                break;
+            }
+        }
+    }
+    request_redraw();
+}
+
+} // namespace lucent::win

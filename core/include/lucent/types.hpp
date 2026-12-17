@@ -1,0 +1,488 @@
+#pragma once
+
+#include <array>
+#include <cstdint>
+#include <string>
+#include <vector>
+
+namespace lucent {
+
+enum class Strictness : int {
+    L1_Gentle = 1,
+    L2_Focused = 2,
+    L3_Lockdown = 3,
+    Rest = 4
+};
+
+enum class LifeBucket : int {
+    Work = 0,
+    Hobby = 1,
+    Fun = 2,
+    Rest = 3
+};
+
+enum class ShelfKind : int {
+    Pending = 0,
+    ToWatch = 1,
+    ToPlay = 2,
+    Hobby = 3
+};
+
+enum class TriggerType : int {
+    Clock = 0,
+    PcUnlock = 1,
+    IdleReturn15m = 2,
+    AfterBlock = 3,
+    HomeWifi = 4,
+    MorningUnlock = 5
+};
+
+enum class PadTimbre : int {
+    Warm = 0,
+    Glass = 1,
+    Velvet = 2,
+    Drift = 3
+};
+
+struct PadConfig {
+    std::string seed = "PAD-4F9A";
+    PadTimbre timbre = PadTimbre::Warm;
+    float min_hz = 200.0f;
+    float max_hz = 500.0f;
+    float step_sec = 0.42f;
+    int note_count = 4;
+    float attack_sec = 0.22f;
+    float release_sec = 1.9f;
+    float warmth_hz = 600.0f; // User-chosen default warmth cutoff
+};
+
+struct MotifNote {
+    float freq_hz = 330.0f;
+    float norm = 0.5f; // 0..1 position inside [min_hz, max_hz]
+};
+
+struct TaskBlock {
+    std::string id;
+    std::string start_time = "16:30";
+    std::string end_time = "17:30";
+    int duration_minutes = 60;
+    std::string title;
+    std::string definition_of_done;
+    std::string context_cluster = "general";
+    Strictness strictness = Strictness::L2_Focused;
+    PadConfig pad{};
+    bool completed = false;
+    bool active = false;
+
+    // Lucent v2 anti-forgetting / anti-inertia fields
+    LifeBucket bucket = LifeBucket::Work;
+    std::string tiny_action;
+    std::string launch_target;
+    bool opt_in_verify = false;
+    bool local_presence_check = false;
+    bool in_todays_three = false;
+    int snooze_count = 0;
+    std::string status = "scheduled"; // scheduled | active | completed | parked_tomorrow | carried_over
+    int64_t scheduled_epoch_s = 0;    // Optional explicit epoch override (0 => derive from start_time HH:MM)
+    uint8_t repeat_days_mask = 0;     // 7-bit weekday bitmask: bit 0=Sun..bit 6=Sat (0=Once, 0x7F=Daily, 0x3E=Weekdays)
+    std::string last_completed_day;   // YYYY-MM-DD logical day bucket when repeating block was last completed
+    std::string allowed_apps;         // Comma-separated per-block whitelist (e.g. "code.exe, blender.exe")
+};
+
+inline bool task_is_repeating(const TaskBlock& t) noexcept {
+    return (t.repeat_days_mask & 0x7Fu) != 0;
+}
+
+inline bool task_scheduled_on_wday(const TaskBlock& t, int tm_wday) noexcept {
+    if (!task_is_repeating(t)) return true;
+    if (tm_wday < 0 || tm_wday > 6) return false;
+    return (t.repeat_days_mask & static_cast<uint8_t>(1u << tm_wday)) != 0;
+}
+
+inline bool task_completed_for_day(const TaskBlock& t, const std::string& day_bucket) noexcept {
+    if (task_is_repeating(t)) {
+        return !day_bucket.empty() && t.last_completed_day == day_bucket;
+    }
+    return t.completed;
+}
+
+inline std::string repeat_mask_label(uint8_t mask) {
+    const uint8_t m = static_cast<uint8_t>(mask & 0x7Fu);
+    if (m == 0) return "Once";
+    if (m == 0x7Fu) return "Daily";
+    if (m == 0x3Eu) return "Weekdays";
+    if (m == 0x41u) return "Weekends";
+    static constexpr int kOrder[7] = {1, 2, 3, 4, 5, 6, 0}; // Mon..Sun
+    static constexpr const char* kNames[7] = {"Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"};
+    std::string out;
+    for (int d : kOrder) {
+        if ((m & static_cast<uint8_t>(1u << d)) != 0) {
+            if (!out.empty()) out += ", ";
+            out += kNames[d];
+        }
+    }
+    return out;
+}
+
+struct HabitTrigger {
+    std::string id;
+    std::string task_id; // Optional linked task ID
+    std::string title;
+    std::string tiny_action;
+    std::string launch_target;
+    TriggerType trigger_type = TriggerType::Clock;
+    std::string trigger_spec; // e.g. "18:00" or "First PC unlock"
+    Strictness strictness = Strictness::L1_Gentle;
+    LifeBucket bucket = LifeBucket::Work;
+    int duration_minutes = 5;
+    PadConfig pad{};
+    bool enabled = true;
+    int64_t last_fired_epoch_s = 0;
+};
+
+struct ShelfItem {
+    std::string id;
+    ShelfKind kind = ShelfKind::Pending;
+    std::string title;
+    int est_minutes = 25;
+    std::string energy_level = "Med"; // Low | Med | High
+    std::string progress_cursor;      // e.g. "Ep 12", "Pt.4", "40%"
+    std::string launch_target;
+    std::string tiny_action;
+    bool completed = false;
+};
+
+struct ServiceGroup {
+    std::string id;
+    std::string name;
+    std::string links_summary;
+    int daily_limit_sec = 900;
+    int sitting_limit_sec = 300;
+    int cooldown_sec = 1800;
+    int reset_hour_local = 4;
+    bool exempt_when_on_task = false;
+};
+
+struct ServiceMapping {
+    std::string id;
+    std::string service_id;
+    std::string platform;   // web | windows | android
+    std::string match_type; // domain | url_prefix | exe | package
+    std::string pattern;
+};
+
+struct UsageSpan {
+    std::string span_id;
+    std::string service_id;
+    std::string device_id;
+    std::string day_bucket; // YYYY-MM-DD anchored to 04:00 AM
+    int64_t start_epoch_s = 0;
+    int64_t end_epoch_s = 0;
+    bool contextual_exempt = false;
+};
+
+struct ReminderEvent {
+    std::string id;
+    std::string source_id;
+    bool is_habit = false;
+    std::string title;
+    std::string tiny_action;
+    std::string launch_target;
+    Strictness strictness = Strictness::L1_Gentle;
+    LifeBucket bucket = LifeBucket::Work;
+    int duration_minutes = 25;
+    PadConfig pad{};
+    std::string trigger_reason; // e.g. "Scheduled 18:00", "Returned from 15m idle"
+    int64_t fire_epoch_s = 0;
+};
+
+struct AppSettings {
+    bool testing_mode = false;
+    bool sightline_enabled = true;
+    bool fullscreen_breakthrough = true;
+    bool close_to_tray = true;
+    bool off_duty = false;
+    bool cloudflare_sync_enabled = false;
+    bool opt_in_verify_default = false;
+    bool local_presence_default = false;
+    bool activity_tracking_enabled = true;
+    bool guard_enforcement_enabled = true;
+    int afk_threshold_sec = 180;
+    int daily_reset_hour = 4;
+    int deep_work_cap_minutes = 240;
+    // Non-punitive rolling consistency goals (replaces fragile consecutive streaks)
+    int consistency_window_days = 20; // 14 | 20 | 30 rolling days
+    int consistency_target_pct = 75;  // 0 (Off) | 60 | 75 | 85
+    int daily_baseline_minutes = 15;  // 5 | 15 | 30 | 45 min Work/Hobby/Focus baseline
+    float mouse_cpi = 800.0f; // Physical mouse sensor DPI/CPI for accurate meter tracking
+    int win_x = -1;
+    int win_y = -1;
+    int win_w = 1040;
+    int win_h = 700;
+    bool win_maximized = false;
+    PadConfig default_pad{};
+};
+
+// Phase 4: Native ActivityWatch Replacement data types
+struct ActivityEvent {
+    int64_t id = 0; // 0 => insert new row; >0 => update existing coalesced row in-place
+    std::string day_bucket;
+    int64_t start_epoch_s = 0;
+    int64_t end_epoch_s = 0;
+    std::string app_exe;
+    std::string window_title;
+    std::string domain;
+    std::string url;
+    std::string category = "Uncategorized";
+    LifeBucket bucket = LifeBucket::Work;
+    bool is_afk = false;
+};
+
+struct CategoryRule {
+    std::string id;
+    std::string pattern;     // lowercase substring match
+    std::string match_field = "any"; // any | exe | title | domain
+    std::string category = "Work";
+    LifeBucket bucket = LifeBucket::Work;
+    int priority = 100;
+};
+
+struct ActivityItemTotal {
+    std::string label;    // app_exe or domain
+    std::string category;
+    LifeBucket bucket = LifeBucket::Work;
+    int64_t seconds = 0;
+};
+
+struct ActivityCategoryTotal {
+    std::string category;
+    LifeBucket bucket = LifeBucket::Work;
+    int64_t seconds = 0;
+};
+
+struct ActivitySummary {
+    int64_t active_seconds = 0;
+    int64_t afk_seconds = 0;
+    int64_t work_seconds = 0;
+    int64_t hobby_seconds = 0;
+    int64_t fun_seconds = 0;
+    int64_t drift_seconds = 0;
+    std::vector<ActivityCategoryTotal> categories;
+    std::vector<ActivityItemTotal> top_apps;
+    std::vector<ActivityItemTotal> top_domains;
+    std::vector<ActivityEvent> timeline;
+};
+
+// Productivity & Progress Statistics (zero fake data — computed strictly from real sessions, activity & milestones)
+struct SessionLog {
+    int64_t id = 0;
+    std::string day_bucket;
+    int64_t started_epoch_s = 0;
+    int64_t ended_epoch_s = 0;
+    int64_t duration_sec = 0;
+    std::string title;
+    LifeBucket bucket = LifeBucket::Work;
+    Strictness strictness = Strictness::L1_Gentle;
+    bool tiny_mode = false;
+    bool completed = true;
+    std::string source_kind = "block"; // block | habit | shelf | ad_hoc
+    bool extended_from_tiny = false;   // Started via 5-min floor and continued/extended
+};
+
+struct MilestoneEvent {
+    int64_t id = 0;
+    std::string day_bucket;
+    int64_t epoch_s = 0;
+    std::string kind;   // habit_done | shelf_progress | off_duty
+    std::string title;
+    std::string detail; // Anchor label ("After Block") or shelf progress cursor ("Ep 13")
+};
+
+struct DailyProgressPoint {
+    std::string day_bucket;
+    std::string short_label; // e.g. "12-16" or "Today"
+    int64_t focus_seconds = 0;
+    int64_t work_seconds = 0;
+    int64_t hobby_seconds = 0;
+    int64_t fun_seconds = 0;
+    int64_t drift_seconds = 0;
+    int completed_blocks = 0;
+    int partial_sessions = 0;
+    int tiny_starts = 0;
+    int habits_done = 0;
+    int shelf_advances = 0;
+    bool qualified = false;   // Met daily baseline (block, habit, or >= baseline Work+Hobby/Focus)
+    bool light_day = false;   // Partial effort / 5-min start / shelf progress below full baseline
+    bool within_quota = true; // Stayed within configured daily service limits
+};
+
+struct ProgressOptions {
+    int range_days = 7; // 1 = Today, 7 = 7 Days, 30 = 30 Days, <= 0 = All time
+    int consistency_window_days = 20;
+    int consistency_target_pct = 75;
+    int daily_baseline_minutes = 15;
+};
+
+struct ProgressSummary {
+    // Selected range totals (Today / 7 Days / 30 Days)
+    int64_t focus_seconds = 0;
+    int completed_blocks = 0;
+    int partial_sessions = 0;
+    int tiny_starts = 0;
+    int tiny_breakthroughs = 0; // 5-min starts that completed or extended into flow
+    int64_t tiny_breakthrough_seconds = 0;
+
+    // Resilient Rolling Consistency (never resets to 0 on a missed day)
+    int consistency_window_days = 20;
+    int consistency_target_pct = 75;
+    int consistency_target_days = 15;
+    int qualified_days = 0;
+    int light_days = 0;
+    int consistency_pct = 0; // 0..100
+    bool goal_met = false;
+
+    // Chosen Life Balance vs. Mindless Drift (selected range)
+    int intentional_pct = -1; // 0..100, or -1 if no active time recorded yet
+    int64_t work_seconds = 0;
+    int64_t hobby_seconds = 0;
+    int64_t fun_seconds = 0;
+    int64_t drift_seconds = 0;
+    int64_t prior_drift_seconds = -1; // -1 when prior equal window has no recorded activity
+
+    // Guard Quota Adherence (selected range, when service limits exist)
+    int quota_tracked_days = 0;
+    int quota_within_days = 0;
+
+    // Habits, Personal Shelves & Guilt-Free Off-Duty (selected range)
+    int habits_done = 0;
+    std::string top_habit_anchor;
+    int shelf_advances = 0;
+    int off_duty_evenings = 0;
+
+    // Chronotype / Best Focus Window (computed from recent 30d sessions + Work/Hobby activity)
+    std::string best_focus_window;
+    int best_focus_window_pct = 0;
+    std::array<int64_t, 4> focus_by_period{}; // [Morning, Afternoon, Evening, Late]
+
+    // Visual series (chronological oldest -> today)
+    std::vector<DailyProgressPoint> rolling_days;
+    std::vector<DailyProgressPoint> daily_14d;
+    std::vector<SessionLog> recent_wins;
+};
+
+enum class GuardVerdict : int {
+    Allow = 0,
+    Block = 1,
+    Uncertain = 2
+};
+
+struct GuardEntry {
+    std::string context_cluster;
+    std::string target; // URL / domain + title
+    GuardVerdict verdict = GuardVerdict::Allow;
+    float confidence = 0.95f;
+    std::string source = "cache"; // tier0-rule | cache | decision-2 | hydrogen | offline
+    std::string category = "study_research";
+    bool pinned = false;
+};
+
+struct VerificationResult {
+    bool passed = false;
+    float dod_probability = 0.44f;
+    int effort_score = 3;
+    std::string model = "gemini-decision-2";
+    std::string reasoning;
+    bool appealed = false;
+    int points_awarded = 0;
+    int unlock_minutes_awarded = 0;
+};
+
+struct EmergencyExitRecord {
+    std::string timestamp;
+    std::string task_title;
+    std::string justification;
+    bool escalated = false;
+    int64_t id = 0;
+    std::string reflection;
+};
+
+struct RewardItem {
+    std::string id;
+    std::string name;
+    int cost_points = 100;
+};
+
+struct TelemetrySnapshot {
+    double mouse_meters_week = 0.0;
+    double mouse_meters_year = 0.0;
+    uint64_t keystrokes_month = 0;
+    uint64_t clicks_week = 0;
+    double verified_pass_rate = 0.0;
+    int focus_score = 0;
+    int pct_deep = 0;
+    int pct_study = 0;
+    int pct_admin = 0;
+    int pct_idle = 0;
+    int pct_blocked = 0;
+
+    // Aggregate virtual-key counts for 30 visual keys (zero raw text logging!)
+    std::array<uint32_t, 30> key_heat{};
+    // Normalized 16x9 screen mouse dwell grid
+    static constexpr int kMouseGridW = 16;
+    static constexpr int kMouseGridH = 9;
+    std::array<float, kMouseGridW * kMouseGridH> mouse_grid{};
+};
+
+inline const char* strictness_label(Strictness s) noexcept {
+    switch (s) {
+    case Strictness::L1_Gentle:   return "Gentle";
+    case Strictness::L2_Focused:  return "Focused";
+    case Strictness::L3_Lockdown: return "Lockdown";
+    case Strictness::Rest:        return "Rest";
+    }
+    return "Focused";
+}
+
+inline const char* bucket_label(LifeBucket b) noexcept {
+    switch (b) {
+    case LifeBucket::Work:  return "Work";
+    case LifeBucket::Hobby: return "Hobby";
+    case LifeBucket::Fun:   return "Fun";
+    case LifeBucket::Rest:  return "Rest";
+    }
+    return "Work";
+}
+
+inline const char* shelf_kind_label(ShelfKind k) noexcept {
+    switch (k) {
+    case ShelfKind::Pending: return "Pending";
+    case ShelfKind::ToWatch: return "To-Watch";
+    case ShelfKind::ToPlay:  return "To-Play";
+    case ShelfKind::Hobby:   return "Hobbies";
+    }
+    return "Pending";
+}
+
+inline const char* trigger_type_label(TriggerType t) noexcept {
+    switch (t) {
+    case TriggerType::Clock:         return "Clock";
+    case TriggerType::PcUnlock:      return "System Unlock";
+    case TriggerType::IdleReturn15m: return "Idle 15 min";
+    case TriggerType::AfterBlock:    return "After Block";
+    case TriggerType::HomeWifi:      return "Home Wi-Fi";
+    case TriggerType::MorningUnlock: return "Morning Unlock";
+    }
+    return "Clock";
+}
+
+inline const char* timbre_label(PadTimbre t) noexcept {
+    switch (t) {
+    case PadTimbre::Warm:   return "Warm";
+    case PadTimbre::Glass:  return "Glass";
+    case PadTimbre::Velvet: return "Velvet";
+    case PadTimbre::Drift:  return "Drift";
+    }
+    return "Warm";
+}
+
+} // namespace lucent

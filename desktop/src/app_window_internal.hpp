@@ -1,0 +1,88 @@
+#pragma once
+
+#include "app_window.hpp"
+#include "lucent/pad_synth.hpp"
+#include "theme.hpp"
+
+#include <algorithm>
+#include <cmath>
+#include <cstdio>
+#include <ctime>
+#include <string>
+
+namespace lucent::win::detail {
+
+constexpr UINT_PTR kTimerSecId   = 3;
+constexpr UINT kMsgTrayIcon      = WM_APP + 10;
+constexpr UINT kMsgActivityChg   = WM_APP + 55;
+constexpr UINT kMsgGeminiResult  = WM_APP + 56;
+constexpr UINT kMsgBrowserAct    = WM_APP + 57;
+constexpr UINT kTrayIconId       = 1001;
+constexpr UINT kCmdTrayOpen      = 2001;
+constexpr UINT kCmdTrayQuick     = 2002;
+constexpr UINT kCmdTraySight     = 2003;
+constexpr UINT kCmdTrayQuit      = 2004;
+
+constexpr const wchar_t* kKeyLabels[30] = {
+    L"Q", L"W", L"E", L"R", L"T", L"Y", L"U", L"I", L"O", L"P", L"Bksp",
+    L"A", L"S", L"D", L"F", L"G", L"H", L"J", L"K", L"L", L"Enter",
+    L"Shift", L"Z", L"X", L"C", L"V", L"B", L"N", L"M", L"Space"
+};
+
+inline bool pt_in_rect(float x, float y, D2D1_RECT_F r) noexcept {
+    return x >= r.left && x <= r.right && y >= r.top && y <= r.bottom;
+}
+
+inline int64_t now_epoch() noexcept {
+    return static_cast<int64_t>(std::time(nullptr));
+}
+
+inline int64_t qpc_now() noexcept {
+    LARGE_INTEGER li{};
+    QueryPerformanceCounter(&li);
+    return li.QuadPart;
+}
+
+inline float exp_lerp(float cur, float target, float speed, float dt) noexcept {
+    const float k = 1.0f - std::exp(-speed * dt);
+    const float next = cur + (target - cur) * k;
+    return (std::abs(target - next) < 0.0015f) ? target : next;
+}
+
+inline D2D1_COLOR_F lerp_col(D2D1_COLOR_F a, D2D1_COLOR_F b, float t) noexcept {
+    t = std::clamp(t, 0.0f, 1.0f);
+    return D2D1_COLOR_F{
+        a.r + (b.r - a.r) * t,
+        a.g + (b.g - a.g) * t,
+        a.b + (b.b - a.b) * t,
+        a.a + (b.a - a.a) * t
+    };
+}
+
+inline std::string now_timestamp_short() {
+    std::time_t tt = std::time(nullptr);
+    std::tm tm_val{};
+    localtime_s(&tm_val, &tt);
+    char buf[32]{};
+    std::snprintf(buf, sizeof(buf), "%02d-%02d %02d:%02d",
+                  tm_val.tm_mon + 1, tm_val.tm_mday, tm_val.tm_hour, tm_val.tm_min);
+    return std::string(buf);
+}
+
+inline std::wstring format_duration_hm(int64_t secs) {
+    const int64_t s = std::max<int64_t>(0, secs);
+    wchar_t buf[32]{};
+    if (s >= 3600) {
+        const long long h = static_cast<long long>(s / 3600);
+        const long long m = static_cast<long long>((s % 3600) / 60);
+        if (m > 0) std::swprintf(buf, 32, L"%lld h %lld min", h, m);
+        else std::swprintf(buf, 32, L"%lld h", h);
+    } else if (s >= 60) {
+        std::swprintf(buf, 32, L"%lld min", static_cast<long long>(s / 60));
+    } else {
+        std::swprintf(buf, 32, L"%lld s", static_cast<long long>(s));
+    }
+    return std::wstring(buf);
+}
+
+} // namespace lucent::win::detail

@@ -1,0 +1,1 @@
+-keep class com.lucent.app.LucentCore { native <methods>; }

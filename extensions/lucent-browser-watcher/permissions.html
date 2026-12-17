@@ -1,0 +1,41 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Lucent Guard — Site Access</title>
+  <style>
+    :root { color-scheme: light dark; }
+    body {
+      margin: 0;
+      min-height: 100vh;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      font-family: "Segoe UI", system-ui, sans-serif;
+      background: Canvas;
+      color: CanvasText;
+    }
+    main { width: 420px; max-width: calc(100vw - 32px); }
+    h1 { font-size: 20px; font-weight: 600; margin: 0 0 8px; }
+    p { font-size: 14px; line-height: 1.45; margin: 0 0 20px; opacity: 0.8; }
+    button {
+      font: 600 13px "Segoe UI", system-ui, sans-serif;
+      height: 34px;
+      padding: 0 16px;
+      border-radius: 8px;
+      border: none;
+      background: AccentColor;
+      color: AccentColorText;
+    }
+    [hidden] { display: none; }
+  </style>
+</head>
+<body>
+  <main>
+    <h1 id="title">Allow Lucent Guard on websites</h1>
+    <p id="text">Site access is needed to show the block overlay on blocked tabs.</p>
+    <button id="grant">Allow Access</button>
+  </main>
+  <script src="permissions.js"></script>
+</body>
+</html>

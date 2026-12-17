@@ -1,0 +1,537 @@
+#pragma once
+
+#include "activity_watcher_win.hpp"
+#include "audio_mute_win.hpp"
+#include "audio_win.hpp"
+#include "guard_overlay_win.hpp"
+#include "lucent/activity.hpp"
+#include "lucent/decision_cache.hpp"
+#include "lucent/guard_engine.hpp"
+#include "lucent/scheduler.hpp"
+#include "lucent/sqlite_store.hpp"
+#include "platform_win.hpp"
+#include "reminder_overlay_win.hpp"
+#include "sightline_pill_win.hpp"
+#include "telemetry_win.hpp"
+
+#include <d2d1_1.h>
+#include <d3d11.h>
+#include <dwrite.h>
+#include <dxgi1_5.h>
+#include <shellapi.h>
+#include <wrl/client.h>
+
+#include <atomic>
+#include <cstdint>
+#include <deque>
+#include <functional>
+#include <memory>
+#include <mutex>
+#include <string>
+#include <unordered_map>
+#include <unordered_set>
+#include <vector>
+
+namespace lucent::win {
+
+enum class NavPage : int {
+    Today = 0,
+    Schedule = 1,
+    Shelves = 2,
+    Stats = 3,
+    Guard = 4,
+    Settings = 5
+};
+
+enum class ModalKind : int {
+    None = 0,
+    NewBlock = 1,
+    NewHabit = 2,
+    NewShelfItem = 3,
+    NewQuota = 4,
+    SoftBlockEnd = 5,
+    BarrierTriage = 6,
+    ShutdownRitual = 7,
+    EmergencyExit = 8,
+    CalibrateMouse = 9,
+    ConfirmClearData = 10,
+    CategoryRules = 11,
+    EditCategoryRule = 12,
+    ProgressGoals = 13,
+    GuardAppeal = 14
+};
+
+enum class UndoKind : int {
+    None = 0,
+    Task = 1,
+    Habit = 2,
+    Shelf = 3,
+    ServiceGroup = 4,
+    CategoryRule = 5
+};
+
+enum class SliderId : int {
+    None = 0,
+    PitchMin,
+    PitchMax,
+    Speed,
+    Notes,
+    Attack,
+    Tail,
+    Warmth
+};
+
+enum class TextFieldId : int {
+    None = 0,
+    BlockTitle,
+    BlockTime,
+    BlockTiny,
+    BlockLaunch,
+    BlockAllowedApps,
+    ShelfTitle,
+    ShelfTiny,
+    ShelfLaunch,
+    ShelfProgress,
+    QuotaName,
+    QuotaLinks,
+    QuotaMins,
+    GuardTestInput,
+    ExitReason,
+    MouseCpiInput,
+    ActivityFilter,
+    CatPattern,
+    CatName,
+    AppealReason
+};
+
+struct HitButton {
+    D2D1_RECT_F rect{};
+    uint64_t hash = 0;
+    std::function<void()> on_click;
+    bool enabled = true;
+};
+
+struct HitSlider {
+    D2D1_RECT_F rect{};
+    SliderId id = SliderId::None;
+    float min_val = 0.0f;
+    float max_val = 1.0f;
+    bool is_dual = false;
+};
+
+struct HitField {
+    D2D1_RECT_F rect{};
+    TextFieldId id = TextFieldId::None;
+};
+
+class AppWindow {
+public:
+    explicit AppWindow(bool use_memory_db = false);
+    ~AppWindow();
+
+    bool create(HINSTANCE hInstance, int nCmdShow);
+    int run();
+
+    // Automated visual QA capture
+    bool run_visual_qa(const std::wstring& out_dir);
+    // Real GPU FPS benchmark (uncapped DXGI Flip-Discard Present(0) on actual local GPU)
+    bool run_gpu_benchmark(const std::wstring& out_file);
+
+private:
+    static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp);
+    LRESULT handle_message(UINT msg, WPARAM wp, LPARAM lp);
+
+    // Hardware D3D11 + Direct2D 1.1 + DXGI 1.2 Flip-Model pipeline (zero per-frame allocations)
+    bool create_d2d_resources();
+    bool ensure_gpu_resources();
+    void discard_gpu_resources();
+    bool resize_swapchain(UINT w_px, UINT h_px);
+    bool create_cached_brushes();
+    void rebuild_backdrop_bitmap(float w_dip, float h_dip);
+    void rebuild_heatmap_bitmap(bool clicks);
+
+    // System Tray (close-to-tray with ZERO GPU rendering in background)
+    void init_tray_icon();
+    void remove_tray_icon();
+    void hide_to_tray();
+    void restore_from_tray();
+    void show_tray_menu();
+    static HICON create_lucent_icon();
+
+    void reload_cache();
+    void refresh_service_usage_cache();
+    void refresh_activity_summary();
+    void refresh_progress_summary();
+    void reclassify_and_refresh();
+    void persist_settings();
+    void persist_telemetry();
+    void flush_dirty_state(bool finalize_open_intervals);
+    void sample_activity_and_guard(bool from_win_event);
+    void handle_guard_shield_action(const GuardShieldEvent& ev, GuardShieldAction act);
+    void sync_browser_guard_policy();
+    void process_browser_actions();
+    void refresh_gemini_key_status();
+    bool promote_desktop_app_to_task_whitelist(const std::string& task_id, const std::string& app_exe);
+    void open_guard_appeal_modal(const GuardShieldEvent& ev);
+    void submit_guard_appeal();
+    void dispatch_async_gemini_check(const std::string& ctx, const std::string& dod,
+                                     const GuardTarget& tgt, bool update_tester_ui);
+    void dispatch_async_hydrogen_exit_reflection(int64_t exit_row_id,
+                                                 const std::string& task_title,
+                                                 const std::string& justification,
+                                                 const std::vector<EmergencyExitRecord>& prior_exits);
+    void process_completed_gemini_results();
+    void import_activitywatch_file();
+    void export_activity_file();
+    void save_window_geometry();
+    void update_window_title();
+    bool animations_enabled() const noexcept;
+    void on_one_second_tick();
+    bool step_animations(float dt);
+    void request_redraw() noexcept { dirty_ = true; }
+    void switch_page(NavPage p);
+    void open_modal(ModalKind m, bool keep_edit_state = false);
+    void open_edit_task(const TaskBlock& t);
+    void open_edit_habit(const HabitTrigger& h);
+    void open_edit_shelf(const ShelfItem& s);
+    void open_edit_quota(const ServiceGroup& g);
+    void open_edit_category_rule(const CategoryRule& r);
+    void open_quick_categorize(const std::string& pattern, const std::string& match_field,
+                               const std::string& current_cat, LifeBucket current_bucket);
+    void close_modal();
+    void dispatch_reminders(const std::vector<ReminderEvent>& evs);
+    void show_next_queued_reminder();
+    void handle_reminder_action(const ReminderEvent& ev, ReminderAction act);
+    void refresh_sightline();
+    std::wstring* active_field_buffer();
+    void cycle_modal_field(bool reverse = false);
+    std::wstring validate_active_modal() const;
+    void submit_active_modal();
+    void perform_undo();
+    void run_guard_rule_tester();
+    std::string build_real_coach_digest() const;
+
+    void render(bool uncapped_present = false);
+    void draw_sidebar(float sb_w, float h);
+    void draw_nav_icon(NavPage p, float cx, float cy, D2D1_COLOR_F col);
+    float draw_page_today(D2D1_RECT_F view, float y);
+    float draw_page_schedule(D2D1_RECT_F view, float y);
+    float draw_page_shelves(D2D1_RECT_F view, float y);
+    float draw_page_stats(D2D1_RECT_F view, float y);
+    float draw_page_guard(D2D1_RECT_F view, float y);
+    float draw_page_settings(D2D1_RECT_F view, float y);
+    void draw_tune_panel(D2D1_RECT_F rect, PadConfig& target_cfg, bool is_composer);
+    void draw_modal(float w, float h);
+    void draw_scrollbar(D2D1_RECT_F view);
+    void draw_toast(float w, float h);
+
+    // Zero-allocation drawing primitives
+    void fill_cached_grad_rrect(D2D1_RECT_F r, float rad, ID2D1LinearGradientBrush* grad);
+    void draw_glass_card(D2D1_RECT_F r, float rad = 12.0f);
+    void draw_glass_well(D2D1_RECT_F r, bool highlight = false, float rad = 8.0f);
+    void draw_pill(D2D1_RECT_F r, const std::wstring& txt, D2D1_COLOR_F bg, D2D1_COLOR_F fg);
+    void draw_inline_message(D2D1_RECT_F r, const std::wstring& msg, int severity); // 0=info, 1=warn, 2=error, 3=positive
+    void draw_placeholder_message(D2D1_RECT_F r, const std::wstring& title, const std::wstring& desc,
+                                  const std::wstring& action_label, const char* action_id, std::function<void()> on_action);
+    void draw_button(D2D1_RECT_F r, const std::wstring& label, const char* id, int style, std::function<void()> on_click, bool enabled = true);
+    void draw_button_dyn(D2D1_RECT_F r, const std::wstring& label, const std::string& id, int style, std::function<void()> on_click, bool enabled = true);
+    void draw_text_input(D2D1_RECT_F r, TextFieldId id, const std::wstring& value, const std::wstring& placeholder);
+    void draw_toggle_row(D2D1_RECT_F r, const std::wstring& label, const std::wstring& sub, bool on, const char* id, std::function<void()> on_click);
+    void draw_single_slider(D2D1_RECT_F r, SliderId id, const std::wstring& label, const std::wstring& value_str, float val, float lo, float hi);
+    void draw_dual_pitch_slider(D2D1_RECT_F r, const PadConfig& cfg);
+    void draw_text(const std::wstring& s, D2D1_RECT_F r, IDWriteTextFormat* fmt, D2D1_COLOR_F col);
+
+    void on_mouse_move(float x, float y);
+    void on_mouse_down(float x, float y);
+    void on_mouse_up(float x, float y);
+    void on_mouse_leave();
+    void on_mouse_wheel(int delta);
+    void on_key_down(WPARAM vk);
+    void on_char(wchar_t ch);
+    void update_slider_from_x(SliderId id, float x, const HitSlider& hs);
+    void play_pad_preview(const PadConfig& cfg);
+    void show_toast(const std::wstring& msg, bool with_undo = false);
+    bool save_window_bmp(const std::wstring& path);
+    D2D1_RECT_F clip_hit_rect(D2D1_RECT_F r) const noexcept;
+
+    static uint64_t hash_id(const char* s, size_t len) noexcept;
+    static std::wstring to_wide(const std::string& utf8);
+    static std::wstring format_mmss(int secs);
+    static std::wstring format_meters(double m);
+    static std::wstring format_count(uint64_t n);
+    static const wchar_t* strict_word(Strictness s) noexcept;
+
+    HWND hwnd_ = nullptr;
+    HINSTANCE hinst_ = nullptr;
+    float dpi_ = 96.0f;
+    bool wts_registered_ = false;
+    bool qa_mode_ = false;
+    bool in_tray_ = false;
+    bool quitting_ = false;
+    bool tray_added_ = false;
+    HICON tray_icon_ = nullptr;
+
+    // D3D11 + Direct2D 1.1 + DXGI 1.2 Flip-Model resources
+    Microsoft::WRL::ComPtr<ID2D1Factory1> d2d_factory_;
+    Microsoft::WRL::ComPtr<IDWriteFactory> dwrite_;
+    Microsoft::WRL::ComPtr<ID3D11Device> d3d_dev_;
+    Microsoft::WRL::ComPtr<ID3D11DeviceContext> d3d_ctx_;
+    Microsoft::WRL::ComPtr<ID2D1Device> d2d_dev_;
+    Microsoft::WRL::ComPtr<ID2D1DeviceContext> dc_;
+    Microsoft::WRL::ComPtr<IDXGISwapChain1> swapchain_;
+    Microsoft::WRL::ComPtr<ID2D1Bitmap1> target_bmp_;
+    bool allow_tearing_ = false;
+    UINT swap_w_ = 0;
+    UINT swap_h_ = 0;
+
+    // Cached static brushes + pre-baked GPU backdrop bitmap (ZERO per-frame allocations!)
+    Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> brush_;
+    Microsoft::WRL::ComPtr<ID2D1LinearGradientBrush> grad_card_;
+    Microsoft::WRL::ComPtr<ID2D1LinearGradientBrush> grad_card_rim_;
+    Microsoft::WRL::ComPtr<ID2D1LinearGradientBrush> grad_jewel_;
+    Microsoft::WRL::ComPtr<ID2D1LinearGradientBrush> grad_emerald_;
+    Microsoft::WRL::ComPtr<ID2D1LinearGradientBrush> grad_crimson_;
+    Microsoft::WRL::ComPtr<ID2D1LinearGradientBrush> grad_glass_;
+    Microsoft::WRL::ComPtr<ID2D1LinearGradientBrush> grad_nav_;
+    Microsoft::WRL::ComPtr<ID2D1LinearGradientBrush> grad_modal_;
+    Microsoft::WRL::ComPtr<ID2D1Bitmap1> backdrop_bmp_;
+    float backdrop_w_ = 0.0f;
+    float backdrop_h_ = 0.0f;
+    bool backdrop_off_duty_ = false;
+
+    // Smooth GPU thermal mouse heatmap textures (Move + Clicks, 256x144 BGRA, zero per-frame blur!)
+    Microsoft::WRL::ComPtr<ID2D1Bitmap1> move_heat_bmp_;
+    Microsoft::WRL::ComPtr<ID2D1Bitmap1> click_heat_bmp_;
+    bool move_heat_dirty_ = true;
+    bool click_heat_dirty_ = true;
+
+    Microsoft::WRL::ComPtr<IDWriteTextFormat> fmt_h1_;
+    Microsoft::WRL::ComPtr<IDWriteTextFormat> fmt_h2_;
+    Microsoft::WRL::ComPtr<IDWriteTextFormat> fmt_body_;
+    Microsoft::WRL::ComPtr<IDWriteTextFormat> fmt_body_bold_;
+    Microsoft::WRL::ComPtr<IDWriteTextFormat> fmt_small_;
+    Microsoft::WRL::ComPtr<IDWriteTextFormat> fmt_small_center_;
+    Microsoft::WRL::ComPtr<IDWriteTextFormat> fmt_small_right_;
+    Microsoft::WRL::ComPtr<IDWriteTextFormat> fmt_mono_;
+    Microsoft::WRL::ComPtr<IDWriteTextFormat> fmt_mono_big_;
+    Microsoft::WRL::ComPtr<IDWriteTextFormat> fmt_mono_right_;
+
+    // Real engines
+    SqliteStore db_;
+    SchedulerEngine sched_;
+    DecisionCache guard_cache_;
+    ActivityTracker activity_tracker_;
+    GuardEngine guard_engine_;
+    WindowsTelemetry win_tel_;
+    ActivityWatcherWin activity_watcher_;
+    AudioPlayer audio_;
+    AppAudioMuter audio_muter_;
+    SightlinePillWindow sightline_;
+    ReminderOverlayWindow reminder_win_;
+    GuardOverlayWindow guard_overlay_;
+    std::deque<ReminderEvent> pending_reminders_;
+    uint64_t suspend_tick_ms_ = 0;
+
+    AppSettings settings_{};
+    SqliteStore::PersistedTelemetry telemetry_{};
+    std::vector<TaskBlock> tasks_;
+    std::vector<HabitTrigger> habits_;
+    std::vector<ShelfItem> shelves_;
+    std::vector<ServiceGroup> services_;
+    std::vector<CategoryRule> category_rules_;
+    std::vector<EmergencyExitRecord> exits_;
+    std::unordered_map<std::string, int64_t> service_used_sec_;
+    ActivitySummary activity_summary_{};
+    ProgressSummary progress_summary_{};
+    LiveWindowSnapshot live_snap_{};
+    ForegroundInfo live_fg_{};
+    bool telemetry_enabled_ = true;
+    bool telemetry_dirty_ = false;
+    int periodic_flush_sec_ = 0;
+    int activity_ui_refresh_sec_ = 0;
+    uint32_t prev_idle_sec_ = 0;
+
+    // Guard enforcement & async Gemini worker state
+    HWND last_shielded_hwnd_ = nullptr;
+    int64_t last_shield_epoch_s_ = 0;
+    std::string last_shield_key_;
+    bool gemini_key_available_ = false;
+    struct PendingGeminiResult {
+        GuardEntry entry{};
+        GuardTarget target{};
+        std::string task_id;
+        std::string norm_key;
+        bool update_tester_ui = false;
+    };
+    struct PendingExitReflection {
+        int64_t exit_row_id = 0;
+        std::string reflection;
+    };
+    struct PendingAppealResult {
+        bool network_ok = false;
+        bool passed = false;
+        std::string reasoning;
+        GuardShieldEvent event{};
+    };
+    std::shared_ptr<std::atomic<bool>> ai_alive_ = std::make_shared<std::atomic<bool>>(true);
+    std::mutex ai_mu_;
+    std::deque<PendingGeminiResult> ai_completed_;
+    std::deque<PendingExitReflection> ai_exit_reflections_;
+    std::deque<PendingAppealResult> ai_appeals_;
+    struct PendingGeminiFailure {
+        std::string norm_key;
+        bool update_tester_ui = false;
+    };
+    std::deque<PendingGeminiFailure> ai_failed_;
+    std::unordered_map<std::string, int64_t> ai_inflight_;
+    // Targets whose Tier 3 check failed: blocked in memory only (never cached) until a check succeeds.
+    std::unordered_set<std::string> offline_blocked_;
+    // Shield currently shown for an offline block, so retries continue while the shield has focus.
+    bool offline_shield_active_ = false;
+    std::string offline_shield_key_;
+    GuardTarget offline_shield_target_{};
+
+    // High-FPS animation & dirty-driven idle state
+    NavPage page_ = NavPage::Today;
+    ModalKind modal_ = ModalKind::None;
+    float nav_pill_y_ = 64.0f;
+    float page_anim_ = 1.0f;
+    float modal_anim_ = 0.0f;
+    float tune_modal_anim_ = 0.0f;
+    float modal_scroll_y_ = 0.0f;
+    float modal_scroll_target_ = 0.0f;
+    float modal_content_h_ = 0.0f;
+    float modal_viewport_h_ = 0.0f;
+    float prog_anim_ = 0.0f;
+    float scroll_y_ = 0.0f;
+    float scroll_target_ = 0.0f;
+    float content_height_ = 0.0f;
+    float viewport_height_ = 500.0f;
+    int64_t qpc_freq_ = 1;
+    int64_t last_qpc_ = 0;
+    bool dirty_ = true;
+    bool animating_ = false;
+    uint64_t last_blink_phase_ = 0;
+    std::unordered_map<uint64_t, float> hover_anim_;
+    float live_fps_ = 0.0f;
+
+    // Interactive view state
+    int suggestion_idx_ = 0;
+    bool suggestion_hidden_ = false;
+    bool shutdown_show_sugg_ = false;
+    bool tune_open_modal_ = false;
+    bool strict_help_pinned_ = false;
+    bool strict_help_hovered_ = false;
+    D2D1_RECT_F strict_help_rect_{};
+    bool modal_submit_attempted_ = false;
+    bool return_to_categories_modal_ = false;
+
+    int comp_bucket_ = 0;
+    int comp_dur_min_ = 25;
+    Strictness comp_strict_ = Strictness::L2_Focused;
+    uint8_t comp_repeat_mask_ = 0;
+    bool comp_repeat_custom_ = false;
+    TriggerType comp_habit_trigger_ = TriggerType::PcUnlock;
+    PadConfig comp_pad_{};
+    std::wstring in_block_title_;
+    std::wstring in_block_time_ = L"19:00";
+    std::wstring in_block_tiny_;
+    std::wstring in_block_launch_;
+    std::wstring in_block_allowed_;
+
+    // Tier 4 Guard Appeal modal state
+    GuardShieldEvent appeal_event_{};
+    std::wstring in_appeal_reason_;
+    bool appeal_pending_ = false;
+    std::wstring appeal_feedback_;
+    bool appeal_feedback_ok_ = false;
+
+    int shelf_tab_ = 0;
+    int comp_shelf_kind_ = 0;
+    std::wstring in_shelf_title_;
+    std::wstring in_shelf_tiny_;
+    std::wstring in_shelf_launch_;
+    std::wstring in_shelf_progress_;
+    std::string editing_id_; // Empty = creating new item; non-empty = editing existing ID
+
+    int stats_mode_ = 0;  // 0 = Progress, 1 = Activity (ActivityWatch), 2 = Input (Keyboard & Mouse)
+    int stats_range_ = 0; // 0 = Today, 1 = 7 Days, 2 = 30 Days, 3 = All
+    int stats_tab_ = 0;   // Input sub-tab: 0 = Keyboard, 1 = Mouse Move, 2 = Mouse Clicks
+    int hovered_key_idx_ = -1;
+    std::wstring in_activity_filter_;
+    struct TimelineHit {
+        D2D1_RECT_F rect{};
+        std::wstring tooltip;
+    };
+    std::vector<TimelineHit> timeline_hits_;
+    int hovered_timeline_idx_ = -1;
+    std::vector<D2D1_RECT_F> progress_bar_rects_;
+    int hovered_progress_bar_ = -1;
+    std::vector<D2D1_RECT_F> consistency_tile_rects_;
+    int hovered_consistency_tile_ = -1;
+
+    // Progress Goals modal temporary selections
+    int comp_goal_window_ = 20;
+    int comp_goal_target_pct_ = 75;
+    int comp_goal_baseline_min_ = 15;
+
+    // Manual Activity Category Rule modal state
+    std::wstring in_cat_pattern_;
+    std::wstring in_cat_name_;
+    int comp_cat_field_ = 0;  // 0 = any, 1 = exe (App), 2 = domain (Website), 3 = title
+    int comp_cat_bucket_ = 0; // 0 = Work, 1 = Hobby, 2 = Fun, 3 = Mindless Drift
+
+    std::wstring in_quota_name_;
+    std::wstring in_quota_links_;
+    std::wstring in_quota_mins_ = L"15";
+    std::wstring in_guard_test_;
+    std::wstring guard_test_result_;
+    bool guard_test_allowed_ = true;
+
+    int exit_tab_ = 0;
+    std::wstring in_exit_reason_;
+
+    // Mouse CPI Calibration state
+    int cal_ref_idx_ = 0;
+    std::wstring in_mouse_cpi_ = L"800";
+    double cal_measured_cpi_ = 0.0;
+
+    TextFieldId focused_field_ = TextFieldId::None;
+    bool field_all_selected_ = false;
+    bool clipping_hits_ = false;
+    bool modal_clipping_hits_ = false;
+    bool tracking_mouse_ = false;
+    uint64_t pressed_btn_hash_ = 0;
+    bool dragging_scrollbar_ = false;
+    bool dragging_modal_scrollbar_ = false;
+    D2D1_RECT_F scrollbar_track_{};
+    D2D1_RECT_F modal_scrollbar_track_{};
+    D2D1_RECT_F modal_body_clip_{};
+    float scrollbar_drag_offset_ = 0.0f;
+    std::vector<HitButton> buttons_;
+    std::vector<HitSlider> sliders_;
+    std::vector<HitField> fields_;
+    std::vector<D2D1_RECT_F> key_rects_;
+    D2D1_RECT_F content_clip_{};
+    float mouse_x_ = -1.0f;
+    float mouse_y_ = -1.0f;
+    SliderId dragging_slider_ = SliderId::None;
+    HitSlider dragging_slider_meta_{};
+
+    std::wstring toast_msg_;
+    uint64_t toast_until_ms_ = 0;
+    bool toast_has_undo_ = false;
+    UndoKind undo_kind_ = UndoKind::None;
+    TaskBlock undo_task_{};
+    HabitTrigger undo_habit_{};
+    ShelfItem undo_shelf_{};
+    ServiceGroup undo_service_{};
+    CategoryRule undo_cat_rule_{};
+    int64_t utility_unlock_until_epoch_ = 0;
+
+    int motif_anim_step_ = -1;
+    uint64_t motif_play_start_ms_ = 0;
+    PadConfig motif_playing_cfg_{};
+};
+
+} // namespace lucent::win

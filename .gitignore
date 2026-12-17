@@ -1,0 +1,10 @@
+build/
+android/.gradle/
+android/build/
+android/app/build/
+android/app/.cxx/
+android/local.properties
+*.cfg
+lucent-coach-export.md
+.DS_Store
+android/.kotlin/

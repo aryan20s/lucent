@@ -1,0 +1,136 @@
+#pragma once
+
+#include "lucent/sqlite_store.hpp"
+#include "lucent/types.hpp"
+
+#include <cstdint>
+#include <optional>
+#include <string>
+#include <unordered_set>
+#include <vector>
+
+namespace lucent {
+
+struct SightlineStatus {
+    bool should_show = false;
+    bool is_active = false;
+    bool is_running = false;
+    std::string title;
+    std::string timing;
+};
+
+struct ActiveSession {
+    bool active = false;
+    bool running = false;
+    bool tiny_mode = false;          // "5 min" entry floor
+    bool extended_from_tiny = false; // Started in 5-min mode and extended into flow
+    bool soft_ended = false;         // Hit 00:00 -> awaiting [Extend 15 min] or [Complete Block]
+    std::string task_id;
+    std::string source_kind = "block"; // block | habit | shelf | ad_hoc
+    std::string habit_anchor;          // Trigger label when started from a habit reminder
+    std::string title;
+    std::string context_cluster;       // Clean task title/cluster (without " (5 min)" suffix) for cache & Guard
+    std::string definition_of_done;
+    std::string tiny_action;
+    std::string launch_target;
+    std::string allowed_apps;          // Per-block whitelist synced from TaskBlock::allowed_apps
+    LifeBucket bucket = LifeBucket::Work;
+    Strictness strictness = Strictness::L1_Gentle;
+    PadConfig pad{};
+    int total_seconds = 0;
+    int remaining_seconds = 0;
+    int elapsed_seconds = 0;
+    int64_t started_epoch_s = 0;
+};
+
+struct SchedulerTickResult {
+    bool soft_block_ended = false;
+    std::vector<ReminderEvent> fired_reminders;
+};
+
+struct MissedRemindersResult {
+    std::vector<ReminderEvent> fire_now;             // Missed within recent_window_sec (e.g. 60m) -> show overlay now
+    std::vector<std::string> stale_carryover_titles; // Missed >60m ago or yesterday -> calm carryover, no popup spam
+};
+
+struct PowerResumeResult {
+    bool paused_short_sleep = false;
+    bool closed_stale_session = false;
+    MissedRemindersResult missed{};
+};
+
+// Cross-platform Phase 1 Scheduler, Active Timer, Event-Anchored Habit Triggers,
+// Ambient Sightline Cue Builder, and Free-Time Suggestion Picker.
+class SchedulerEngine {
+public:
+    explicit SchedulerEngine(SqliteStore& store);
+
+    // Synchronize active session if a task is marked active in SQLite on startup.
+    void sync_from_store(int64_t now_epoch_s);
+
+    // Active block controls
+    bool start_task(const std::string& task_id, bool tiny_5min, int64_t now_epoch_s);
+    void start_ad_hoc(const std::string& title, const std::string& tiny_action,
+                      const std::string& launch_target, LifeBucket bucket,
+                      Strictness strictness, int duration_minutes,
+                      const PadConfig& pad, bool tiny_5min, int64_t now_epoch_s,
+                      const std::string& source_kind = "ad_hoc",
+                      const std::string& habit_anchor = "");
+    void pause() noexcept;
+    void resume() noexcept;
+    void extend_minutes(int minutes) noexcept;
+    void complete_active(int64_t now_epoch_s = 0, int reset_hour_local = 4);
+    void stop_active(int64_t now_epoch_s = 0, int reset_hour_local = 4, bool log_partial = true);
+
+    // Testing Mode fast-forward helpers
+    SchedulerTickResult fast_forward_seconds(int seconds, int64_t now_epoch_s);
+
+    // Call once per second (with monotonic dt_sec = 1) and current wall-clock epoch.
+    SchedulerTickResult tick(int dt_sec, int64_t now_epoch_s, int reset_hour_local = 4);
+
+    // Startup & wake catch-up: finds un-fired reminders scheduled earlier today.
+    // Recent misses (<= recent_window_sec, default 60m) fire immediately; older misses go to calm carryover.
+    MissedRemindersResult collect_missed_reminders(int64_t now_epoch_s, int recent_window_sec = 3600, int reset_hour_local = 4);
+
+    // Called when OS resumes from Sleep/Hibernation (PBT_APMRESUMEAUTOMATIC / Android wake).
+    PowerResumeResult handle_power_resume(int64_t real_sleep_sec, int64_t now_epoch_s, int reset_hour_local = 4);
+
+    // Event-Anchored Habit Triggers (PC unlock, Idle >15m return, After Block, Home Wi-Fi, Morning Unlock)
+    std::vector<ReminderEvent> fire_anchor_event(TriggerType trigger, int64_t now_epoch_s, bool ignore_cooldown = false);
+
+    // Computes the next upcoming clock-based reminder (for OS alarm scheduling like Android AlarmManager.setAlarmClock)
+    std::optional<ReminderEvent> next_scheduled_reminder(int64_t now_epoch_s) const;
+
+    // Lists all upcoming clock reminders within the next 7 days sorted chronologically
+    std::vector<ReminderEvent> upcoming_clock_reminders(int64_t now_epoch_s, int reset_hour_local = 4) const;
+
+    // Computes sightline visibility & structured content (visible only when a block is active or starts within lead_seconds)
+    SightlineStatus compute_sightline_status(int64_t now_epoch_s, bool off_duty, int lead_seconds = 300) const;
+
+    // Builds the 1-line Ambient Sightline cue
+    std::string build_sightline_cue(int64_t now_epoch_s, bool off_duty) const;
+
+    // Picks an optional Free-Time Suggestion from Shelves (prefer_fun=true for Off-Duty / end-of-day shutdown)
+    std::optional<ShelfItem> pick_free_time_suggestion(bool prefer_fun, int max_minutes, int offset_index = 0) const;
+
+    // Converts "HH:MM" local time today (or tomorrow / next matching weekday) into epoch seconds
+    static int64_t next_epoch_for_hhmm(const std::string& hhmm, int64_t now_epoch_s);
+    static int64_t next_epoch_for_task(const TaskBlock& task, int64_t now_epoch_s, int reset_hour_local = 4);
+    static int64_t today_epoch_for_hhmm(const std::string& hhmm, int64_t now_epoch_s);
+    static int local_wday(int64_t now_epoch_s);
+    static bool parse_hhmm(const std::string& hhmm, int& out_hour, int& out_min);
+    static std::string compute_end_hhmm(const std::string& start_hhmm, int duration_minutes);
+
+    const ActiveSession& session() const noexcept { return session_; }
+    ActiveSession& session() noexcept { return session_; }
+
+    // Allow re-triggering a clock reminder in testing mode
+    void clear_fired_today_cache() { fired_clock_keys_.clear(); store_.clear_fired_reminders(); }
+
+private:
+    SqliteStore& store_;
+    ActiveSession session_{};
+    std::unordered_set<std::string> fired_clock_keys_;
+};
+
+} // namespace lucent

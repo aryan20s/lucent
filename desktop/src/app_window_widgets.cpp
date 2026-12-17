@@ -1,0 +1,494 @@
+#include "app_window_internal.hpp"
+
+#include <cstring>
+
+namespace lucent::win {
+
+using namespace lucent::ui::theme;
+using namespace lucent::win::detail;
+// ============================================================================
+// ZERO-ALLOCATION DRAWING PRIMITIVES
+// ============================================================================
+
+void AppWindow::fill_cached_grad_rrect(D2D1_RECT_F r, float rad, ID2D1LinearGradientBrush* grad) {
+    if (!grad) return;
+    grad->SetStartPoint(D2D1::Point2F(0.0f, r.top));
+    grad->SetEndPoint(D2D1::Point2F(0.0f, r.bottom));
+    dc_->FillRoundedRectangle(D2D1::RoundedRect(r, rad, rad), grad);
+}
+
+void AppWindow::draw_glass_card(D2D1_RECT_F r, float rad) {
+    fill_cached_grad_rrect(r, rad, grad_card_.Get());
+    const D2D1_ROUNDED_RECT rim = inset_rrect(r, rad, 1.0f);
+    if (grad_card_rim_) {
+        const float falloff = std::max(rad * 1.35f, 12.0f);
+        grad_card_rim_->SetStartPoint(D2D1::Point2F(0.0f, r.top));
+        grad_card_rim_->SetEndPoint(D2D1::Point2F(0.0f, r.top + falloff));
+        dc_->DrawRoundedRectangle(rim, grad_card_rim_.Get(), 1.0f);
+    } else {
+        brush_->SetColor(kCardBorder);
+        dc_->DrawRoundedRectangle(rim, brush_.Get(), 1.0f);
+    }
+}
+
+void AppWindow::draw_glass_well(D2D1_RECT_F r, bool highlight, float rad) {
+    brush_->SetColor(kWellBg);
+    dc_->FillRoundedRectangle(D2D1::RoundedRect(r, rad, rad), brush_.Get());
+    const float sw = highlight ? 1.4f : 1.0f;
+    brush_->SetColor(highlight ? kWellFocus : kWellBorder);
+    dc_->DrawRoundedRectangle(inset_rrect(r, rad, sw), brush_.Get(), sw);
+}
+
+void AppWindow::draw_pill(D2D1_RECT_F r, const std::wstring& txt, D2D1_COLOR_F bg, D2D1_COLOR_F fg) {
+    const float rad = (r.bottom - r.top) * 0.5f;
+    brush_->SetColor(bg);
+    dc_->FillRoundedRectangle(D2D1::RoundedRect(r, rad, rad), brush_.Get());
+    draw_text(txt, r, fmt_small_center_.Get(), fg);
+}
+
+void AppWindow::draw_text(const std::wstring& s, D2D1_RECT_F r, IDWriteTextFormat* fmt, D2D1_COLOR_F col) {
+    brush_->SetColor(col);
+    dc_->DrawTextW(s.c_str(), static_cast<UINT32>(s.size()), fmt, r, brush_.Get());
+}
+
+void AppWindow::draw_inline_message(D2D1_RECT_F r, const std::wstring& msg, int severity) {
+    D2D1_COLOR_F bg = rgba(68, 160, 255, 0.14f);
+    D2D1_COLOR_F rim = rgba(130, 206, 255, 0.45f);
+    if (severity == 1) { bg = kWarnBg; rim = kWarnRim; }
+    else if (severity == 2) { bg = kNegBg; rim = kNegRim; }
+    else if (severity == 3) { bg = kPosBg; rim = kPosRim; }
+
+    brush_->SetColor(bg);
+    dc_->FillRoundedRectangle(D2D1::RoundedRect(r, kCornerRadius, kCornerRadius), brush_.Get());
+    brush_->SetColor(rim);
+    dc_->DrawRoundedRectangle(inset_rrect(r, kCornerRadius, 1.0f), brush_.Get(), 1.0f);
+    draw_text(msg, D2D1::RectF(r.left + 12.0f, r.top, r.right - 12.0f, r.bottom), fmt_small_.Get(), kTextPrimary);
+}
+
+void AppWindow::draw_placeholder_message(
+    D2D1_RECT_F r, const std::wstring& title, const std::wstring& desc,
+    const std::wstring& action_label, const char* action_id, std::function<void()> on_action) {
+    const float cx = (r.left + r.right) * 0.5f;
+    const float cy = r.top + (r.bottom - r.top) * 0.5f;
+    const bool has_btn = (!action_label.empty() && action_id && on_action);
+    const float top_y = cy - (has_btn ? 38.0f : 20.0f);
+
+    draw_text(title, D2D1::RectF(r.left + 20.0f, top_y, r.right - 20.0f, top_y + 22.0f), fmt_small_center_.Get(), kTextPrimary);
+    draw_text(desc, D2D1::RectF(r.left + 24.0f, top_y + 22.0f, r.right - 24.0f, top_y + 42.0f), fmt_small_center_.Get(), kTextMuted);
+    if (has_btn) {
+        const float bw = std::clamp(static_cast<float>(action_label.size()) * 7.8f + 34.0f, 128.0f, 220.0f);
+        draw_button(D2D1::RectF(cx - bw * 0.5f, top_y + 48.0f, cx + bw * 0.5f, top_y + 78.0f),
+                    action_label, action_id, 0, std::move(on_action));
+    }
+}
+
+void AppWindow::draw_text_input(D2D1_RECT_F r, TextFieldId id, const std::wstring& value, const std::wstring& placeholder) {
+    const bool foc = (focused_field_ == id);
+    draw_glass_well(r, foc, kCornerRadius);
+    if (foc && field_all_selected_ && !value.empty()) {
+        brush_->SetColor(rgba(84, 174, 255, 0.30f));
+        dc_->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(r.left + 8.0f, r.top + 5.0f, r.right - 8.0f, r.bottom - 5.0f), 4.0f, 4.0f), brush_.Get());
+    }
+    const bool blink = ((GetTickCount64() / 500ULL) % 2ULL) == 0ULL;
+    std::wstring disp;
+    if (value.empty()) disp = foc ? (blink ? L"|" : L"") : placeholder;
+    else disp = (foc && blink && !field_all_selected_) ? (value + L"|") : value;
+    draw_text(disp, D2D1::RectF(r.left + 12.0f, r.top, r.right - 12.0f, r.bottom),
+              fmt_body_.Get(), (value.empty() && !foc) ? kTextMuted : kTextPrimary);
+    D2D1_RECT_F hr = clip_hit_rect(r);
+    if (hr.right > hr.left) fields_.push_back(HitField{hr, id});
+}
+
+void AppWindow::draw_button_dyn(D2D1_RECT_F r, const std::wstring& label, const std::string& id, int style, std::function<void()> on_click, bool enabled) {
+    draw_button(r, label, id.c_str(), style, std::move(on_click), enabled);
+}
+
+void AppWindow::draw_button(D2D1_RECT_F r, const std::wstring& label, const char* id, int style, std::function<void()> on_click, bool enabled) {
+    const uint64_t hk = hash_id(id, std::strlen(id));
+    auto it = hover_anim_.find(hk);
+    const float h = enabled && (it != hover_anim_.end()) ? it->second : 0.0f;
+    const bool down = enabled && (pressed_btn_hash_ == hk) && pt_in_rect(mouse_x_, mouse_y_, r);
+    const float rad = kCornerRadius;
+
+    if (!enabled) {
+        brush_->SetColor(rgba(120, 150, 190, 0.08f));
+        dc_->FillRoundedRectangle(D2D1::RoundedRect(r, rad, rad), brush_.Get());
+        brush_->SetColor(rgba(160, 196, 232, 0.14f));
+        dc_->DrawRoundedRectangle(inset_rrect(r, rad, 1.0f), brush_.Get(), 1.0f);
+        draw_text(label, r, fmt_small_center_.Get(), kTextMuted);
+        D2D1_RECT_F hr = clip_hit_rect(r);
+        if (hr.right > hr.left) buttons_.push_back(HitButton{hr, hk, std::move(on_click), false});
+        return;
+    }
+
+    if (style == 1) {
+        fill_cached_grad_rrect(r, rad, grad_jewel_.Get());
+        if (down) { brush_->SetColor(rgba(0, 12, 32, 0.22f)); dc_->FillRoundedRectangle(D2D1::RoundedRect(r, rad, rad), brush_.Get()); }
+        else if (h > 0.01f) { brush_->SetColor(rgba(220, 244, 255, 0.14f * h)); dc_->FillRoundedRectangle(D2D1::RoundedRect(r, rad, rad), brush_.Get()); }
+        brush_->SetColor(lerp_col(kJewelRim, rgba(226, 246, 255, 0.88f), h));
+        dc_->DrawRoundedRectangle(inset_rrect(r, rad, 1.0f), brush_.Get(), 1.0f);
+    } else if (style == 2) {
+        fill_cached_grad_rrect(r, rad, grad_emerald_.Get());
+        if (down) { brush_->SetColor(rgba(0, 24, 18, 0.22f)); dc_->FillRoundedRectangle(D2D1::RoundedRect(r, rad, rad), brush_.Get()); }
+        else if (h > 0.01f) { brush_->SetColor(rgba(210, 255, 242, 0.14f * h)); dc_->FillRoundedRectangle(D2D1::RoundedRect(r, rad, rad), brush_.Get()); }
+        brush_->SetColor(lerp_col(kEmeraldRim, rgba(206, 255, 242, 0.88f), h));
+        dc_->DrawRoundedRectangle(inset_rrect(r, rad, 1.0f), brush_.Get(), 1.0f);
+    } else if (style == 3) {
+        fill_cached_grad_rrect(r, rad, grad_crimson_.Get());
+        if (down) { brush_->SetColor(rgba(24, 0, 8, 0.22f)); dc_->FillRoundedRectangle(D2D1::RoundedRect(r, rad, rad), brush_.Get()); }
+        else if (h > 0.01f) { brush_->SetColor(rgba(255, 210, 220, 0.12f * h)); dc_->FillRoundedRectangle(D2D1::RoundedRect(r, rad, rad), brush_.Get()); }
+        brush_->SetColor(kCrimsonRim);
+        dc_->DrawRoundedRectangle(inset_rrect(r, rad, 1.0f), brush_.Get(), 1.0f);
+    } else if (style == 4) {
+        if (h > 0.01f) { brush_->SetColor(rgba(210, 236, 255, 0.09f * h)); dc_->FillRoundedRectangle(D2D1::RoundedRect(r, rad, rad), brush_.Get()); }
+    } else if (style == 5) {
+        // Cohesive segmented active option (KDE HIG: reserve loud primary fill for commit actions)
+        brush_->SetColor(kSegActiveBg);
+        dc_->FillRoundedRectangle(D2D1::RoundedRect(r, rad, rad), brush_.Get());
+        if (h > 0.01f) { brush_->SetColor(rgba(214, 238, 255, 0.08f * h)); dc_->FillRoundedRectangle(D2D1::RoundedRect(r, rad, rad), brush_.Get()); }
+        brush_->SetColor(kSegActiveRim);
+        dc_->DrawRoundedRectangle(inset_rrect(r, rad, 1.1f), brush_.Get(), 1.1f);
+    } else if (style == 6) {
+        // Subtle red destructive action (KDE HIG: Icons for destructive actions)
+        brush_->SetColor(lerp_col(rgba(232, 76, 108, 0.08f), rgba(232, 76, 108, 0.24f), h));
+        dc_->FillRoundedRectangle(D2D1::RoundedRect(r, rad, rad), brush_.Get());
+        brush_->SetColor(lerp_col(rgba(255, 132, 156, 0.28f), rgba(255, 152, 174, 0.65f), h));
+        dc_->DrawRoundedRectangle(inset_rrect(r, rad, 1.0f), brush_.Get(), 1.0f);
+    } else {
+        fill_cached_grad_rrect(r, rad, grad_glass_.Get());
+        if (down) { brush_->SetColor(rgba(0, 12, 28, 0.24f)); dc_->FillRoundedRectangle(D2D1::RoundedRect(r, rad, rad), brush_.Get()); }
+        else if (h > 0.01f) { brush_->SetColor(rgba(214, 238, 255, 0.11f * h)); dc_->FillRoundedRectangle(D2D1::RoundedRect(r, rad, rad), brush_.Get()); }
+        brush_->SetColor(lerp_col(kGlassBtnBorder, rgba(210, 238, 255, 0.44f), h));
+        dc_->DrawRoundedRectangle(inset_rrect(r, rad, 1.0f), brush_.Get(), 1.0f);
+    }
+
+    D2D1_COLOR_F tc = kTextPrimary;
+    if (style == 4) tc = lerp_col(kTextSecondary, kTextPrimary, h);
+    else if (style == 6) tc = lerp_col(kAccentPink, kTextPrimary, h * 0.4f);
+
+    if (style == 4) {
+        draw_text(label, D2D1::RectF(r.left + 36.0f, r.top, r.right - 8.0f, r.bottom), fmt_body_.Get(), tc);
+    } else {
+        draw_text(label, r, fmt_small_center_.Get(), tc);
+    }
+    D2D1_RECT_F hr = clip_hit_rect(r);
+    if (hr.right > hr.left) buttons_.push_back(HitButton{hr, hk, std::move(on_click), true});
+}
+
+void AppWindow::draw_toggle_row(D2D1_RECT_F r, const std::wstring& label, const std::wstring& sub, bool on, const char* id, std::function<void()> on_click) {
+    draw_glass_well(r, false, 10.0f);
+    draw_text(label, D2D1::RectF(r.left + 14.0f, r.top + 6.0f, r.right - 80.0f, r.top + 25.0f), fmt_body_.Get(), kTextPrimary);
+    draw_text(sub, D2D1::RectF(r.left + 14.0f, r.top + 25.0f, r.right - 80.0f, r.bottom - 5.0f), fmt_small_.Get(), kTextMuted);
+
+    // True KDE HIG Switch control (instant-apply pill track + sliding circular thumb; state clear via position + fill)
+    const uint64_t hk = hash_id(id, std::strlen(id));
+    auto it = hover_anim_.find(hk);
+    const float h = (it != hover_anim_.end()) ? it->second : 0.0f;
+    const float sw = 44.0f, sh = 24.0f;
+    const float cy = (r.top + r.bottom) * 0.5f;
+    D2D1_RECT_F tr = D2D1::RectF(r.right - sw - 16.0f, cy - sh * 0.5f, r.right - 16.0f, cy + sh * 0.5f);
+    const float rad = sh * 0.5f;
+
+    brush_->SetColor(on ? lerp_col(rgba(48, 148, 240, 0.86f), rgba(74, 174, 255, 0.94f), h)
+                        : lerp_col(rgba(120, 156, 198, 0.22f), rgba(154, 192, 232, 0.32f), h));
+    dc_->FillRoundedRectangle(D2D1::RoundedRect(tr, rad, rad), brush_.Get());
+    brush_->SetColor(on ? kJewelRim : lerp_col(kWellBorder, rgba(190, 224, 255, 0.50f), h));
+    dc_->DrawRoundedRectangle(inset_rrect(tr, rad, 1.1f), brush_.Get(), 1.1f);
+
+    const float thumb_r = 8.5f;
+    const float kx = on ? (tr.right - rad) : (tr.left + rad);
+    brush_->SetColor(kTextPrimary);
+    dc_->FillEllipse(D2D1::Ellipse(D2D1::Point2F(kx, cy), thumb_r, thumb_r), brush_.Get());
+
+    D2D1_RECT_F hit = clip_hit_rect(D2D1::RectF(tr.left - 6.0f, r.top + 4.0f, r.right - 6.0f, r.bottom - 4.0f));
+    if (hit.right > hit.left) buttons_.push_back(HitButton{hit, hk, std::move(on_click), true});
+}
+
+void AppWindow::draw_single_slider(D2D1_RECT_F r, SliderId id, const std::wstring& label, const std::wstring& value_str, float val, float lo, float hi) {
+    draw_text(label, D2D1::RectF(r.left, r.top, r.right, r.top + 16.0f), fmt_small_.Get(), kTextMuted);
+    draw_text(value_str, D2D1::RectF(r.left, r.top, r.right, r.top + 16.0f), fmt_mono_right_.Get(), kTextPrimary);
+
+    const float cy = r.top + 26.0f;
+    D2D1_RECT_F track = D2D1::RectF(r.left, cy - 2.0f, r.right, cy + 2.0f);
+    brush_->SetColor(rgba(160, 206, 255, 0.20f));
+    dc_->FillRoundedRectangle(D2D1::RoundedRect(track, 2.0f, 2.0f), brush_.Get());
+
+    const float t = std::clamp((val - lo) / std::max(0.0001f, hi - lo), 0.0f, 1.0f);
+    const float kx = r.left + t * (r.right - r.left);
+    brush_->SetColor(kAccentCyan);
+    dc_->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(r.left, cy - 2.0f, kx, cy + 2.0f), 2.0f, 2.0f), brush_.Get());
+    dc_->FillEllipse(D2D1::Ellipse(D2D1::Point2F(kx, cy), 6.0f, 6.0f), brush_.Get());
+    brush_->SetColor(kTextPrimary);
+    dc_->DrawEllipse(D2D1::Ellipse(D2D1::Point2F(kx, cy), 6.0f, 6.0f), brush_.Get(), 1.1f);
+    D2D1_RECT_F hr = clip_hit_rect(track);
+    if (hr.right > hr.left) sliders_.push_back(HitSlider{track, id, lo, hi, false});
+}
+
+void AppWindow::draw_dual_pitch_slider(D2D1_RECT_F r, const PadConfig& cfg) {
+    wchar_t vbuf[48]{};
+    std::swprintf(vbuf, 48, L"%d–%d Hz", static_cast<int>(cfg.min_hz), static_cast<int>(cfg.max_hz));
+    draw_text(L"Pitch range", D2D1::RectF(r.left, r.top, r.right, r.top + 16.0f), fmt_small_.Get(), kTextMuted);
+    draw_text(vbuf, D2D1::RectF(r.left, r.top, r.right, r.top + 16.0f), fmt_mono_right_.Get(), kAccentCyan);
+
+    const float cy = r.top + 26.0f;
+    const float lo = 120.0f, hi = 1100.0f;
+    D2D1_RECT_F track = D2D1::RectF(r.left, cy - 2.0f, r.right, cy + 2.0f);
+    brush_->SetColor(rgba(160, 206, 255, 0.20f));
+    dc_->FillRoundedRectangle(D2D1::RoundedRect(track, 2.0f, 2.0f), brush_.Get());
+
+    const float w = r.right - r.left;
+    const float x1 = r.left + ((cfg.min_hz - lo) / (hi - lo)) * w;
+    const float x2 = r.left + ((cfg.max_hz - lo) / (hi - lo)) * w;
+    brush_->SetColor(kAccentMint);
+    dc_->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(x1, cy - 2.0f, x2, cy + 2.0f), 2.0f, 2.0f), brush_.Get());
+    for (float kx : {x1, x2}) {
+        brush_->SetColor(kAccentCyan);
+        dc_->FillEllipse(D2D1::Ellipse(D2D1::Point2F(kx, cy), 6.2f, 6.2f), brush_.Get());
+        brush_->SetColor(kTextPrimary);
+        dc_->DrawEllipse(D2D1::Ellipse(D2D1::Point2F(kx, cy), 6.2f, 6.2f), brush_.Get(), 1.2f);
+    }
+    D2D1_RECT_F hr = clip_hit_rect(track);
+    if (hr.right > hr.left) sliders_.push_back(HitSlider{track, SliderId::PitchMin, lo, hi, true});
+}
+
+// ============================================================================
+// MAIN RENDER (Zero-Allocation GPU Fast Path)
+// ============================================================================
+
+void AppWindow::render(bool uncapped_present) {
+    if (in_tray_ || !ensure_gpu_resources()) return;
+
+    buttons_.clear();
+    sliders_.clear();
+    fields_.clear();
+    key_rects_.clear();
+
+    const D2D1_SIZE_F sz = dc_->GetSize();
+    const float w = sz.width, h = sz.height;
+    const float sb_w = (w < 860.0f) ? 148.0f : 182.0f;
+
+    // Pre-bake backdrop + blooms ONCE per resize into VRAM!
+    rebuild_backdrop_bitmap(w, h);
+
+    dc_->BeginDraw();
+    dc_->SetTransform(D2D1::Matrix3x2F::Identity());
+
+    if (backdrop_bmp_) {
+        dc_->DrawBitmap(backdrop_bmp_.Get(), D2D1::RectF(0, 0, w, h));
+    } else {
+        dc_->Clear(kBgBottom);
+    }
+
+    draw_sidebar(sb_w, h);
+
+    const float pad_x = (w < 860.0f) ? 16.0f : 28.0f;
+    const float avail_w = std::max(200.0f, (w - sb_w) - pad_x * 2.0f);
+    const float col_w = std::min(avail_w, 1020.0f);
+    const float col_l = std::floor(sb_w + pad_x + (avail_w - col_w) * 0.5f);
+    content_clip_ = D2D1::RectF(col_l, 18.0f, col_l + col_w, h - 18.0f);
+    viewport_height_ = std::max(100.0f, content_clip_.bottom - content_clip_.top);
+
+    const float ease = 1.0f - (1.0f - page_anim_) * (1.0f - page_anim_);
+    const float slide_y = (1.0f - ease) * 10.0f;
+    const float start_y = content_clip_.top - scroll_y_ + slide_y;
+
+    // Pad visual clip beyond layout bounds so flush card/button borders and AA fringes are never sliced off
+    const D2D1_RECT_F visual_clip = D2D1::RectF(
+        content_clip_.left - 3.0f, content_clip_.top - 2.0f,
+        content_clip_.right + 3.0f, content_clip_.bottom + 2.0f);
+    dc_->PushAxisAlignedClip(visual_clip, D2D1_ANTIALIAS_MODE_ALIASED);
+    clipping_hits_ = true;
+
+    float end_y = start_y;
+    switch (page_) {
+    case NavPage::Today:    end_y = draw_page_today(content_clip_, start_y); break;
+    case NavPage::Schedule: end_y = draw_page_schedule(content_clip_, start_y); break;
+    case NavPage::Shelves:  end_y = draw_page_shelves(content_clip_, start_y); break;
+    case NavPage::Stats:    end_y = draw_page_stats(content_clip_, start_y); break;
+    case NavPage::Guard:    end_y = draw_page_guard(content_clip_, start_y); break;
+    case NavPage::Settings: end_y = draw_page_settings(content_clip_, start_y); break;
+    }
+    content_height_ = std::max(0.0f, (end_y - start_y) + 16.0f);
+
+    clipping_hits_ = false;
+    dc_->PopAxisAlignedClip();
+    draw_scrollbar(content_clip_);
+
+    if (modal_ != ModalKind::None || modal_anim_ > 0.02f) draw_modal(w, h);
+    if (!toast_msg_.empty() && GetTickCount64() < toast_until_ms_) draw_toast(w, h);
+
+    const HRESULT hr = dc_->EndDraw();
+    if (hr == D2DERR_RECREATE_TARGET) {
+        discard_gpu_resources();
+        return;
+    }
+
+    const UINT sync = uncapped_present ? 0 : 1;
+    const UINT pflags = (uncapped_present && allow_tearing_) ? DXGI_PRESENT_ALLOW_TEARING : 0;
+    const HRESULT phr = swapchain_->Present(sync, pflags);
+    if (phr == DXGI_ERROR_DEVICE_REMOVED || phr == DXGI_ERROR_DEVICE_RESET) {
+        discard_gpu_resources();
+    }
+}
+
+void AppWindow::draw_scrollbar(D2D1_RECT_F view) {
+    if (content_height_ <= viewport_height_ + 2.0f) {
+        scrollbar_track_ = D2D1::RectF(0, 0, 0, 0);
+        return;
+    }
+    const float track_h = view.bottom - view.top;
+    const float thumb_h = std::max(28.0f, track_h * (viewport_height_ / content_height_));
+    const float ratio = scroll_y_ / std::max(1.0f, content_height_ - viewport_height_);
+    const float ty = view.top + ratio * (track_h - thumb_h);
+    scrollbar_track_ = D2D1::RectF(view.right + 5.0f, view.top, view.right + 10.0f, view.bottom);
+    D2D1_RECT_F thumb = D2D1::RectF(view.right + 5.0f, ty, view.right + 10.0f, ty + thumb_h);
+    brush_->SetColor(dragging_scrollbar_ ? rgba(180, 224, 255, 0.50f) : rgba(180, 220, 255, 0.28f));
+    dc_->FillRoundedRectangle(D2D1::RoundedRect(thumb, 2.5f, 2.5f), brush_.Get());
+}
+
+void AppWindow::draw_nav_icon(NavPage p, float cx, float cy, D2D1_COLOR_F col) {
+    brush_->SetColor(col);
+    switch (p) {
+    case NavPage::Today:
+        // Focus target circle + center dot
+        dc_->DrawEllipse(D2D1::Ellipse(D2D1::Point2F(cx, cy), 6.0f, 6.0f), brush_.Get(), 1.35f);
+        dc_->FillEllipse(D2D1::Ellipse(D2D1::Point2F(cx, cy), 2.1f, 2.1f), brush_.Get());
+        break;
+    case NavPage::Schedule:
+        // Calendar box + top bar + 2 dots
+        dc_->DrawRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(cx - 6.0f, cy - 5.0f, cx + 6.0f, cy + 6.0f), 2.0f, 2.0f), brush_.Get(), 1.3f);
+        dc_->DrawLine(D2D1::Point2F(cx - 5.5f, cy - 1.5f), D2D1::Point2F(cx + 5.5f, cy - 1.5f), brush_.Get(), 1.15f);
+        dc_->DrawLine(D2D1::Point2F(cx - 3.0f, cy - 7.0f), D2D1::Point2F(cx - 3.0f, cy - 4.0f), brush_.Get(), 1.3f);
+        dc_->DrawLine(D2D1::Point2F(cx + 3.0f, cy - 7.0f), D2D1::Point2F(cx + 3.0f, cy - 4.0f), brush_.Get(), 1.3f);
+        break;
+    case NavPage::Shelves:
+        // Three clean horizontal shelf lines
+        dc_->DrawLine(D2D1::Point2F(cx - 6.0f, cy - 4.5f), D2D1::Point2F(cx + 6.0f, cy - 4.5f), brush_.Get(), 1.4f);
+        dc_->DrawLine(D2D1::Point2F(cx - 6.0f, cy), D2D1::Point2F(cx + 6.0f, cy), brush_.Get(), 1.4f);
+        dc_->DrawLine(D2D1::Point2F(cx - 6.0f, cy + 4.5f), D2D1::Point2F(cx + 3.0f, cy + 4.5f), brush_.Get(), 1.4f);
+        break;
+    case NavPage::Stats:
+        // Three ascending bar-chart pillars
+        dc_->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(cx - 6.0f, cy + 0.5f, cx - 3.2f, cy + 6.0f), 1.0f, 1.0f), brush_.Get());
+        dc_->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(cx - 1.4f, cy - 3.0f, cx + 1.4f, cy + 6.0f), 1.0f, 1.0f), brush_.Get());
+        dc_->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(cx + 3.2f, cy - 6.0f, cx + 6.0f, cy + 6.0f), 1.0f, 1.0f), brush_.Get());
+        break;
+    case NavPage::Guard:
+        // Shield outline (rounded top + pointed base)
+        dc_->DrawLine(D2D1::Point2F(cx, cy - 6.5f), D2D1::Point2F(cx + 5.8f, cy - 4.0f), brush_.Get(), 1.35f);
+        dc_->DrawLine(D2D1::Point2F(cx + 5.8f, cy - 4.0f), D2D1::Point2F(cx + 5.2f, cy + 1.5f), brush_.Get(), 1.35f);
+        dc_->DrawLine(D2D1::Point2F(cx + 5.2f, cy + 1.5f), D2D1::Point2F(cx, cy + 6.5f), brush_.Get(), 1.35f);
+        dc_->DrawLine(D2D1::Point2F(cx, cy + 6.5f), D2D1::Point2F(cx - 5.2f, cy + 1.5f), brush_.Get(), 1.35f);
+        dc_->DrawLine(D2D1::Point2F(cx - 5.2f, cy + 1.5f), D2D1::Point2F(cx - 5.8f, cy - 4.0f), brush_.Get(), 1.35f);
+        dc_->DrawLine(D2D1::Point2F(cx - 5.8f, cy - 4.0f), D2D1::Point2F(cx, cy - 6.5f), brush_.Get(), 1.35f);
+        break;
+    case NavPage::Settings:
+        // Sliders / tuning icon (2 horizontal rails with knobs)
+        dc_->DrawLine(D2D1::Point2F(cx - 6.0f, cy - 3.0f), D2D1::Point2F(cx + 6.0f, cy - 3.0f), brush_.Get(), 1.3f);
+        dc_->FillEllipse(D2D1::Ellipse(D2D1::Point2F(cx - 2.0f, cy - 3.0f), 2.2f, 2.2f), brush_.Get());
+        dc_->DrawLine(D2D1::Point2F(cx - 6.0f, cy + 3.0f), D2D1::Point2F(cx + 6.0f, cy + 3.0f), brush_.Get(), 1.3f);
+        dc_->FillEllipse(D2D1::Ellipse(D2D1::Point2F(cx + 2.5f, cy + 3.0f), 2.2f, 2.2f), brush_.Get());
+        break;
+    }
+}
+
+void AppWindow::draw_sidebar(float sb_w, float h) {
+    brush_->SetColor(kSidebarBg);
+    dc_->FillRectangle(D2D1::RectF(0, 0, sb_w, h), brush_.Get());
+    brush_->SetColor(kSidebarBorder);
+    dc_->DrawLine(D2D1::Point2F(sb_w, 0), D2D1::Point2F(sb_w, h), brush_.Get(), 1.0f);
+
+    draw_text(L"Lucent", D2D1::RectF(18.0f, 16.0f, sb_w - 12.0f, 44.0f), fmt_h2_.Get(), kTextPrimary);
+
+    // Smoothly gliding active nav pill (cached gradient!)
+    D2D1_RECT_F pill = D2D1::RectF(12.0f, nav_pill_y_, sb_w - 12.0f, nav_pill_y_ + 34.0f);
+    fill_cached_grad_rrect(pill, kCornerRadius, grad_nav_.Get());
+    brush_->SetColor(kNavActiveRim);
+    dc_->DrawRoundedRectangle(inset_rrect(pill, kCornerRadius, 1.0f), brush_.Get(), 1.0f);
+
+    struct NavDef { const wchar_t* name; NavPage p; const char* id; };
+    const NavDef navs[6] = {
+        {L"Today",      NavPage::Today,    "n0"},
+        {L"Schedule",   NavPage::Schedule, "n1"},
+        {L"Shelves",    NavPage::Shelves,  "n2"},
+        {L"Statistics", NavPage::Stats,    "n3"},
+        {L"Guard",      NavPage::Guard,    "n4"},
+        {L"Settings",   NavPage::Settings, "n5"}
+    };
+    float y = 64.0f;
+    for (const auto& n : navs) {
+        D2D1_RECT_F r = D2D1::RectF(12.0f, y, sb_w - 12.0f, y + 34.0f);
+        const bool is_cur = (page_ == n.p);
+        draw_button(r, is_cur ? L"" : n.name, n.id, 4, [this, p = n.p]() { switch_page(p); });
+        draw_nav_icon(n.p, r.left + 17.0f, (r.top + r.bottom) * 0.5f, is_cur ? kAccentCyan : kTextSecondary);
+        if (is_cur) {
+            draw_text(n.name, D2D1::RectF(r.left + 36.0f, r.top, r.right - 8.0f, r.bottom), fmt_body_bold_.Get(), kTextPrimary);
+        }
+        y += 40.0f;
+    }
+
+    // Calm secondary sidebar footer actions (KDE HIG Color rule: don't pull attention with bright permanent badges)
+    const float bot = h - 88.0f;
+    brush_->SetColor(kSidebarBorder);
+    dc_->DrawLine(D2D1::Point2F(14.0f, bot), D2D1::Point2F(sb_w - 14.0f, bot), brush_.Get(), 1.0f);
+
+    draw_button(D2D1::RectF(12.0f, bot + 12.0f, sb_w - 12.0f, bot + 42.0f), L"Park & Close…", "sb_park", 0, [this]() {
+        shutdown_show_sugg_ = false;
+        open_modal(ModalKind::ShutdownRitual);
+    });
+    draw_button(D2D1::RectF(12.0f, bot + 48.0f, sb_w - 12.0f, bot + 76.0f), L"Emergency Exit…", "sb_exit", 6, [this]() {
+        open_modal(ModalKind::EmergencyExit);
+    });
+}
+
+void AppWindow::draw_tune_panel(D2D1_RECT_F r, PadConfig& target_cfg, bool is_composer) {
+    draw_glass_well(r, false, 10.0f);
+    const float pad = 12.0f, l = r.left + pad, rr = r.right - pad, mid = (l + rr) * 0.5f;
+
+    draw_text(L"Warm Pad Tuning", D2D1::RectF(l, r.top + 8.0f, mid, r.top + 26.0f), fmt_small_.Get(), kTextSecondary);
+    draw_button(D2D1::RectF(rr - 180.0f, r.top + 6.0f, rr - 60.0f, r.top + 28.0f), L"↻ Randomize", "t_rand", 0, [this, &target_cfg, is_composer]() {
+        target_cfg.seed = PadSynth::random_seed();
+        if (!is_composer) {
+            if (sched_.session().active) sched_.session().pad.seed = target_cfg.seed;
+            persist_settings();
+        }
+        play_pad_preview(target_cfg);
+    });
+    draw_button(D2D1::RectF(rr - 54.0f, r.top + 6.0f, rr, r.top + 28.0f), L"Reset", "t_rst", 0, [this, &target_cfg, is_composer]() {
+        const std::string keep = target_cfg.seed;
+        target_cfg = PadConfig{};
+        target_cfg.seed = keep;
+        if (!is_composer) persist_settings();
+        play_pad_preview(target_cfg);
+    });
+
+    draw_dual_pitch_slider(D2D1::RectF(l, r.top + 34.0f, rr, r.top + 68.0f), target_cfg);
+    wchar_t buf[32]{};
+    std::swprintf(buf, 32, L"%.2f s", target_cfg.step_sec);
+    draw_single_slider(D2D1::RectF(l, r.top + 72.0f, mid - 8.0f, r.top + 106.0f), SliderId::Speed, L"Note spacing", buf, target_cfg.step_sec, 0.14f, 0.85f);
+    std::swprintf(buf, 32, L"%d", target_cfg.note_count);
+    draw_single_slider(D2D1::RectF(mid + 8.0f, r.top + 72.0f, rr, r.top + 106.0f), SliderId::Notes, L"Notes", buf, static_cast<float>(target_cfg.note_count), 2.0f, 7.0f);
+    std::swprintf(buf, 32, L"%.2f s", target_cfg.attack_sec);
+    draw_single_slider(D2D1::RectF(l, r.top + 110.0f, mid - 8.0f, r.top + 144.0f), SliderId::Attack, L"Attack", buf, target_cfg.attack_sec, 0.03f, 0.55f);
+    std::swprintf(buf, 32, L"%.1f s", target_cfg.release_sec);
+    draw_single_slider(D2D1::RectF(mid + 8.0f, r.top + 110.0f, rr, r.top + 144.0f), SliderId::Tail, L"Tail", buf, target_cfg.release_sec, 0.6f, 3.5f);
+    std::swprintf(buf, 32, L"%d Hz", static_cast<int>(target_cfg.warmth_hz));
+    draw_single_slider(D2D1::RectF(l, r.top + 148.0f, rr, r.top + 182.0f), SliderId::Warmth, L"Warmth filter", buf, target_cfg.warmth_hz, 300.0f, 3200.0f);
+}
+
+void AppWindow::draw_toast(float w, float h) {
+    const float extra_undo = toast_has_undo_ ? 74.0f : 0.0f;
+    const float tw = std::min(460.0f, std::max(210.0f, static_cast<float>(toast_msg_.size()) * 7.6f + 40.0f + extra_undo));
+    D2D1_RECT_F r = D2D1::RectF((w - tw) * 0.5f, h - 54.0f, (w + tw) * 0.5f, h - 18.0f);
+    fill_cached_grad_rrect(r, 10.0f, grad_modal_.Get());
+    brush_->SetColor(toast_has_undo_ ? kNavActiveRim : kEmeraldRim);
+    dc_->DrawRoundedRectangle(inset_rrect(r, 10.0f, 1.1f), brush_.Get(), 1.1f);
+    if (toast_has_undo_) {
+        draw_text(toast_msg_, D2D1::RectF(r.left + 16.0f, r.top, r.right - 78.0f, r.bottom), fmt_small_.Get(), kTextPrimary);
+        draw_button(D2D1::RectF(r.right - 70.0f, r.top + 5.0f, r.right - 6.0f, r.bottom - 5.0f), L"Undo", "tst_undo", 1, [this]() { perform_undo(); });
+    } else {
+        draw_text(toast_msg_, r, fmt_small_center_.Get(), kTextPrimary);
+    }
+}
+
+} // namespace lucent::win
