@@ -86,3 +86,35 @@ inline std::wstring format_duration_hm(int64_t secs) {
 }
 
 } // namespace lucent::win::detail
+
+namespace lucent::win {
+
+template <class OnSelect>
+void AppWindow::draw_segmented(D2D1_RECT_F row, std::initializer_list<std::wstring> labels, int selected,
+                               const char* id_prefix, OnSelect on_select, float gap,
+                               std::initializer_list<float> widths) {
+    const int n = static_cast<int>(labels.size());
+    if (n <= 0) return;
+    float fixed = 0.0f;
+    int flex = 0;
+    for (int i = 0; i < n; ++i) {
+        const float wi = (i < static_cast<int>(widths.size())) ? widths.begin()[i] : 0.0f;
+        if (wi > 0.0f) fixed += wi; else ++flex;
+    }
+    const float avail = (row.right - row.left) - gap * static_cast<float>(n - 1);
+    const float flex_w = flex > 0 ? std::max(0.0f, (avail - fixed) / static_cast<float>(flex)) : 0.0f;
+
+    char id[32]{};
+    float x = row.left;
+    int i = 0;
+    for (const std::wstring& label : labels) {
+        const float wi = (i < static_cast<int>(widths.size()) && widths.begin()[i] > 0.0f) ? widths.begin()[i] : flex_w;
+        std::snprintf(id, sizeof(id), "%s%d", id_prefix, i);
+        draw_button(D2D1::RectF(x, row.top, x + wi, row.bottom), label, id, selected == i ? 5 : 0,
+                    [on_select, i]() { on_select(i); });
+        x += wi + gap;
+        ++i;
+    }
+}
+
+} // namespace lucent::win

@@ -1,4 +1,5 @@
 #include "layered_overlay_win.hpp"
+#include "qa_capture_win.hpp"
 #include "theme.hpp"
 
 #include <windowsx.h>
@@ -240,6 +241,13 @@ void LayeredOverlay::present(POINT pos, int w_px, int h_px, float opacity,
             draw(dc_rt_.Get());
             dc_rt_->SetTransform(D2D1::Matrix3x2F::Identity());
             dc_rt_->EndDraw();
+            if (capture_frames_ && bits) {
+                GdiFlush();
+                const auto* px = static_cast<const uint8_t*>(bits);
+                last_frame_.assign(px, px + static_cast<size_t>(w_px) * static_cast<size_t>(h_px) * 4);
+                last_w_ = w_px;
+                last_h_ = h_px;
+            }
 
             POINT src{0, 0};
             SIZE sz{w_px, h_px};
@@ -254,6 +262,11 @@ void LayeredOverlay::present(POINT pos, int w_px, int h_px, float opacity,
     }
     DeleteDC(hdc_mem);
     ReleaseDC(nullptr, hdc_screen);
+}
+
+bool LayeredOverlay::save_last_frame_bmp(const std::wstring& path, RECT crop_px) const {
+    if (last_frame_.empty()) return false;
+    return write_bmp24(path, last_frame_.data(), last_w_, last_h_, last_w_ * 4, crop_px);
 }
 
 void LayeredOverlay::start_anim_timer() {

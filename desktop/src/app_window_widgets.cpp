@@ -322,6 +322,7 @@ void AppWindow::render(bool uncapped_present) {
         discard_gpu_resources();
         return;
     }
+    if (!qa_capture_path_.empty()) qa_capture_ok_ = readback_target_bmp(qa_capture_path_);
 
     const UINT sync = uncapped_present ? 0 : 1;
     const UINT pflags = (uncapped_present && allow_tearing_) ? DXGI_PRESENT_ALLOW_TEARING : 0;
@@ -331,19 +332,68 @@ void AppWindow::render(bool uncapped_present) {
     }
 }
 
+void AppWindow::draw_scroll_thumb(D2D1_RECT_F track, float scroll, float content, float viewport,
+                                  float min_thumb, bool dragging) {
+    const float track_h = track.bottom - track.top;
+    const float thumb_h = std::max(min_thumb, track_h * (viewport / std::max(1.0f, content)));
+    const float ratio = std::clamp(scroll / std::max(1.0f, content - viewport), 0.0f, 1.0f);
+    const float ty = track.top + ratio * (track_h - thumb_h);
+    brush_->SetColor(dragging ? rgba(180, 224, 255, 0.55f) : rgba(180, 220, 255, 0.30f));
+    dc_->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(track.left, ty, track.right, ty + thumb_h), 2.5f, 2.5f), brush_.Get());
+}
+
 void AppWindow::draw_scrollbar(D2D1_RECT_F view) {
     if (content_height_ <= viewport_height_ + 2.0f) {
         scrollbar_track_ = D2D1::RectF(0, 0, 0, 0);
         return;
     }
-    const float track_h = view.bottom - view.top;
-    const float thumb_h = std::max(28.0f, track_h * (viewport_height_ / content_height_));
-    const float ratio = scroll_y_ / std::max(1.0f, content_height_ - viewport_height_);
-    const float ty = view.top + ratio * (track_h - thumb_h);
     scrollbar_track_ = D2D1::RectF(view.right + 5.0f, view.top, view.right + 10.0f, view.bottom);
-    D2D1_RECT_F thumb = D2D1::RectF(view.right + 5.0f, ty, view.right + 10.0f, ty + thumb_h);
-    brush_->SetColor(dragging_scrollbar_ ? rgba(180, 224, 255, 0.50f) : rgba(180, 220, 255, 0.28f));
-    dc_->FillRoundedRectangle(D2D1::RoundedRect(thumb, 2.5f, 2.5f), brush_.Get());
+    draw_scroll_thumb(scrollbar_track_, scroll_y_, content_height_, viewport_height_, 28.0f, dragging_scrollbar_);
+}
+
+float AppWindow::draw_kpi_grid(D2D1_RECT_F view, float y, const KpiCard (&cards)[4], float wrap_below_w) {
+    const float w = view.right - view.left;
+    const bool grid2x2 = (w < wrap_below_w);
+    constexpr float kGap = 12.0f;
+    constexpr float kCardH = 72.0f;
+    const float cw = grid2x2 ? (w - kGap) * 0.5f : (w - kGap * 3.0f) / 4.0f;
+    for (int i = 0; i < 4; ++i) {
+        const int col = grid2x2 ? (i % 2) : i;
+        const int row = grid2x2 ? (i / 2) : 0;
+        const float cx = view.left + static_cast<float>(col) * (cw + kGap);
+        const float cy = y + static_cast<float>(row) * (kCardH + kGap);
+        const D2D1_RECT_F c = D2D1::RectF(cx, cy, cx + cw, cy + kCardH);
+        const KpiCard& k = cards[i];
+
+        draw_glass_card(c, 12.0f);
+        const float meta_w = k.meta.empty() ? 0.0f : 84.0f;
+        draw_text(k.label, D2D1::RectF(c.left + 14.0f, c.top + 10.0f, c.right - 14.0f - meta_w, c.top + 27.0f),
+                  fmt_small_.Get(), kTextMuted);
+        if (!k.meta.empty()) {
+            draw_text(k.meta, D2D1::RectF(c.right - 14.0f - meta_w, c.top + 10.0f, c.right - 14.0f, c.top + 27.0f),
+                      fmt_small_right_.Get(), k.meta_col);
+        }
+        const bool has_bar = (k.bar_ratio >= 0.0f);
+        const float val_top = has_bar ? (c.top + 26.0f) : (c.top + 30.0f);
+        draw_text(k.value, D2D1::RectF(c.left + 14.0f, val_top, c.right - 14.0f, val_top + 28.0f), fmt_h1_.Get(), k.value_col);
+        if (!has_bar) continue;
+
+        const D2D1_RECT_F tr = D2D1::RectF(c.left + 14.0f, c.bottom - 11.0f, c.right - 14.0f, c.bottom - 7.0f);
+        brush_->SetColor(rgba(255, 255, 255, 0.08f));
+        dc_->FillRoundedRectangle(D2D1::RoundedRect(tr, 2.0f, 2.0f), brush_.Get());
+        const float tw = tr.right - tr.left;
+        const float fw = tw * std::clamp(k.bar_ratio, 0.0f, 1.0f);
+        if (fw > 1.0f) {
+            brush_->SetColor(k.bar_col);
+            dc_->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(tr.left, tr.top, tr.left + std::max(4.0f, fw), tr.bottom), 2.0f, 2.0f), brush_.Get());
+        }
+        if (k.target_tick > 0.01f && k.target_tick < 0.99f) {
+            const float tx = std::floor(tr.left + tw * k.target_tick) + 0.5f;
+            brush_->SetColor(rgba(246, 251, 255, 0.68f));
+            dc_->DrawLine(D2D1::Point2F(tx, tr.top - 2.0f), D2D1::Point2F(tx, tr.bottom + 2.0f), brush_.Get(), 1.5f);
+        }
+    }
+    return y + (grid2x2 ? (kCardH * 2.0f + kGap) : kCardH) + kGap;
 }
 
 void AppWindow::draw_nav_icon(NavPage p, float cx, float cy, D2D1_COLOR_F col) {

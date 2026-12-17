@@ -25,6 +25,7 @@
 #include <cstdint>
 #include <deque>
 #include <functional>
+#include <initializer_list>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -59,15 +60,6 @@ enum class ModalKind : int {
     EditCategoryRule = 12,
     ProgressGoals = 13,
     GuardAppeal = 14
-};
-
-enum class UndoKind : int {
-    None = 0,
-    Task = 1,
-    Habit = 2,
-    Shelf = 3,
-    ServiceGroup = 4,
-    CategoryRule = 5
 };
 
 enum class SliderId : int {
@@ -220,10 +212,84 @@ private:
     float draw_page_stats(D2D1_RECT_F view, float y);
     float draw_page_guard(D2D1_RECT_F view, float y);
     float draw_page_settings(D2D1_RECT_F view, float y);
+    float draw_stats_progress(D2D1_RECT_F view, float y);
+    float draw_stats_activity(D2D1_RECT_F view, float y);
+    float draw_stats_input(D2D1_RECT_F view, float y);
     void draw_tune_panel(D2D1_RECT_F rect, PadConfig& target_cfg, bool is_composer);
-    void draw_modal(float w, float h);
     void draw_scrollbar(D2D1_RECT_F view);
     void draw_toast(float w, float h);
+
+    // Dialogs: draw_modal() lays out the frame, then dispatches to one function per ModalKind.
+    struct DialogFrame {
+        D2D1_RECT_F m{};      // dialog bounds
+        float ml = 0.0f;      // content left edge
+        float mr = 0.0f;      // content right edge
+        float top = 0.0f;     // first content row
+        bool compact = false; // short window: tighter rows and footer
+        bool show_err = false;
+        std::wstring err;     // validation message for the active dialog
+    };
+    struct DialogAction {
+        std::wstring label;
+        const char* id = "";
+        int style = 0;
+        std::function<void()> on_click;
+        float width = 88.0f;
+        bool enabled = true;
+    };
+    void draw_modal(float w, float h);
+    float modal_height(bool compact, float err_h) const;
+    void draw_dialog_title(const DialogFrame& f, float y, const std::wstring& title, const char* close_id,
+                           float h = 28.0f, std::function<void()> on_close = {});
+    D2D1_RECT_F dialog_footer_row(const DialogFrame& f) const noexcept;
+    float dialog_footer_top(const DialogFrame& f) const noexcept;
+    // Separator plus right-aligned actions, given left to right.
+    void draw_dialog_footer(const DialogFrame& f, std::initializer_list<DialogAction> actions);
+    DialogAction cancel_action(const char* id, const wchar_t* label = L"Cancel", float width = 88.0f);
+    // Clipped, scrollable dialog body. Returns the scrolled start y; body_right receives the
+    // content right edge (narrowed when a scrollbar is shown).
+    float begin_dialog_body(const DialogFrame& f, float top, float min_viewport, float& body_right);
+    void end_dialog_body(const DialogFrame& f, float start_y, float end_y, float bottom_pad);
+    void draw_modal_composer(const DialogFrame& f);
+    void draw_strictness_help(const DialogFrame& f);
+    void draw_modal_shelf_item(const DialogFrame& f);
+    void draw_modal_quota(const DialogFrame& f);
+    void draw_modal_soft_block_end(const DialogFrame& f);
+    void draw_modal_barrier_triage(const DialogFrame& f);
+    void draw_modal_shutdown(const DialogFrame& f);
+    void draw_modal_emergency_exit(const DialogFrame& f);
+    void draw_modal_calibrate_mouse(const DialogFrame& f);
+    void draw_modal_confirm_clear(const DialogFrame& f);
+    void draw_modal_category_rules(const DialogFrame& f);
+    void draw_modal_edit_category_rule(const DialogFrame& f);
+    void draw_modal_progress_goals(const DialogFrame& f);
+    void draw_modal_guard_appeal(const DialogFrame& f);
+
+    // Segmented control: options laid out left to right inside row. widths: empty = equal
+    // shares; a value <= 0 takes an equal share of the space left by the fixed ones.
+    // Button ids are id_prefix + index. Defined in app_window_internal.hpp.
+    template <class OnSelect>
+    void draw_segmented(D2D1_RECT_F row, std::initializer_list<std::wstring> labels, int selected,
+                        const char* id_prefix, OnSelect on_select, float gap = 6.0f,
+                        std::initializer_list<float> widths = {});
+
+    struct KpiCard {
+        std::wstring label;
+        std::wstring value;
+        D2D1_COLOR_F value_col{};
+        std::wstring meta;        // optional right-aligned note beside the label
+        D2D1_COLOR_F meta_col{};
+        float bar_ratio = -1.0f;  // < 0: no progress bar
+        float target_tick = -1.0f; // > 0: goal marker on the bar
+        D2D1_COLOR_F bar_col{};
+    };
+    // Four KPI cards in one row, or 2x2 below wrap_below_w. Returns the y after the grid.
+    float draw_kpi_grid(D2D1_RECT_F view, float y, const KpiCard (&cards)[4], float wrap_below_w);
+    void draw_scroll_thumb(D2D1_RECT_F track, float scroll, float content, float viewport,
+                           float min_thumb, bool dragging);
+    // Runs do_delete, then offers Undo in a toast; restore runs if the user undoes.
+    void delete_with_undo(const std::wstring& toast, std::function<void()> do_delete,
+                          std::function<void()> restore);
 
     // Zero-allocation drawing primitives
     void fill_cached_grad_rrect(D2D1_RECT_F r, float rad, ID2D1LinearGradientBrush* grad);
@@ -251,7 +317,10 @@ private:
     void update_slider_from_x(SliderId id, float x, const HitSlider& hs);
     void play_pad_preview(const PadConfig& cfg);
     void show_toast(const std::wstring& msg, bool with_undo = false);
+    // Renders one frame and saves it from the render target (not the screen, so it works on a
+    // locked or remote session).
     bool save_window_bmp(const std::wstring& path);
+    bool readback_target_bmp(const std::wstring& path);
     D2D1_RECT_F clip_hit_rect(D2D1_RECT_F r) const noexcept;
 
     static uint64_t hash_id(const char* s, size_t len) noexcept;
@@ -266,6 +335,8 @@ private:
     float dpi_ = 96.0f;
     bool wts_registered_ = false;
     bool qa_mode_ = false;
+    std::wstring qa_capture_path_; // non-empty: render() saves the finished frame here before Present
+    bool qa_capture_ok_ = false;
     bool in_tray_ = false;
     bool quitting_ = false;
     bool tray_added_ = false;
@@ -521,12 +592,7 @@ private:
     std::wstring toast_msg_;
     uint64_t toast_until_ms_ = 0;
     bool toast_has_undo_ = false;
-    UndoKind undo_kind_ = UndoKind::None;
-    TaskBlock undo_task_{};
-    HabitTrigger undo_habit_{};
-    ShelfItem undo_shelf_{};
-    ServiceGroup undo_service_{};
-    CategoryRule undo_cat_rule_{};
+    std::function<void()> undo_restore_; // restores the last deleted item; empty = nothing to undo
     int64_t utility_unlock_until_epoch_ = 0;
 
     int motif_anim_step_ = -1;

@@ -282,12 +282,12 @@ void AppWindow::submit_active_modal() {
         guard_cache_.clear();
         sched_.stop_active(now_epoch(), /*log_partial=*/false);
         telemetry_ = SqliteStore::PersistedTelemetry{};
-        telemetry_.day_bucket = SqliteStore::compute_day_bucket(now_epoch(), settings_.daily_reset_hour);
+        telemetry_.day_bucket = sched_.day_bucket(now_epoch());
         telemetry_dirty_ = false;
         move_heat_dirty_ = true;
         click_heat_dirty_ = true;
         settings_.off_duty = false;
-        undo_kind_ = UndoKind::None;
+        undo_restore_ = nullptr;
         in_activity_filter_.clear();
         guard_test_result_.clear();
         persist_settings();
@@ -297,33 +297,19 @@ void AppWindow::submit_active_modal() {
     }
 }
 
+void AppWindow::delete_with_undo(const std::wstring& toast, std::function<void()> do_delete,
+                                 std::function<void()> restore) {
+    undo_restore_ = std::move(restore);
+    do_delete();
+    show_toast(toast, /*with_undo=*/true);
+}
+
 void AppWindow::perform_undo() {
-    if (undo_kind_ == UndoKind::Task) {
-        db_.upsert_task(undo_task_);
-        undo_kind_ = UndoKind::None;
-        toast_until_ms_ = 0; toast_msg_.clear(); toast_has_undo_ = false;
-        reload_cache();
-    } else if (undo_kind_ == UndoKind::Habit) {
-        db_.upsert_habit(undo_habit_);
-        undo_kind_ = UndoKind::None;
-        toast_until_ms_ = 0; toast_msg_.clear(); toast_has_undo_ = false;
-        reload_cache();
-    } else if (undo_kind_ == UndoKind::Shelf) {
-        db_.upsert_shelf_item(undo_shelf_);
-        undo_kind_ = UndoKind::None;
-        toast_until_ms_ = 0; toast_msg_.clear(); toast_has_undo_ = false;
-        reload_cache();
-    } else if (undo_kind_ == UndoKind::ServiceGroup) {
-        db_.upsert_service_group(undo_service_);
-        undo_kind_ = UndoKind::None;
-        toast_until_ms_ = 0; toast_msg_.clear(); toast_has_undo_ = false;
-        reload_cache();
-    } else if (undo_kind_ == UndoKind::CategoryRule) {
-        db_.upsert_category_rule(undo_cat_rule_);
-        undo_kind_ = UndoKind::None;
-        toast_until_ms_ = 0; toast_msg_.clear(); toast_has_undo_ = false;
-        reclassify_and_refresh();
-    }
+    if (!undo_restore_) return;
+    const std::function<void()> restore = std::move(undo_restore_);
+    undo_restore_ = nullptr;
+    toast_until_ms_ = 0; toast_msg_.clear(); toast_has_undo_ = false;
+    restore();
 }
 
 void AppWindow::run_guard_rule_tester() {
@@ -336,7 +322,7 @@ void AppWindow::run_guard_rule_tester() {
     const GuardTarget tgt = GuardEngine::target_from_query(raw);
 
     const int64_t now_s = now_epoch();
-    const std::string day_b = SqliteStore::compute_day_bucket(now_s, settings_.daily_reset_hour);
+    const std::string day_b = sched_.day_bucket(now_s);
     std::unordered_map<std::string, int64_t> eff_used = service_used_sec_;
     for (const auto& g : services_) {
         eff_used[g.id] += guard_engine_.open_span_extra_seconds(g.id, day_b);

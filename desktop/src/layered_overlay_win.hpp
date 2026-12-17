@@ -7,6 +7,7 @@
 
 #include <cstdint>
 #include <functional>
+#include <string>
 #include <vector>
 
 namespace lucent::win {
@@ -99,6 +100,14 @@ public:
     HWND hwnd() const noexcept { return hwnd_; }
     float dpi_scale() const noexcept { return dpi_ / 96.0f; }
 
+    // Visual QA: while enabled, present() keeps a copy of the last frame so it can be saved
+    // without reading the screen (which is black on a locked or remote session).
+    void set_frame_capture(bool on) { capture_frames_ = on; if (!on) { last_frame_.clear(); last_w_ = last_h_ = 0; } }
+    // Saves the crop (window pixels) of the last presented frame as a BMP, over black.
+    bool save_last_frame_bmp(const std::wstring& path, RECT crop_px) const;
+    int last_frame_width() const noexcept { return last_w_; }
+    int last_frame_height() const noexcept { return last_h_; }
+
 protected:
     bool create_window(HINSTANCE hInstance, const wchar_t* class_name, const wchar_t* title,
                        DWORD ex_style, int w_px, int h_px);
@@ -138,6 +147,10 @@ private:
 
     bool anim_timer_on_ = false;
     bool tracking_mouse_ = false;
+    bool capture_frames_ = false;
+    std::vector<uint8_t> last_frame_;
+    int last_w_ = 0;
+    int last_h_ = 0;
 };
 
 // Creates a Segoe UI text format with vertical centering and optional single-line ellipsis trimming.

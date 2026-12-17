@@ -1,4 +1,5 @@
 #include "app_window_internal.hpp"
+#include "qa_capture_win.hpp"
 
 #include <dwmapi.h>
 
@@ -86,65 +87,36 @@ bool AppWindow::run_gpu_benchmark(const std::wstring& out_file) {
 }
 
 bool AppWindow::save_window_bmp(const std::wstring& path) {
-    RECT rc{};
-    GetClientRect(hwnd_, &rc);
-    const int w = std::max<int>(1, rc.right - rc.left);
-    const int h = std::max<int>(1, rc.bottom - rc.top);
+    qa_capture_path_ = path;
+    qa_capture_ok_ = false;
+    render(true);
+    qa_capture_path_.clear();
+    return qa_capture_ok_;
+}
 
-    HDC hdc_win = GetDC(hwnd_);
-    HDC hdc_mem = CreateCompatibleDC(hdc_win);
-    BITMAPINFO bi{};
-    bi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
-    bi.bmiHeader.biWidth = w;
-    bi.bmiHeader.biHeight = -h;
-    bi.bmiHeader.biPlanes = 1;
-    bi.bmiHeader.biBitCount = 24;
-    bi.bmiHeader.biCompression = BI_RGB;
-
-    void* bits = nullptr;
-    HBITMAP hbm = CreateDIBSection(hdc_mem, &bi, DIB_RGB_COLORS, &bits, nullptr, 0);
-    if (!hbm || !bits) {
-        if (hbm) DeleteObject(hbm);
-        DeleteDC(hdc_mem);
-        ReleaseDC(hwnd_, hdc_win);
-        return false;
-    }
-    HGDIOBJ old = SelectObject(hdc_mem, hbm);
-
-    SetWindowPos(hwnd_, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW);
-    DwmFlush();
-    Sleep(35);
-    POINT origin{0, 0};
-    ClientToScreen(hwnd_, &origin);
-    HDC hdc_screen = GetDC(nullptr);
-    BitBlt(hdc_mem, 0, 0, w, h, hdc_screen, origin.x, origin.y, SRCCOPY | CAPTUREBLT);
-    ReleaseDC(nullptr, hdc_screen);
-
-    const int stride = ((w * 3 + 3) & ~3);
-    const uint32_t img_sz = static_cast<uint32_t>(stride * h);
-    BITMAPFILEHEADER fh{};
-    fh.bfType = 0x4D42;
-    fh.bfOffBits = sizeof(BITMAPFILEHEADER) + sizeof(BITMAPINFOHEADER);
-    fh.bfSize = fh.bfOffBits + img_sz;
-
-    std::ofstream ofs(std::filesystem::path(path), std::ios::binary);
-    bool ok = false;
-    if (ofs) {
-        ofs.write(reinterpret_cast<const char*>(&fh), sizeof(fh));
-        ofs.write(reinterpret_cast<const char*>(&bi.bmiHeader), sizeof(bi.bmiHeader));
-        ofs.write(reinterpret_cast<const char*>(bits), img_sz);
-        ok = static_cast<bool>(ofs);
-    }
-
-    SelectObject(hdc_mem, old);
-    DeleteObject(hbm);
-    DeleteDC(hdc_mem);
-    ReleaseDC(hwnd_, hdc_win);
+bool AppWindow::readback_target_bmp(const std::wstring& path) {
+    if (!dc_ || !target_bmp_) return false;
+    const D2D1_SIZE_U sz = target_bmp_->GetPixelSize();
+    const D2D1_BITMAP_PROPERTIES1 props = D2D1::BitmapProperties1(
+        D2D1_BITMAP_OPTIONS_CPU_READ | D2D1_BITMAP_OPTIONS_CANNOT_DRAW,
+        D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_IGNORE), dpi_, dpi_);
+    Microsoft::WRL::ComPtr<ID2D1Bitmap1> cpu;
+    if (FAILED(dc_->CreateBitmap(sz, nullptr, 0, &props, cpu.GetAddressOf()))) return false;
+    const D2D1_POINT_2U origin{0, 0};
+    if (FAILED(cpu->CopyFromBitmap(&origin, target_bmp_.Get(), nullptr))) return false;
+    D2D1_MAPPED_RECT mapped{};
+    if (FAILED(cpu->Map(D2D1_MAP_OPTIONS_READ, &mapped))) return false;
+    const bool ok = write_bmp24(path, mapped.bits, static_cast<int>(sz.width), static_cast<int>(sz.height),
+                                static_cast<int>(mapped.pitch));
+    cpu->Unmap();
     return ok;
 }
 
 bool AppWindow::run_visual_qa(const std::wstring& out_dir) {
     qa_mode_ = true;
+    sightline_.set_frame_capture(true);
+    reminder_win_.set_frame_capture(true);
+    guard_overlay_.set_frame_capture(true);
     gemini_key_available_ = false;
     sightline_.set_visible(false);
     std::error_code ec;
@@ -253,7 +225,7 @@ bool AppWindow::run_visual_qa(const std::wstring& out_dir) {
         db_.upsert_service_group(qa_g0);
 
         const int64_t tnow = now_epoch();
-        const std::string qday = SqliteStore::compute_day_bucket(tnow, settings_.daily_reset_hour);
+        const std::string qday = sched_.day_bucket(tnow);
         db_.add_usage_span(UsageSpan{"qa_sp1", "qa_g1", "windows-pc", qday, tnow - 720, tnow - 120, false}); // 10m used
 
         std::vector<ActivityEvent> qa_evs{
@@ -271,7 +243,7 @@ bool AppWindow::run_visual_qa(const std::wstring& out_dir) {
         for (int d = 0; d < 20; ++d) {
             if (d == 2 || d == 8 || d == 14) continue; // Open rest days!
             const int64_t ts = tnow - static_cast<int64_t>(d) * 86400;
-            const std::string db_day = SqliteStore::compute_day_bucket(ts, settings_.daily_reset_hour);
+            const std::string db_day = sched_.day_bucket(ts);
             if (d == 5) {
                 // Light day (partial effort below full baseline)
                 db_.add_session_log(SessionLog{0, db_day, ts - 1200, ts - 720, 480, "Quick Notes Review",
@@ -300,7 +272,7 @@ bool AppWindow::run_visual_qa(const std::wstring& out_dir) {
         // Prior 7-day drift for calm drift-reduction comparison
         {
             const int64_t prev_ts = tnow - 9 * 86400;
-            const std::string prev_day = SqliteStore::compute_day_bucket(prev_ts, settings_.daily_reset_hour);
+            const std::string prev_day = sched_.day_bucket(prev_ts);
             db_.insert_activity_events_bulk({
                 ActivityEvent{0, prev_day, prev_ts - 3600, prev_ts - 1200, "chrome.exe", "Home / X", "x.com", "https://x.com", "Mindless Drift", LifeBucket::Fun, false}
             });
@@ -353,43 +325,8 @@ bool AppWindow::run_visual_qa(const std::wstring& out_dir) {
         const auto snap_overlay = [&](const wchar_t* name) {
             DwmFlush();
             Sleep(80);
-            if (HWND gh = guard_overlay_.hwnd()) {
-                RECT gr{};
-                GetWindowRect(gh, &gr);
-                const int gw = std::max<int>(1, gr.right - gr.left);
-                const int gh_h = std::max<int>(1, gr.bottom - gr.top);
-                HDC hscr = GetDC(nullptr);
-                HDC hmem = CreateCompatibleDC(hscr);
-                BITMAPINFO bi{};
-                bi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
-                bi.bmiHeader.biWidth = gw;
-                bi.bmiHeader.biHeight = -gh_h;
-                bi.bmiHeader.biPlanes = 1;
-                bi.bmiHeader.biBitCount = 24;
-                bi.bmiHeader.biCompression = BI_RGB;
-                void* bits = nullptr;
-                HBITMAP hbm = CreateDIBSection(hmem, &bi, DIB_RGB_COLORS, &bits, nullptr, 0);
-                if (hbm && bits) {
-                    HGDIOBJ old = SelectObject(hmem, hbm);
-                    BitBlt(hmem, 0, 0, gw, gh_h, hscr, gr.left, gr.top, SRCCOPY | CAPTUREBLT);
-                    const int stride = ((gw * 3 + 3) & ~3);
-                    const uint32_t img_sz = static_cast<uint32_t>(stride * gh_h);
-                    BITMAPFILEHEADER fh{};
-                    fh.bfType = 0x4D42;
-                    fh.bfOffBits = sizeof(BITMAPFILEHEADER) + sizeof(BITMAPINFOHEADER);
-                    fh.bfSize = fh.bfOffBits + img_sz;
-                    std::ofstream ofs{std::filesystem::path(out_dir + L"\\" + name + L".bmp"), std::ios::binary};
-                    if (ofs) {
-                        ofs.write(reinterpret_cast<const char*>(&fh), sizeof(fh));
-                        ofs.write(reinterpret_cast<const char*>(&bi.bmiHeader), sizeof(bi.bmiHeader));
-                        ofs.write(reinterpret_cast<const char*>(bits), img_sz);
-                    }
-                    SelectObject(hmem, old);
-                    DeleteObject(hbm);
-                }
-                DeleteDC(hmem);
-                ReleaseDC(nullptr, hscr);
-            }
+            guard_overlay_.save_last_frame_bmp(out_dir + L"\\" + name + L".bmp",
+                RECT{0, 0, guard_overlay_.last_frame_width(), guard_overlay_.last_frame_height()});
             guard_overlay_.dismiss(/*immediate=*/true);
         };
 
@@ -512,46 +449,15 @@ bool AppWindow::run_visual_qa(const std::wstring& out_dir) {
     sightline_.set_visible(true, /*immediate=*/true);
     DwmFlush();
     Sleep(80);
-    if (HWND ph = sightline_.hwnd()) {
-        RECT wr{};
-        GetWindowRect(ph, &wr);
+    {
         const float psc = sightline_.dpi_scale();
         const D2D1_RECT_F pr_dip = sightline_.pill_rect_dip();
-        const int crop_l = wr.left + static_cast<int>(std::floor(pr_dip.left * psc)) - 8;
-        const int crop_t = wr.top + static_cast<int>(std::floor(pr_dip.top * psc)) - 8;
-        const int pw = std::max<int>(1, static_cast<int>(std::ceil((pr_dip.right - pr_dip.left) * psc)) + 16);
-        const int ph_h = std::max<int>(1, static_cast<int>(std::ceil((pr_dip.bottom - pr_dip.top) * psc)) + 16);
-        HDC hscr = GetDC(nullptr);
-        HDC hmem = CreateCompatibleDC(hscr);
-        BITMAPINFO bi{};
-        bi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
-        bi.bmiHeader.biWidth = pw;
-        bi.bmiHeader.biHeight = -ph_h;
-        bi.bmiHeader.biPlanes = 1;
-        bi.bmiHeader.biBitCount = 24;
-        bi.bmiHeader.biCompression = BI_RGB;
-        void* bits = nullptr;
-        HBITMAP hbm = CreateDIBSection(hmem, &bi, DIB_RGB_COLORS, &bits, nullptr, 0);
-        if (hbm && bits) {
-            HGDIOBJ old = SelectObject(hmem, hbm);
-            BitBlt(hmem, 0, 0, pw, ph_h, hscr, crop_l, crop_t, SRCCOPY | CAPTUREBLT);
-            const int stride = ((pw * 3 + 3) & ~3);
-            const uint32_t img_sz = static_cast<uint32_t>(stride * ph_h);
-            BITMAPFILEHEADER fh{};
-            fh.bfType = 0x4D42;
-            fh.bfOffBits = sizeof(BITMAPFILEHEADER) + sizeof(BITMAPINFOHEADER);
-            fh.bfSize = fh.bfOffBits + img_sz;
-            std::ofstream ofs{std::filesystem::path(out_dir + L"\\08_sightline_pill.bmp"), std::ios::binary};
-            if (ofs) {
-                ofs.write(reinterpret_cast<const char*>(&fh), sizeof(fh));
-                ofs.write(reinterpret_cast<const char*>(&bi.bmiHeader), sizeof(bi.bmiHeader));
-                ofs.write(reinterpret_cast<const char*>(bits), img_sz);
-            }
-            SelectObject(hmem, old);
-            DeleteObject(hbm);
-        }
-        DeleteDC(hmem);
-        ReleaseDC(nullptr, hscr);
+        const RECT crop{
+            static_cast<LONG>(std::floor(pr_dip.left * psc)) - 8,
+            static_cast<LONG>(std::floor(pr_dip.top * psc)) - 8,
+            static_cast<LONG>(std::ceil(pr_dip.right * psc)) + 8,
+            static_cast<LONG>(std::ceil(pr_dip.bottom * psc)) + 8};
+        sightline_.save_last_frame_bmp(out_dir + L"\\08_sightline_pill.bmp", crop);
     }
     sightline_.set_visible(false, /*immediate=*/true);
 
@@ -585,45 +491,13 @@ bool AppWindow::run_visual_qa(const std::wstring& out_dir) {
         }
 
         if (HWND rh = reminder_win_.hwnd()) {
-            RECT rr{};
-            GetWindowRect(rh, &rr);
             const D2D1_RECT_F pr_dip = reminder_win_.panel_rect_dip();
-            const int crop_l = rr.left + static_cast<int>(std::floor(pr_dip.left * rscale)) - 10;
-            const int crop_t = rr.top + static_cast<int>(std::floor(pr_dip.top * rscale)) - 10;
-            const int rw = std::max<int>(1, static_cast<int>(std::ceil((pr_dip.right - pr_dip.left) * rscale)) + 20);
-            const int rh_h = std::max<int>(1, static_cast<int>(std::ceil((pr_dip.bottom - pr_dip.top) * rscale)) + 20);
-            HDC hscr = GetDC(nullptr);
-            HDC hmem = CreateCompatibleDC(hscr);
-            BITMAPINFO bi{};
-            bi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
-            bi.bmiHeader.biWidth = rw;
-            bi.bmiHeader.biHeight = -rh_h;
-            bi.bmiHeader.biPlanes = 1;
-            bi.bmiHeader.biBitCount = 24;
-            bi.bmiHeader.biCompression = BI_RGB;
-            void* bits = nullptr;
-            HBITMAP hbm = CreateDIBSection(hmem, &bi, DIB_RGB_COLORS, &bits, nullptr, 0);
-            if (hbm && bits) {
-                HGDIOBJ old = SelectObject(hmem, hbm);
-                BitBlt(hmem, 0, 0, rw, rh_h, hscr, crop_l, crop_t, SRCCOPY | CAPTUREBLT);
-                const int stride = ((rw * 3 + 3) & ~3);
-                const uint32_t img_sz = static_cast<uint32_t>(stride * rh_h);
-                BITMAPFILEHEADER fh{};
-                fh.bfType = 0x4D42;
-                fh.bfOffBits = sizeof(BITMAPFILEHEADER) + sizeof(BITMAPINFOHEADER);
-                fh.bfSize = fh.bfOffBits + img_sz;
-                std::ofstream ofs{std::filesystem::path(out_dir + L"\\11_reminder_overlay.bmp"), std::ios::binary};
-                if (ofs) {
-                    ofs.write(reinterpret_cast<const char*>(&fh), sizeof(fh));
-                    ofs.write(reinterpret_cast<const char*>(&bi.bmiHeader), sizeof(bi.bmiHeader));
-                    ofs.write(reinterpret_cast<const char*>(bits), img_sz);
-                }
-                SelectObject(hmem, old);
-                DeleteObject(hbm);
-            }
-            DeleteDC(hmem);
-            ReleaseDC(nullptr, hscr);
-
+            const RECT crop{
+                static_cast<LONG>(std::floor(pr_dip.left * rscale)) - 10,
+                static_cast<LONG>(std::floor(pr_dip.top * rscale)) - 10,
+                static_cast<LONG>(std::ceil(pr_dip.right * rscale)) + 10,
+                static_cast<LONG>(std::ceil(pr_dip.bottom * rscale)) + 10};
+            reminder_win_.save_last_frame_bmp(out_dir + L"\\11_reminder_overlay.bmp", crop);
             // Actually simulate physical-pixel click on Button [2] ("Just 5 Min")!
             if (rects.size() >= 4) {
                 const int px = static_cast<int>(std::round(((rects[2].left + rects[2].right) * 0.5f) * rscale));

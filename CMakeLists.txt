@@ -17,6 +17,7 @@ if(WIN32)
         desktop/src/activity_watcher_win.cpp
         desktop/src/gemini_winhttp.cpp
         desktop/src/layered_overlay_win.cpp
+        desktop/src/qa_capture_win.cpp
         desktop/src/sightline_pill_win.cpp
         desktop/src/reminder_overlay_win.cpp
         desktop/src/guard_overlay_win.cpp

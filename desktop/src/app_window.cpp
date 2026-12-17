@@ -36,7 +36,7 @@ AppWindow::AppWindow(bool use_memory_db) : sched_(db_) {
     db_.open(db_path, /*seed_if_empty=*/false);
     settings_ = db_.load_settings();
     sched_.set_reset_hour(settings_.daily_reset_hour);
-    const std::string day_b = SqliteStore::compute_day_bucket(now_epoch(), settings_.daily_reset_hour);
+    const std::string day_b = sched_.day_bucket(now_epoch());
     telemetry_ = db_.load_telemetry(day_b);
     guard_cache_.load_from_store(db_);
     refresh_gemini_key_status();
@@ -92,7 +92,7 @@ void AppWindow::reload_cache() {
 void AppWindow::refresh_service_usage_cache() {
     service_used_sec_.clear();
     if (!db_.is_open()) return;
-    const std::string day_b = SqliteStore::compute_day_bucket(now_epoch(), settings_.daily_reset_hour);
+    const std::string day_b = sched_.day_bucket(now_epoch());
     for (const auto& g : services_) {
         service_used_sec_[g.id] = db_.compute_used_seconds(g.id, day_b);
     }
@@ -806,7 +806,7 @@ void AppWindow::on_one_second_tick() {
     // 1. Drain zero-hook Raw Input telemetry (RAM-only atomics; zero SQLite writes here!)
     if (telemetry_enabled_) {
         win_tel_.refresh_cached_state();
-        const std::string today_b = SqliteStore::compute_day_bucket(now_s, settings_.daily_reset_hour);
+        const std::string today_b = sched_.day_bucket(now_s);
         if (telemetry_.day_bucket != today_b) {
             telemetry_.day_bucket = today_b;
             telemetry_.mouse_meters_today = 0.0;
@@ -907,7 +907,7 @@ void AppWindow::on_one_second_tick() {
 
 void AppWindow::sample_activity_and_guard(bool from_win_event) {
     const int64_t now_s = now_epoch();
-    const std::string day_b = SqliteStore::compute_day_bucket(now_s, settings_.daily_reset_hour);
+    const std::string day_b = sched_.day_bucket(now_s);
 
     // If user is currently interacting with our own Guard Shield overlay, leave it undisturbed!
     const HWND cur_fg = GetForegroundWindow();
@@ -1072,7 +1072,7 @@ void AppWindow::sample_activity_and_guard(bool from_win_event) {
 
 void AppWindow::sync_browser_guard_policy() {
     const int64_t now_s = now_epoch();
-    const std::string day_b = SqliteStore::compute_day_bucket(now_s, settings_.daily_reset_hour);
+    const std::string day_b = sched_.day_bucket(now_s);
 
     BrowserGuardPolicy pol{};
     pol.enforcement_enabled = settings_.guard_enforcement_enabled;
@@ -1702,7 +1702,7 @@ LRESULT AppWindow::handle_message(UINT msg, WPARAM wp, LPARAM lp) {
                 : 0;
             suspend_tick_ms_ = 0;
             const int64_t now_s = now_epoch();
-            const std::string today_b = SqliteStore::compute_day_bucket(now_s, settings_.daily_reset_hour);
+            const std::string today_b = sched_.day_bucket(now_s);
             if (telemetry_.day_bucket != today_b) {
                 // Crossed 04:00 AM reset while sleeping/hibernated -> reset Off-Duty cleanly
                 settings_.off_duty = false;
