@@ -148,12 +148,8 @@ class ShelvesFragment(private val ctx: Context) {
                     orientation = LinearLayout.HORIZONTAL
                     layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply { topMargin = (10 * dp).toInt() }
                 }
-                fun abtn(l: String, textCol: Int = R.color.text_primary, fn: () -> Unit) = TextView(ctx).apply {
-                    text = l; textSize = 12f; gravity = Gravity.CENTER
-                    setTextColor(ctx.getColor(textCol)); setBackgroundResource(R.drawable.btn_glass)
-                    setPadding((10 * dp).toInt(), (7 * dp).toInt(), (10 * dp).toInt(), (7 * dp).toInt())
-                    setOnClickListener { fn() }
-                }
+                fun abtn(l: String, textCol: Int = R.color.text_primary, fn: () -> Unit) =
+                    lucentButton(ctx, l, textColor = textCol, onClick = fn)
                 row.addView(abtn("Open") {
                     if (item.launchTarget.isNotEmpty()) IntentLauncher.launch(ctx, item.launchTarget)
                     else Toast.makeText(ctx, "No link or app configured for this item.", Toast.LENGTH_SHORT).show()

@@ -18,6 +18,8 @@ import com.lucent.app.LucentCore
 import com.lucent.app.PadAudioPlayer
 import com.lucent.app.R
 import com.lucent.app.ReminderData
+import com.lucent.app.ui.ButtonSize
+import com.lucent.app.ui.lucentButton
 
 /**
  * Dedicated full-screen undismissable lockscreen reminder Activity.
@@ -141,18 +143,11 @@ class ReminderActivity : Activity() {
         }
         card.addView(well)
 
-        fun actionBtn(label: String, bg: Int, onClick: () -> Unit): TextView = TextView(this).apply {
-            text = label
-            textSize = 13.5f
-            gravity = Gravity.CENTER
-            setTextColor(getColor(R.color.text_primary))
-            setBackgroundResource(bg)
-            setPadding((14 * dp).toInt(), (13 * dp).toInt(), (14 * dp).toInt(), (13 * dp).toInt())
+        fun actionBtn(label: String, bg: Int, onClick: () -> Unit): TextView = lucentButton(this, label, bg, ButtonSize.Large, onClick = onClick).apply {
             layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT,
                 LinearLayout.LayoutParams.WRAP_CONTENT
             ).apply { topMargin = (10 * dp).toInt() }
-            setOnClickListener { onClick() }
         }
 
         card.addView(actionBtn(if (reminder.launchTarget.isEmpty()) "Start Block" else "Start & Open", R.drawable.btn_jewel) {

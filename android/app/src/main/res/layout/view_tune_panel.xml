@@ -106,9 +106,7 @@
     <SeekBar
         android:id="@+id/seek_speed"
         android:layout_width="match_parent"
-        android:layout_height="wrap_content"
-        android:max="71"
-        android:progress="28" />
+        android:layout_height="wrap_content" />
 
     <!-- Notes Count -->
     <LinearLayout
@@ -138,9 +136,7 @@
     <SeekBar
         android:id="@+id/seek_notes"
         android:layout_width="match_parent"
-        android:layout_height="wrap_content"
-        android:max="5"
-        android:progress="2" />
+        android:layout_height="wrap_content" />
 
     <!-- Attack -->
     <LinearLayout
@@ -170,9 +166,7 @@
     <SeekBar
         android:id="@+id/seek_attack"
         android:layout_width="match_parent"
-        android:layout_height="wrap_content"
-        android:max="52"
-        android:progress="19" />
+        android:layout_height="wrap_content" />
 
     <!-- Tail -->
     <LinearLayout
@@ -202,9 +196,7 @@
     <SeekBar
         android:id="@+id/seek_tail"
         android:layout_width="match_parent"
-        android:layout_height="wrap_content"
-        android:max="29"
-        android:progress="13" />
+        android:layout_height="wrap_content" />
 
     <!-- Warmth (Default 600 Hz) -->
     <LinearLayout
@@ -234,7 +226,5 @@
     <SeekBar
         android:id="@+id/seek_warmth"
         android:layout_width="match_parent"
-        android:layout_height="wrap_content"
-        android:max="58"
-        android:progress="6" />
+        android:layout_height="wrap_content" />
 </LinearLayout>

@@ -8,6 +8,7 @@ import com.lucent.app.PadAudioPlayer
 import com.lucent.app.PadTuning
 import com.lucent.app.R
 import java.util.Locale
+import kotlin.math.roundToInt
 
 /**
  * Reusable controller for the by-default-closed collapsible Tune ▾ dropdown
@@ -20,19 +21,33 @@ class TunePanelController(
     private val onRandomize: () -> Unit,
     private val onConfigChanged: () -> Unit
 ) {
+    /**
+     * One stepped slider: its range, step, label and the PadTuning field it edits. The seek bar's
+     * max, the progress -> value formula and its inverse all derive from this one definition.
+     */
+    private class TuneParam(
+        val seekId: Int,
+        val valueId: Int,
+        val min: Float,
+        val max: Float,
+        val step: Float,
+        val format: (Float) -> String,
+        val get: (PadTuning) -> Float,
+        val set: PadTuning.(Float) -> Unit
+    ) {
+        val steps: Int get() = ((max - min) / step).roundToInt()
+        fun valueAt(progress: Int): Float = min + progress * step
+        fun progressOf(value: Float): Int = ((value - min) / step).roundToInt().coerceIn(0, steps)
+    }
+
+    private class BoundParam(val param: TuneParam, val bar: SeekBar, val label: TextView)
+
     private val panel: View = root.findViewById(R.id.tune_panel_root)
     private val pitchSlider: DualRangeSliderView = root.findViewById(R.id.slider_pitch_range)
     private val valPitch: TextView = root.findViewById(R.id.val_pitch_range)
-    private val seekSpeed: SeekBar = root.findViewById(R.id.seek_speed)
-    private val valSpeed: TextView = root.findViewById(R.id.val_speed)
-    private val seekNotes: SeekBar = root.findViewById(R.id.seek_notes)
-    private val valNotes: TextView = root.findViewById(R.id.val_notes)
-    private val seekAttack: SeekBar = root.findViewById(R.id.seek_attack)
-    private val valAttack: TextView = root.findViewById(R.id.val_attack)
-    private val seekTail: SeekBar = root.findViewById(R.id.seek_tail)
-    private val valTail: TextView = root.findViewById(R.id.val_tail)
-    private val seekWarmth: SeekBar = root.findViewById(R.id.seek_warmth)
-    private val valWarmth: TextView = root.findViewById(R.id.val_warmth)
+    private val params: List<BoundParam> = PARAMS.map {
+        BoundParam(it, root.findViewById(it.seekId), root.findViewById(it.valueId))
+    }
 
     init {
         toggleButton.setOnClickListener {
@@ -49,13 +64,7 @@ class TunePanelController(
         root.findViewById<View>(R.id.tune_reset_btn).setOnClickListener {
             LucentCore.resetTuning()
             val c = getActiveConfig()
-            c.minHz = LucentCore.tuning.minHz
-            c.maxHz = LucentCore.tuning.maxHz
-            c.stepSec = LucentCore.tuning.stepSec
-            c.noteCount = LucentCore.tuning.noteCount
-            c.attackSec = LucentCore.tuning.attackSec
-            c.releaseSec = LucentCore.tuning.releaseSec
-            c.warmthHz = LucentCore.tuning.warmthHz
+            c.copyTuningFrom(LucentCore.tuning)
             syncFromConfig()
             onConfigChanged()
             PadAudioPlayer.play(c)
@@ -63,48 +72,29 @@ class TunePanelController(
 
         pitchSlider.onChanged = { lo, hi ->
             applyShared { minHz = lo; maxHz = hi }
-            valPitch.text = "${lo.toInt()}–${hi.toInt()} Hz"
+            valPitch.text = pitchLabel(lo, hi)
             onConfigChanged()
         }
         pitchSlider.onReleased = { _, _ ->
             PadAudioPlayer.play(getActiveConfig())
         }
 
-        bindSeek(seekSpeed,
-            onProgress = { p ->
-                val v = 0.14f + p * 0.01f
-                applyShared { stepSec = v }
-                valSpeed.text = String.format(Locale.US, "%.2f s", v)
-                onConfigChanged()
+        params.forEach { b ->
+            b.bar.max = b.param.steps
+            b.bar.setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+                override fun onProgressChanged(sb: SeekBar?, progress: Int, fromUser: Boolean) {
+                    if (!fromUser) return
+                    val v = b.param.valueAt(progress)
+                    applyShared { b.param.set(this, v) }
+                    b.label.text = b.param.format(v)
+                    onConfigChanged()
+                }
+                override fun onStartTrackingTouch(sb: SeekBar?) {}
+                override fun onStopTrackingTouch(sb: SeekBar?) {
+                    PadAudioPlayer.play(getActiveConfig())
+                }
             })
-        bindSeek(seekNotes,
-            onProgress = { p ->
-                val n = 2 + p
-                applyShared { noteCount = n }
-                valNotes.text = n.toString()
-                onConfigChanged()
-            })
-        bindSeek(seekAttack,
-            onProgress = { p ->
-                val v = 0.03f + p * 0.01f
-                applyShared { attackSec = v }
-                valAttack.text = String.format(Locale.US, "%.2f s", v)
-                onConfigChanged()
-            })
-        bindSeek(seekTail,
-            onProgress = { p ->
-                val v = 0.6f + p * 0.1f
-                applyShared { releaseSec = v }
-                valTail.text = String.format(Locale.US, "%.1f s", v)
-                onConfigChanged()
-            })
-        bindSeek(seekWarmth,
-            onProgress = { p ->
-                val hz = 300f + p * 50f
-                applyShared { warmthHz = hz }
-                valWarmth.text = "${hz.toInt()} Hz"
-                onConfigChanged()
-            })
+        }
 
         syncFromConfig()
     }
@@ -115,36 +105,33 @@ class TunePanelController(
         if (c !== LucentCore.tuning) c.apply(block)
     }
 
-    private fun bindSeek(bar: SeekBar, onProgress: (Int) -> Unit) {
-        bar.setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
-            override fun onProgressChanged(sb: SeekBar?, progress: Int, fromUser: Boolean) {
-                if (fromUser) onProgress(progress)
-            }
-            override fun onStartTrackingTouch(sb: SeekBar?) {}
-            override fun onStopTrackingTouch(sb: SeekBar?) {
-                PadAudioPlayer.play(getActiveConfig())
-            }
-        })
-    }
-
     fun syncFromConfig() {
         val c = getActiveConfig()
         pitchSlider.setRange(c.minHz, c.maxHz)
-        valPitch.text = "${c.minHz.toInt()}–${c.maxHz.toInt()} Hz"
+        valPitch.text = pitchLabel(c.minHz, c.maxHz)
+        params.forEach { b ->
+            val v = b.param.get(c)
+            b.bar.progress = b.param.progressOf(v)
+            b.label.text = b.param.format(v)
+        }
+    }
 
-        seekSpeed.progress = ((c.stepSec - 0.14f) / 0.01f).toInt().coerceIn(0, seekSpeed.max)
-        valSpeed.text = String.format(Locale.US, "%.2f s", c.stepSec)
+    private companion object {
+        fun pitchLabel(lo: Float, hi: Float) = "${lo.toInt()}–${hi.toInt()} Hz"
+        fun seconds(digits: Int): (Float) -> String = { v -> String.format(Locale.US, "%.${digits}f s", v) }
 
-        seekNotes.progress = (c.noteCount - 2).coerceIn(0, seekNotes.max)
-        valNotes.text = c.noteCount.toString()
-
-        seekAttack.progress = ((c.attackSec - 0.03f) / 0.01f).toInt().coerceIn(0, seekAttack.max)
-        valAttack.text = String.format(Locale.US, "%.2f s", c.attackSec)
-
-        seekTail.progress = ((c.releaseSec - 0.6f) / 0.1f).toInt().coerceIn(0, seekTail.max)
-        valTail.text = String.format(Locale.US, "%.1f s", c.releaseSec)
-
-        seekWarmth.progress = ((c.warmthHz - 300f) / 50f).toInt().coerceIn(0, seekWarmth.max)
-        valWarmth.text = "${c.warmthHz.toInt()} Hz"
+        // Same ranges as the desktop tune panel (PadConfig).
+        val PARAMS = listOf(
+            TuneParam(R.id.seek_speed, R.id.val_speed, 0.14f, 0.85f, 0.01f, seconds(2),
+                { it.stepSec }, { stepSec = it }),
+            TuneParam(R.id.seek_notes, R.id.val_notes, 2f, 7f, 1f, { it.roundToInt().toString() },
+                { it.noteCount.toFloat() }, { noteCount = it.roundToInt() }),
+            TuneParam(R.id.seek_attack, R.id.val_attack, 0.03f, 0.55f, 0.01f, seconds(2),
+                { it.attackSec }, { attackSec = it }),
+            TuneParam(R.id.seek_tail, R.id.val_tail, 0.6f, 3.5f, 0.1f, seconds(1),
+                { it.releaseSec }, { releaseSec = it }),
+            TuneParam(R.id.seek_warmth, R.id.val_warmth, 300f, 3200f, 50f, { "${it.toInt()} Hz" },
+                { it.warmthHz }, { warmthHz = it })
+        )
     }
 }

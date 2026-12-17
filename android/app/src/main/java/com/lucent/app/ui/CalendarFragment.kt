@@ -1,14 +1,12 @@
 package com.lucent.app.ui
 
 import android.content.Context
-import android.graphics.Typeface
 import android.view.Gravity
 import android.view.LayoutInflater
 import android.view.View
 import android.view.ViewGroup
 import android.widget.EditText
 import android.widget.LinearLayout
-import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
 import com.lucent.app.LucentCore
@@ -22,11 +20,8 @@ class CalendarFragment(private val ctx: Context) {
     private val composerPad = PadTuning(seed = "PAD-7E2C")
 
     fun createView(parent: ViewGroup): View {
-        val raw = LayoutInflater.from(ctx).inflate(R.layout.fragment_calendar, parent, false) as ScrollView
-        val view = raw.getChildAt(0) as LinearLayout
-        raw.removeView(view)
-        view.setPadding(0, 0, 0, 0)
-        syncSharedDefaults()
+        val view = LayoutInflater.from(ctx).inflate(R.layout.fragment_calendar, parent, false)
+        composerPad.copyTuningFrom(LucentCore.tuning)
 
         val motifView = view.findViewById<MotifDotsView>(R.id.cal_motif_view)
         val seedLabel = view.findViewById<TextView>(R.id.cal_seed_label)
@@ -120,16 +115,6 @@ class CalendarFragment(private val ctx: Context) {
         return view
     }
 
-    private fun syncSharedDefaults() {
-        composerPad.minHz = LucentCore.tuning.minHz
-        composerPad.maxHz = LucentCore.tuning.maxHz
-        composerPad.stepSec = LucentCore.tuning.stepSec
-        composerPad.noteCount = LucentCore.tuning.noteCount
-        composerPad.attackSec = LucentCore.tuning.attackSec
-        composerPad.releaseSec = LucentCore.tuning.releaseSec
-        composerPad.warmthHz = LucentCore.tuning.warmthHz
-    }
-
     private fun rebuildBlocks(root: View) {
         val container = root.findViewById<LinearLayout>(R.id.cal_blocks_container)
         container.removeAllViews()
@@ -177,21 +162,16 @@ class CalendarFragment(private val ctx: Context) {
                 textSize = 11.5f; setTextColor(ctx.getColor(R.color.text_muted))
             })
             card.addView(meta)
-            card.addView(TextView(ctx).apply {
-                text = "♪"; textSize = 12f; setTextColor(ctx.getColor(R.color.text_primary)); setBackgroundResource(R.drawable.btn_glass)
-                setPadding((9 * dp).toInt(), (5 * dp).toInt(), (9 * dp).toInt(), (5 * dp).toInt())
-                setOnClickListener { PadAudioPlayer.play(LucentCore.tuning.copy(seed = t.seed, timbre = t.timbre)) }
+            card.addView(lucentButton(ctx, "♪", size = ButtonSize.Icon) {
+                PadAudioPlayer.play(LucentCore.tuning.copy(seed = t.seed, timbre = t.timbre))
             })
-            card.addView(TextView(ctx).apply {
-                text = "×"; textSize = 12f; setTextColor(ctx.getColor(R.color.accent_pink)); setBackgroundResource(R.drawable.btn_glass)
-                setPadding((9 * dp).toInt(), (5 * dp).toInt(), (9 * dp).toInt(), (5 * dp).toInt())
+            card.addView(lucentButton(ctx, "×", size = ButtonSize.Icon, textColor = R.color.accent_pink) {
+                LucentCore.nativeDeleteTask(t.id)
+                LucentCore.reloadAll()
+                ExactAlarmScheduler.scheduleNext(ctx)
+                rebuildBlocks(root)
+            }.apply {
                 layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply { marginStart = (5 * dp).toInt() }
-                setOnClickListener {
-                    LucentCore.nativeDeleteTask(t.id)
-                    LucentCore.reloadAll()
-                    ExactAlarmScheduler.scheduleNext(ctx)
-                    rebuildBlocks(root)
-                }
             })
             container.addView(card)
         }

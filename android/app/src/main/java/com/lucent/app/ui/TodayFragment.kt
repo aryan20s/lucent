@@ -46,10 +46,7 @@ class TodayFragment(private val ctx: Context) {
             val sess = LucentCore.sessionState()
 
             // 1. Hero Card
-            val heroWrap = android.view.LayoutInflater.from(ctx).inflate(R.layout.fragment_today, root, false)
-            val heroInner = (heroWrap as ScrollView).getChildAt(0) as LinearLayout
-            val heroCard = heroInner.getChildAt(0) as LinearLayout
-            heroInner.removeView(heroCard)
+            val heroCard = android.view.LayoutInflater.from(ctx).inflate(R.layout.view_today_hero, root, false)
 
             val badgeTv = heroCard.findViewById<TextView>(R.id.today_strict_badge)
             val metaTv = heroCard.findViewById<TextView>(R.id.today_time_range)
@@ -348,15 +345,7 @@ class TodayFragment(private val ctx: Context) {
                             LinearLayout.LayoutParams.WRAP_CONTENT
                         ).apply { topMargin = (10 * dp).toInt() }
                     }
-                    fun sbtn(l: String, fn: () -> Unit) = TextView(ctx).apply {
-                        text = l
-                        textSize = 12f
-                        gravity = Gravity.CENTER
-                        setTextColor(ctx.getColor(R.color.text_primary))
-                        setBackgroundResource(R.drawable.btn_glass)
-                        setPadding((10 * dp).toInt(), (8 * dp).toInt(), (10 * dp).toInt(), (8 * dp).toInt())
-                        setOnClickListener { fn() }
-                    }
+                    fun sbtn(l: String, fn: () -> Unit) = lucentButton(ctx, l, onClick = fn)
                     row.addView(sbtn("Open") {
                         LucentCore.startAdHoc(item.title, item.tinyAction, item.launchTarget, if (item.kind == 0) 0 else 2, item.estMinutes, false)
                         if (item.launchTarget.isNotEmpty()) IntentLauncher.launch(ctx, item.launchTarget)

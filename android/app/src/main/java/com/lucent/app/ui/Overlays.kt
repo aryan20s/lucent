@@ -5,7 +5,6 @@ import android.content.Context
 import android.content.Intent
 import android.graphics.Color
 import android.graphics.drawable.ColorDrawable
-import android.view.Gravity
 import android.view.ViewGroup
 import android.widget.LinearLayout
 import android.widget.TextView
@@ -39,18 +38,8 @@ object Overlays {
         return dialog to root
     }
 
-    private fun btn(ctx: Context, label: String, bg: Int, onClick: () -> Unit): TextView {
-        val dp = ctx.resources.displayMetrics.density
-        return TextView(ctx).apply {
-            text = label
-            textSize = 12.5f
-            gravity = Gravity.CENTER
-            setTextColor(ctx.getColor(R.color.text_primary))
-            setBackgroundResource(bg)
-            setPadding((12 * dp).toInt(), (10 * dp).toInt(), (12 * dp).toInt(), (10 * dp).toInt())
-            setOnClickListener { onClick() }
-        }
-    }
+    private fun btn(ctx: Context, label: String, bg: Int, onClick: () -> Unit): TextView =
+        lucentButton(ctx, label, bg, ButtonSize.Regular, onClick = onClick)
 
     fun showReminder(ctx: Context, onRefresh: () -> Unit) {
         val t = LucentCore.activeTask()

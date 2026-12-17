@@ -13,7 +13,25 @@ data class PadTuning(
     var attackSec: Float = 0.22f,
     var releaseSec: Float = 1.9f,
     var warmthHz: Float = 600f // User-chosen default warmth
-)
+) {
+    /** Copies the shape of the sound (everything but seed and timbre) from [o]. */
+    fun copyTuningFrom(o: PadTuning) {
+        minHz = o.minHz
+        maxHz = o.maxHz
+        stepSec = o.stepSec
+        noteCount = o.noteCount
+        attackSec = o.attackSec
+        releaseSec = o.releaseSec
+        warmthHz = o.warmthHz
+    }
+
+    /** Restores the default shape; seed and timbre are kept. */
+    fun resetTuning() = copyTuningFrom(DEFAULT)
+
+    companion object {
+        val DEFAULT = PadTuning()
+    }
+}
 
 data class TaskItem(
     val id: String,
@@ -213,15 +231,16 @@ object LucentCore {
             testingMode = parts[0] == "1"
             sightlineEnabled = parts[1] == "1"
             offDutyMode = parts[2] == "1"
-            tuning.seed = parts[3].ifEmpty { "PAD-4F9A" }
-            tuning.timbre = parts[4].toIntOrNull() ?: 0
-            tuning.minHz = parts[5].toFloatOrNull() ?: 200f
-            tuning.maxHz = parts[6].toFloatOrNull() ?: 500f
-            tuning.stepSec = parts[7].toFloatOrNull() ?: 0.42f
-            tuning.noteCount = parts[8].toIntOrNull() ?: 4
-            tuning.attackSec = parts[9].toFloatOrNull() ?: 0.22f
-            tuning.releaseSec = parts[10].toFloatOrNull() ?: 1.9f
-            tuning.warmthHz = parts[11].toFloatOrNull() ?: 600f
+            val d = PadTuning.DEFAULT
+            tuning.seed = parts[3].ifEmpty { d.seed }
+            tuning.timbre = parts[4].toIntOrNull() ?: d.timbre
+            tuning.minHz = parts[5].toFloatOrNull() ?: d.minHz
+            tuning.maxHz = parts[6].toFloatOrNull() ?: d.maxHz
+            tuning.stepSec = parts[7].toFloatOrNull() ?: d.stepSec
+            tuning.noteCount = parts[8].toIntOrNull() ?: d.noteCount
+            tuning.attackSec = parts[9].toFloatOrNull() ?: d.attackSec
+            tuning.releaseSec = parts[10].toFloatOrNull() ?: d.releaseSec
+            tuning.warmthHz = parts[11].toFloatOrNull() ?: d.warmthHz
         }
     }
 
@@ -362,15 +381,7 @@ object LucentCore {
     fun buildSightlineCue(): String = nativeBuildSightlineCue()
 
     fun resetTuning() {
-        val keepSeed = tuning.seed
-        tuning.minHz = 200f
-        tuning.maxHz = 500f
-        tuning.stepSec = 0.42f
-        tuning.noteCount = 4
-        tuning.attackSec = 0.22f
-        tuning.releaseSec = 1.9f
-        tuning.warmthHz = 600f
-        tuning.seed = keepSeed
+        tuning.resetTuning()
         saveSettingsToDb()
     }
 
