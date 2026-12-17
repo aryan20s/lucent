@@ -417,7 +417,7 @@ void AppWindow::draw_modal(float w, float h) {
             refresh_sightline();
         });
         draw_button(D2D1::RectF(mr - 126.0f, m.bottom - 46.0f, mr, m.bottom - 14.0f), L"Complete Block", "se_wr", 1, [this]() {
-            sched_.complete_active(now_epoch(), settings_.daily_reset_hour);
+            sched_.complete_active(now_epoch());
             ++telemetry_.shipped_blocks_total;
             telemetry_dirty_ = true;
             persist_telemetry();
@@ -459,7 +459,7 @@ void AppWindow::draw_modal(float w, float h) {
             draw_button(D2D1::RectF(mr - 266.0f, m.bottom - 46.0f, mr - 96.0f, m.bottom - 14.0f), L"Enter Off-Duty Mode", "sd_go", 1, [this]() {
                 const int64_t now_s = now_epoch();
                 for (const auto& t : tasks_) if (!t.completed && t.bucket == LifeBucket::Work) db_.set_task_status(t.id, "parked_tomorrow");
-                sched_.stop_active(now_s, settings_.daily_reset_hour, /*log_partial=*/true);
+                sched_.stop_active(now_s, /*log_partial=*/true);
                 if (!settings_.off_duty) {
                     db_.add_milestone_event(MilestoneEvent{
                         0, SqliteStore::compute_day_bucket(now_s, settings_.daily_reset_hour),
@@ -551,7 +551,7 @@ void AppWindow::draw_modal(float w, float h) {
                     reason,
                     is_repeat
                 });
-                sched_.stop_active(now_epoch(), settings_.daily_reset_hour, /*log_partial=*/true);
+                sched_.stop_active(now_epoch(), /*log_partial=*/true);
                 reload_cache();
                 close_modal();
                 if (is_repeat) {

@@ -155,7 +155,7 @@ int main() {
 
     // Partial session credit: stopping after >= 3 min logs completed=false instead of discarding focus time
     sched.fast_forward_seconds(240, now_s + 540);
-    sched.stop_active(now_s + 540, 4, true);
+    sched.stop_active(now_s + 540, true);
     CHECK(!sched.session().active);
     {
         auto recent_s = db.list_recent_session_logs(4);
@@ -312,7 +312,7 @@ int main() {
         CHECK(mdb.upsert_task(stale_t));
 
         SchedulerEngine ms1(mdb);
-        const auto m1 = ms1.collect_missed_reminders(t_1510, 3600, 4);
+        const auto m1 = ms1.collect_missed_reminders(t_1510, 3600);
         CHECK(m1.fire_now.size() == 1);
         CHECK(m1.fire_now[0].title == "Recent 15:00 Block");
         CHECK(m1.fire_now[0].trigger_reason.find("Missed 10 min ago") != std::string::npos);
@@ -321,17 +321,17 @@ int main() {
 
         // Fresh SchedulerEngine instance (simulating app restart at 15:12) must NOT double-fire!
         SchedulerEngine ms2(mdb);
-        const auto m2 = ms2.collect_missed_reminders(t_1510 + 120, 3600, 4);
+        const auto m2 = ms2.collect_missed_reminders(t_1510 + 120, 3600);
         CHECK(m2.fire_now.empty());
         CHECK(m2.stale_carryover_titles.empty());
 
         // Power resume: short sleep pauses active session; overnight sleep closes stale session
         CHECK(ms2.start_task("t_1500", false, t_1510));
-        const auto p_short = ms2.handle_power_resume(/*real_sleep_sec=*/180, t_1510 + 180, 4);
+        const auto p_short = ms2.handle_power_resume(/*real_sleep_sec=*/180, t_1510 + 180);
         CHECK(p_short.paused_short_sleep);
         CHECK(ms2.session().active && !ms2.session().running);
 
-        const auto p_overnight = ms2.handle_power_resume(/*real_sleep_sec=*/36000, t_1510 + 36000, 4);
+        const auto p_overnight = ms2.handle_power_resume(/*real_sleep_sec=*/36000, t_1510 + 36000);
         CHECK(p_overnight.closed_stale_session);
         CHECK(!ms2.session().active);
 
@@ -807,7 +807,7 @@ int main() {
         // Complete today's occurrence of repeating task -> done today, still scheduled for tomorrow!
         const std::string today_b = SqliteStore::compute_day_bucket(ref_now, 4);
         const std::string tomorrow_b = SqliteStore::compute_day_bucket(ref_now + 86400, 4);
-        rsched.complete_active(ref_now, 4);
+        rsched.complete_active(ref_now);
         auto after_done = rdb.get_task("t_rep");
         CHECK(after_done.has_value());
         CHECK(!after_done->completed);
@@ -827,6 +827,43 @@ int main() {
         CHECK(dp2_next.needs_ai_check);
     }
 
+    // Session restore keeps 5-min mode; stopping a block does not resurrect it on next launch
+    {
+        SqliteStore sdb;
+        CHECK(sdb.open(":memory:", /*seed_if_empty=*/false));
+        TaskBlock tb{};
+        tb.id = "t_restore";
+        tb.title = "Write report";
+        tb.duration_minutes = 50;
+        CHECK(sdb.upsert_task(tb));
+        const int64_t t0 = static_cast<int64_t>(std::time(nullptr));
+
+        SchedulerEngine a(sdb);
+        CHECK(a.start_task("t_restore", /*tiny_5min=*/true, t0));
+        SchedulerEngine b(sdb); // "restart"
+        b.sync_from_store(t0 + 5);
+        CHECK(b.session().active && b.session().tiny_mode);
+        CHECK(b.session().total_seconds == 300);
+        CHECK(b.session().title == "Write report (5 min)");
+        CHECK(b.session().context_cluster == "Write report");
+
+        b.stop_active(t0 + 10, /*log_partial=*/false);
+        SchedulerEngine c2(sdb);
+        c2.sync_from_store(t0 + 20);
+        CHECK(!c2.session().active);
+
+        // Ad-hoc sessions replace the stored active block too
+        CHECK(a.start_task("t_restore", false, t0));
+        a.start_ad_hoc("Quick focus", "", "", LifeBucket::Work, Strictness::L1_Gentle, 10, PadConfig{}, false, t0);
+        SchedulerEngine d(sdb);
+        d.sync_from_store(t0 + 30);
+        CHECK(!d.session().active);
+
+        // Day buckets follow the scheduler's own reset hour
+        SchedulerEngine e(sdb, 6);
+        CHECK(e.reset_hour() == 6);
+        CHECK(e.day_bucket(t0) == SqliteStore::compute_day_bucket(t0, 6));
+    }
     // Shared JSON reader: \uXXXX (incl. surrogate pairs) decodes to UTF-8, keys inside values are skipped
     {
         const std::string j = R"({"note":"\"url\": decoy","url":"https://a.com/\u00e9","t":"\ud83d\ude00 \u4e2d","n":-2.5e1,"b":true,"o":{"k":1}})";

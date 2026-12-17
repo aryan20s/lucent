@@ -63,7 +63,13 @@ struct PowerResumeResult {
 // Ambient Sightline Cue Builder, and Free-Time Suggestion Picker.
 class SchedulerEngine {
 public:
-    explicit SchedulerEngine(SqliteStore& store);
+    // reset_hour_local: the local hour a "day" rolls over (AppSettings::daily_reset_hour). Every
+    // day-bucket decision below uses it, so callers never pass it per call and can't disagree.
+    explicit SchedulerEngine(SqliteStore& store, int reset_hour_local = 4);
+    void set_reset_hour(int reset_hour_local) noexcept { reset_hour_ = reset_hour_local; }
+    int reset_hour() const noexcept { return reset_hour_; }
+    // Logical day bucket for `epoch_s` under this scheduler's reset hour.
+    std::string day_bucket(int64_t epoch_s) const;
 
     // Synchronize active session if a task is marked active in SQLite on startup.
     void sync_from_store(int64_t now_epoch_s);
@@ -79,21 +85,21 @@ public:
     void pause() noexcept;
     void resume() noexcept;
     void extend_minutes(int minutes) noexcept;
-    void complete_active(int64_t now_epoch_s = 0, int reset_hour_local = 4);
-    void stop_active(int64_t now_epoch_s = 0, int reset_hour_local = 4, bool log_partial = true);
+    void complete_active(int64_t now_epoch_s = 0);
+    void stop_active(int64_t now_epoch_s = 0, bool log_partial = true);
 
     // Testing Mode fast-forward helpers
     SchedulerTickResult fast_forward_seconds(int seconds, int64_t now_epoch_s);
 
     // Call once per second (with monotonic dt_sec = 1) and current wall-clock epoch.
-    SchedulerTickResult tick(int dt_sec, int64_t now_epoch_s, int reset_hour_local = 4);
+    SchedulerTickResult tick(int dt_sec, int64_t now_epoch_s);
 
     // Startup & wake catch-up: finds un-fired reminders scheduled earlier today.
     // Recent misses (<= recent_window_sec, default 60m) fire immediately; older misses go to calm carryover.
-    MissedRemindersResult collect_missed_reminders(int64_t now_epoch_s, int recent_window_sec = 3600, int reset_hour_local = 4);
+    MissedRemindersResult collect_missed_reminders(int64_t now_epoch_s, int recent_window_sec = 3600);
 
     // Called when OS resumes from Sleep/Hibernation (PBT_APMRESUMEAUTOMATIC / Android wake).
-    PowerResumeResult handle_power_resume(int64_t real_sleep_sec, int64_t now_epoch_s, int reset_hour_local = 4);
+    PowerResumeResult handle_power_resume(int64_t real_sleep_sec, int64_t now_epoch_s);
 
     // Event-Anchored Habit Triggers (PC unlock, Idle >15m return, After Block, Home Wi-Fi, Morning Unlock)
     std::vector<ReminderEvent> fire_anchor_event(TriggerType trigger, int64_t now_epoch_s, bool ignore_cooldown = false);
@@ -102,7 +108,7 @@ public:
     std::optional<ReminderEvent> next_scheduled_reminder(int64_t now_epoch_s) const;
 
     // Lists all upcoming clock reminders within the next 7 days sorted chronologically
-    std::vector<ReminderEvent> upcoming_clock_reminders(int64_t now_epoch_s, int reset_hour_local = 4) const;
+    std::vector<ReminderEvent> upcoming_clock_reminders(int64_t now_epoch_s) const;
 
     // Computes sightline visibility & structured content (visible only when a block is active or starts within lead_seconds)
     SightlineStatus compute_sightline_status(int64_t now_epoch_s, bool off_duty, int lead_seconds = 300) const;
@@ -128,7 +134,11 @@ public:
     void clear_fired_today_cache() { fired_clock_keys_.clear(); store_.clear_fired_reminders(); }
 
 private:
+    SessionLog log_active_session(int64_t ended_s, int64_t dur_s, bool completed);
+    void end_session() noexcept;
+
     SqliteStore& store_;
+    int reset_hour_ = 4;
     ActiveSession session_{};
     std::unordered_set<std::string> fired_clock_keys_;
 };

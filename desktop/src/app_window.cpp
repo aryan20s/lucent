@@ -35,6 +35,7 @@ AppWindow::AppWindow(bool use_memory_db) : sched_(db_) {
     const std::string db_path = use_memory_db ? std::string(":memory:") : PlatformWin::default_db_path();
     db_.open(db_path, /*seed_if_empty=*/false);
     settings_ = db_.load_settings();
+    sched_.set_reset_hour(settings_.daily_reset_hour);
     const std::string day_b = SqliteStore::compute_day_bucket(now_epoch(), settings_.daily_reset_hour);
     telemetry_ = db_.load_telemetry(day_b);
     guard_cache_.load_from_store(db_);
@@ -540,7 +541,7 @@ bool AppWindow::create(HINSTANCE hInstance, int nCmdShow) {
     // Startup catch-up: fire recent missed reminders (<= 60m, e.g. opened at 15:10 for 15:00)
     // and roll older misses (> 60m or yesterday) calmly into Carryover without popup spam.
     if (!qa_mode_) {
-        const auto missed = sched_.collect_missed_reminders(now_epoch(), 3600, settings_.daily_reset_hour);
+        const auto missed = sched_.collect_missed_reminders(now_epoch(), 3600);
         if (!missed.fire_now.empty()) {
             dispatch_reminders(missed.fire_now);
         } else if (!missed.stale_carryover_titles.empty()) {
@@ -879,7 +880,7 @@ void AppWindow::on_one_second_tick() {
     }
 
     // 4. Scheduler tick (active timer + scheduled clock reminders — always active in tray!)
-    auto res = sched_.tick(1, now_s, settings_.daily_reset_hour);
+    auto res = sched_.tick(1, now_s);
     if (res.soft_block_ended) {
         play_pad_preview(sched_.session().pad);
         restore_from_tray();
@@ -1707,7 +1708,7 @@ LRESULT AppWindow::handle_message(UINT msg, WPARAM wp, LPARAM lp) {
                 settings_.off_duty = false;
                 persist_settings();
             }
-            const auto pres = sched_.handle_power_resume(sleep_sec, now_s, settings_.daily_reset_hour);
+            const auto pres = sched_.handle_power_resume(sleep_sec, now_s);
             if (!pres.missed.fire_now.empty()) {
                 dispatch_reminders(pres.missed.fire_now);
             } else if (pres.closed_stale_session) {

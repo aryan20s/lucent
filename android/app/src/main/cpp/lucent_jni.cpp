@@ -99,6 +99,7 @@ Java_com_lucent_app_LucentCore_nativeInitDb(JNIEnv* env, jclass, jstring jpath) 
     ensure_sched_locked();
     if (ok) {
         g_cache.load_from_store(g_db);
+        g_sched->set_reset_hour(g_db.load_settings().daily_reset_hour);
         g_sched->sync_from_store(now_epoch());
     }
     return ok ? JNI_TRUE : JNI_FALSE;

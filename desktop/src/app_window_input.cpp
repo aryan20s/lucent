@@ -280,7 +280,7 @@ void AppWindow::submit_active_modal() {
         guard_engine_.finalize_open_span(now_epoch());
         db_.clear_all_user_data();
         guard_cache_.clear();
-        sched_.stop_active(now_epoch(), settings_.daily_reset_hour, /*log_partial=*/false);
+        sched_.stop_active(now_epoch(), /*log_partial=*/false);
         telemetry_ = SqliteStore::PersistedTelemetry{};
         telemetry_.day_bucket = SqliteStore::compute_day_bucket(now_epoch(), settings_.daily_reset_hour);
         telemetry_dirty_ = false;

@@ -83,7 +83,7 @@ float AppWindow::draw_page_today(D2D1_RECT_F view, float y) {
                 });
             }
             place_right_btn(124.0f, L"Complete Block", "t_done", sess.launch_target.empty() ? 1 : 0, [this]() {
-                sched_.complete_active(now_epoch(), settings_.daily_reset_hour);
+                sched_.complete_active(now_epoch());
                 ++telemetry_.shipped_blocks_total;
                 telemetry_dirty_ = true;
                 persist_telemetry();

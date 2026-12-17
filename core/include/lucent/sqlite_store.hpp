@@ -37,7 +37,8 @@ public:
     bool add_task_allowed_app(const std::string& id, const std::string& app_token);
     bool set_task_status(const std::string& id, const std::string& status);
     bool increment_task_snooze(const std::string& id);
-    bool set_active_task(const std::string& id);
+    // Marks `id` as the one active task (or none when empty), recording whether it runs in 5-min mode.
+    bool set_active_task(const std::string& id, bool tiny_mode = false);
 
     // Event-Anchored Habits CRUD
     std::vector<HabitTrigger> list_habits() const;

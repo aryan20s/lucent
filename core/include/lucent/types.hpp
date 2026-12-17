@@ -73,6 +73,7 @@ struct TaskBlock {
     PadConfig pad{};
     bool completed = false;
     bool active = false;
+    bool active_tiny = false;         // Active session was started in 5-min mode (restored on restart)
 
     // Lucent v2 anti-forgetting / anti-inertia fields
     LifeBucket bucket = LifeBucket::Work;

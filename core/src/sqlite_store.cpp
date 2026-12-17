@@ -194,7 +194,8 @@ bool SqliteStore::init_schema_locked() {
             pad_warmth_hz REAL NOT NULL DEFAULT 600.0,
             repeat_days_mask INTEGER NOT NULL DEFAULT 0,
             last_completed_day TEXT NOT NULL DEFAULT '',
-            allowed_apps TEXT NOT NULL DEFAULT ''
+            allowed_apps TEXT NOT NULL DEFAULT '',
+            active_tiny INTEGER NOT NULL DEFAULT 0
         );
 
         CREATE TABLE IF NOT EXISTS habit_triggers (
@@ -382,6 +383,7 @@ bool SqliteStore::init_schema_locked() {
     exec_sql_locked("ALTER TABLE tasks ADD COLUMN repeat_days_mask INTEGER NOT NULL DEFAULT 0;");
     exec_sql_locked("ALTER TABLE tasks ADD COLUMN last_completed_day TEXT NOT NULL DEFAULT '';");
     exec_sql_locked("ALTER TABLE tasks ADD COLUMN allowed_apps TEXT NOT NULL DEFAULT '';");
+    exec_sql_locked("ALTER TABLE tasks ADD COLUMN active_tiny INTEGER NOT NULL DEFAULT 0;");
     exec_sql_locked("ALTER TABLE app_settings ADD COLUMN win_maximized INTEGER NOT NULL DEFAULT 0;");
     exec_sql_locked("ALTER TABLE app_settings ADD COLUMN activity_tracking_enabled INTEGER NOT NULL DEFAULT 1;");
     exec_sql_locked("ALTER TABLE app_settings ADD COLUMN guard_enforcement_enabled INTEGER NOT NULL DEFAULT 1;");
@@ -461,7 +463,7 @@ std::vector<TaskBlock> SqliteStore::list_tasks() const {
         "local_presence_check, in_todays_three, snooze_count, completed, active, status, "
         "scheduled_epoch_s, pad_seed, pad_timbre, pad_min_hz, pad_max_hz, pad_step_sec, "
         "pad_notes, pad_attack, pad_release, pad_warmth_hz, "
-        "repeat_days_mask, last_completed_day, allowed_apps "
+        "repeat_days_mask, last_completed_day, allowed_apps, active_tiny "
         "FROM tasks ORDER BY start_time ASC, id ASC;";
 
     sqlite3_stmt* st = nullptr;
@@ -492,6 +494,7 @@ std::vector<TaskBlock> SqliteStore::list_tasks() const {
         t.repeat_days_mask = static_cast<uint8_t>(sqlite3_column_int(st, 28) & 0x7F);
         t.last_completed_day = col_text(st, 29);
         t.allowed_apps = col_text(st, 30);
+        t.active_tiny = sqlite3_column_int(st, 31) != 0;
         out.push_back(std::move(t));
     }
     sqlite3_finalize(st);
@@ -715,14 +718,15 @@ bool SqliteStore::increment_task_snooze(const std::string& id) {
     return ok;
 }
 
-bool SqliteStore::set_active_task(const std::string& id) {
+bool SqliteStore::set_active_task(const std::string& id, bool tiny_mode) {
     std::lock_guard<std::mutex> lock(mu_);
     if (!db_) return false;
-    exec_sql_locked("UPDATE tasks SET active=0;");
+    exec_sql_locked("UPDATE tasks SET active=0, active_tiny=0 WHERE active!=0 OR active_tiny!=0;");
     if (id.empty()) return true;
     sqlite3_stmt* st = nullptr;
-    if (sqlite3_prepare_v2(db_, "UPDATE tasks SET active=1, status='active' WHERE id=?;", -1, &st, nullptr) != SQLITE_OK) return false;
-    bind_text(st, 1, id);
+    if (sqlite3_prepare_v2(db_, "UPDATE tasks SET active=1, active_tiny=?, status='active' WHERE id=?;", -1, &st, nullptr) != SQLITE_OK) return false;
+    sqlite3_bind_int(st, 1, tiny_mode ? 1 : 0);
+    bind_text(st, 2, id);
     const bool ok = sqlite3_step(st) == SQLITE_DONE;
     sqlite3_finalize(st);
     return ok;
