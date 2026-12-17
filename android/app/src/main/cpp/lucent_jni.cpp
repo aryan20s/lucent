@@ -488,17 +488,7 @@ Java_com_lucent_app_LucentCore_nativeEvaluateGuard(JNIEnv* env, jclass, jstring 
     std::lock_guard<std::mutex> lock(g_mu);
     ensure_sched_locked();
     const std::string raw = from_jstring(env, jtarget);
-    lucent::GuardTarget tgt{};
-    const std::string lower = lucent::ActivityTracker::to_lower_ascii(raw);
-    if (lower.find("://") != std::string::npos) {
-        tgt.url = raw;
-        tgt.domain = lucent::ActivityTracker::extract_domain_from_url(raw);
-        tgt.window_title = raw;
-    } else {
-        tgt.window_title = raw;
-        tgt.domain = lucent::ActivityTracker::extract_domain_from_url(raw);
-        if (tgt.domain.empty()) tgt.app_exe = raw;
-    }
+    const lucent::GuardTarget tgt = lucent::GuardEngine::target_from_query(raw);
 
     const auto set = g_db.load_settings();
     const std::string day_b = lucent::SqliteStore::compute_day_bucket(now_epoch(), set.daily_reset_hour);

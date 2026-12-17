@@ -34,7 +34,6 @@ public:
     int hit_rate_percent() const noexcept;
 
     static std::string normalize_key(const std::string& context_cluster, const std::string& target);
-    static std::string to_lower_ascii(std::string s);
 
 private:
     std::unordered_map<std::string, GuardEntry> entries_;

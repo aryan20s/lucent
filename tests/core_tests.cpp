@@ -6,6 +6,7 @@
 #include "lucent/scheduler.hpp"
 #include "lucent/sqlite_store.hpp"
 #include "lucent/state_store.hpp"
+#include "lucent/text_util.hpp"
 
 #include <cmath>
 #include <cstdlib>
@@ -826,6 +827,36 @@ int main() {
         CHECK(dp2_next.needs_ai_check);
     }
 
+    // Shared JSON reader: \uXXXX (incl. surrogate pairs) decodes to UTF-8, keys inside values are skipped
+    {
+        const std::string j = R"({"note":"\"url\": decoy","url":"https://a.com/\u00e9","t":"\ud83d\ude00 \u4e2d","n":-2.5e1,"b":true,"o":{"k":1}})";
+        CHECK(text::json_string(j, "url").value_or("") == "https://a.com/\xC3\xA9");
+        CHECK(text::json_string(j, "t").value_or("") == "\xF0\x9F\x98\x80 \xE4\xB8\xAD");
+        CHECK(text::json_number(j, "n").value_or(0) == -25.0);
+        CHECK(text::json_bool(j, "b").value_or(false));
+        CHECK(text::json_object(j, "o").value_or("") == R"({"k":1})");
+        CHECK(!text::json_number(j, "k", /*top_level_only=*/true).has_value());
+        CHECK(text::json_number(j, "k").value_or(0) == 1.0);
+        CHECK(text::json_unescape("\\ud800x") == "\xEF\xBF\xBDx"); // lone surrogate -> U+FFFD
+        CHECK(text::json_unescape("\\u12") == "\\u12");          // truncated escape kept verbatim
+
+        // ActivityWatch import keeps non-ASCII titles intact
+        const std::string aw = R"({"events":[{"timestamp":"2026-12-15T10:00:00Z","duration":60,"data":{"app":"code.exe","title":"Caf\u00e9 notes"}}]})";
+        const auto evs = ActivityTracker::import_activitywatch_json(aw, 4, {});
+        CHECK(evs.size() == 1 && evs[0].window_title == "Caf\xC3\xA9 notes");
+    }
+
+    // One privacy list for activity, browser and keystroke telemetry
+    CHECK(ActivityTracker::is_sensitive_window("firefox.exe", "Mozilla Firefox Private Browsing"));
+    CHECK(ActivityTracker::is_sensitive_window("Dashlane.exe", "Vault"));
+    CHECK(ActivityTracker::is_sensitive_window("chrome.exe", "Reset password - Example"));
+    CHECK(!ActivityTracker::is_sensitive_window("code.exe", "main.cpp - Lucent"));
+
+    // Rule-tester input parsing is shared by desktop and Android
+    CHECK(GuardEngine::target_from_query("Steam.exe").app_exe == "Steam.exe");
+    CHECK(GuardEngine::target_from_query("Steam.exe").domain.empty());
+    CHECK(GuardEngine::target_from_query("https://www.youtube.com/x").domain == "youtube.com");
+    CHECK(GuardEngine::target_from_query("reddit.com").domain == "reddit.com");
     std::cout << "All lucent_core + SQLite3 + Scheduler + Activity + Guard tests passed! (PCM peak=" << peak << ")\n";
     return 0;
 }

@@ -1,5 +1,6 @@
 #include "audio_mute_win.hpp"
 #include "platform_win.hpp"
+#include "lucent/text_util.hpp"
 
 #include <audiopolicy.h>
 #include <mmdeviceapi.h>
@@ -7,11 +8,11 @@
 
 #include <algorithm>
 #include <cctype>
-#include <filesystem>
 
 namespace lucent::win {
 
 using Microsoft::WRL::ComPtr;
+using lucent::text::to_lower_ascii;
 
 namespace {
 
@@ -29,26 +30,9 @@ AppAudioMuter::~AppAudioMuter() {
     unmute_all();
 }
 
-std::string AppAudioMuter::to_lower_ascii(std::string s) {
-    for (char& c : s) {
-        c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
-    }
-    return s;
-}
 
 std::string AppAudioMuter::exe_name_for_pid(DWORD pid) {
-    if (pid == 0) return {};
-    HANDLE proc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
-    if (!proc) return {};
-    wchar_t buf[MAX_PATH]{};
-    DWORD sz = MAX_PATH;
-    std::string out;
-    if (QueryFullProcessImageNameW(proc, 0, buf, &sz)) {
-        std::filesystem::path p(buf);
-        out = to_lower_ascii(PlatformWin::to_utf8(p.filename().wstring()));
-    }
-    CloseHandle(proc);
-    return out;
+    return to_lower_ascii(PlatformWin::exe_name_for_pid(pid));
 }
 
 int AppAudioMuter::mute_app(DWORD pid, const std::string& exe_name) {

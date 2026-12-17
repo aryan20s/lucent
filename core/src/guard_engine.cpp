@@ -1,4 +1,5 @@
 #include "lucent/guard_engine.hpp"
+#include "lucent/text_util.hpp"
 #include "lucent/activity.hpp"
 #include "lucent/sqlite_store.hpp"
 
@@ -24,7 +25,7 @@ std::string strip_exe_suffix(std::string s) {
 }
 
 std::string normalize_token(std::string tok) {
-    tok = ActivityTracker::to_lower_ascii(std::move(tok));
+    tok = text::to_lower_ascii(std::move(tok));
     // Strip http:// or https:// and www.
     if (tok.rfind("https://", 0) == 0) tok = tok.substr(8);
     else if (tok.rfind("http://", 0) == 0) tok = tok.substr(7);
@@ -85,11 +86,11 @@ bool GuardEngine::matches_token_list(const std::string& raw, const GuardTarget& 
     const auto tokens = parse_token_list(raw);
     if (tokens.empty()) return false;
 
-    const std::string exe = ActivityTracker::to_lower_ascii(target.app_exe);
+    const std::string exe = text::to_lower_ascii(target.app_exe);
     const std::string exe_base = strip_exe_suffix(exe);
-    const std::string dom = ActivityTracker::to_lower_ascii(target.domain);
-    const std::string url = ActivityTracker::to_lower_ascii(target.url);
-    const std::string title = ActivityTracker::to_lower_ascii(target.window_title);
+    const std::string dom = text::to_lower_ascii(target.domain);
+    const std::string url = text::to_lower_ascii(target.url);
+    const std::string title = text::to_lower_ascii(target.window_title);
 
     for (const auto& tok : tokens) {
         if (tok.empty()) continue;
@@ -166,7 +167,7 @@ std::optional<ServiceGroup> GuardEngine::find_matching_service(const std::vector
 }
 
 bool GuardEngine::is_system_safe_app(const std::string& app_exe) {
-    const std::string e = ActivityTracker::to_lower_ascii(app_exe);
+    const std::string e = text::to_lower_ascii(app_exe);
     return contains_any(e, {"lucent.exe", "explorer.exe", "taskmgr.exe", "searchhost.exe",
                             "shellexperiencehost.exe", "startmenuexperiencehost.exe",
                             "lockapp.exe", "dwm.exe", "csrss.exe", "applicationframehost.exe",
@@ -174,9 +175,9 @@ bool GuardEngine::is_system_safe_app(const std::string& app_exe) {
 }
 
 bool GuardEngine::is_utility_target(const GuardTarget& target) {
-    const std::string e = ActivityTracker::to_lower_ascii(target.app_exe);
-    const std::string d = ActivityTracker::to_lower_ascii(target.domain);
-    const std::string t = ActivityTracker::to_lower_ascii(target.window_title);
+    const std::string e = text::to_lower_ascii(target.app_exe);
+    const std::string d = text::to_lower_ascii(target.domain);
+    const std::string t = text::to_lower_ascii(target.window_title);
     return contains_any(e, {"calc", "calculator", "outlook", "thunderbird", "phoneexperiencehost", "notepad.exe"}) ||
            contains_any(d, {"mail.google.com", "calendar.google.com", "maps.google.com",
                             "outlook.live.com", "outlook.office.com", "bank", "chase.com", "paypal.com"}) ||
@@ -184,7 +185,7 @@ bool GuardEngine::is_utility_target(const GuardTarget& target) {
 }
 
 bool GuardEngine::is_browser_target(const GuardTarget& target) {
-    const std::string e = ActivityTracker::to_lower_ascii(target.app_exe);
+    const std::string e = text::to_lower_ascii(target.app_exe);
     return e == "browser" || ActivityTracker::is_browser_exe(e);
 }
 
@@ -508,4 +509,21 @@ int64_t GuardEngine::open_span_extra_seconds(const std::string& service_id, cons
     return std::max<int64_t>(0, open_span_.end_epoch_s - flushed_end_epoch_s_);
 }
 
+GuardTarget GuardEngine::target_from_query(const std::string& raw) {
+    GuardTarget tgt{};
+    const std::string lower = text::to_lower_ascii(raw);
+    if (lower.find("://") != std::string::npos) {
+        tgt.url = raw;
+        tgt.domain = ActivityTracker::extract_domain_from_url(raw);
+        tgt.window_title = raw;
+    } else if (lower.size() > 4 && lower.compare(lower.size() - 4, 4, ".exe") == 0) {
+        tgt.app_exe = raw;
+        tgt.window_title = raw;
+    } else {
+        tgt.window_title = raw;
+        tgt.domain = ActivityTracker::extract_domain_from_url(raw);
+        if (tgt.domain.empty()) tgt.app_exe = raw;
+    }
+    return tgt;
+}
 } // namespace lucent

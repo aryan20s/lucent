@@ -7,6 +7,7 @@
 #include "activity_watcher_win.hpp"
 #include "lucent/activity.hpp"
 #include "lucent/gemini_client.hpp"
+#include "lucent/text_util.hpp"
 #include "platform_win.hpp"
 
 #include <algorithm>
@@ -22,49 +23,11 @@ std::atomic<ActivityWatcherWin*> ActivityWatcherWin::s_instance_{nullptr};
 namespace {
 
 std::string json_extract_str(const std::string& body, const std::string& key) {
-    const std::string pat = "\"" + key + "\"";
-    size_t pos = body.find(pat);
-    if (pos == std::string::npos) return {};
-    pos = body.find(':', pos + pat.size());
-    if (pos == std::string::npos) return {};
-    ++pos;
-    while (pos < body.size() && std::isspace(static_cast<unsigned char>(body[pos]))) ++pos;
-    if (pos >= body.size() || body[pos] != '"') return {};
-    ++pos;
-    std::string out;
-    while (pos < body.size()) {
-        char c = body[pos++];
-        if (c == '\\' && pos < body.size()) {
-            char e = body[pos++];
-            switch (e) {
-            case '"':  out.push_back('"'); break;
-            case '\\': out.push_back('\\'); break;
-            case '/':  out.push_back('/'); break;
-            case 'n':  out.push_back('\n'); break;
-            case 'r':  out.push_back('\r'); break;
-            case 't':  out.push_back('\t'); break;
-            default:   out.push_back(e); break;
-            }
-        } else if (c == '"') {
-            break;
-        } else {
-            out.push_back(c);
-        }
-    }
-    return out;
+    return text::json_string(body, key).value_or(std::string());
 }
 
-bool json_extract_bool(const std::string& body, const std::string& key, bool fallback = false) {
-    const std::string pat = "\"" + key + "\"";
-    size_t pos = body.find(pat);
-    if (pos == std::string::npos) return fallback;
-    pos = body.find(':', pos + pat.size());
-    if (pos == std::string::npos) return fallback;
-    ++pos;
-    while (pos < body.size() && std::isspace(static_cast<unsigned char>(body[pos]))) ++pos;
-    if (body.compare(pos, 4, "true") == 0) return true;
-    if (body.compare(pos, 5, "false") == 0) return false;
-    return fallback;
+bool json_extract_bool(const std::string& body, const std::string& key, bool fallback) {
+    return text::json_bool(body, key).value_or(fallback);
 }
 
 } // namespace

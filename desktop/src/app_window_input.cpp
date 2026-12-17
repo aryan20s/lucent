@@ -1,4 +1,5 @@
 #include "app_window_internal.hpp"
+#include "lucent/text_util.hpp"
 
 #include <cstring>
 #include <sstream>
@@ -332,22 +333,7 @@ void AppWindow::run_guard_rule_tester() {
         return;
     }
 
-    GuardTarget tgt{};
-    const std::string lower = ActivityTracker::to_lower_ascii(raw);
-    if (lower.find("://") != std::string::npos) {
-        tgt.url = raw;
-        tgt.domain = ActivityTracker::extract_domain_from_url(raw);
-        tgt.window_title = raw;
-    } else if (lower.size() > 4 && lower.compare(lower.size() - 4, 4, ".exe") == 0) {
-        tgt.app_exe = raw;
-        tgt.window_title = raw;
-    } else {
-        tgt.window_title = raw;
-        tgt.domain = ActivityTracker::extract_domain_from_url(raw);
-        if (tgt.domain.empty()) {
-            tgt.app_exe = raw;
-        }
-    }
+    const GuardTarget tgt = GuardEngine::target_from_query(raw);
 
     const int64_t now_s = now_epoch();
     const std::string day_b = SqliteStore::compute_day_bucket(now_s, settings_.daily_reset_hour);

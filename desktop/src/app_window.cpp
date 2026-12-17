@@ -1,4 +1,5 @@
 #include "app_window_internal.hpp"
+#include "lucent/text_util.hpp"
 #include "gemini_winhttp.hpp"
 #include "lucent/gemini_client.hpp"
 
@@ -111,11 +112,11 @@ void AppWindow::refresh_activity_summary() {
 
     const ActivityEvent* live_ptr = activity_tracker_.current_event();
     if (live_ptr && !filter.empty()) {
-        const std::string fl = ActivityTracker::to_lower_ascii(filter);
-        const bool match = ActivityTracker::to_lower_ascii(live_ptr->app_exe).find(fl) != std::string::npos ||
-                           ActivityTracker::to_lower_ascii(live_ptr->window_title).find(fl) != std::string::npos ||
-                           ActivityTracker::to_lower_ascii(live_ptr->domain).find(fl) != std::string::npos ||
-                           ActivityTracker::to_lower_ascii(live_ptr->category).find(fl) != std::string::npos;
+        const std::string fl = text::to_lower_ascii(filter);
+        const bool match = text::to_lower_ascii(live_ptr->app_exe).find(fl) != std::string::npos ||
+                           text::to_lower_ascii(live_ptr->window_title).find(fl) != std::string::npos ||
+                           text::to_lower_ascii(live_ptr->domain).find(fl) != std::string::npos ||
+                           text::to_lower_ascii(live_ptr->category).find(fl) != std::string::npos;
         if (!match) live_ptr = nullptr;
     }
     activity_summary_ = ActivityTracker::summarize(events, live_ptr, 12);
@@ -760,9 +761,9 @@ void AppWindow::open_edit_category_rule(const CategoryRule& r) {
 void AppWindow::open_quick_categorize(const std::string& pattern, const std::string& match_field,
                                       const std::string& current_cat, LifeBucket current_bucket) {
     // If a user rule already exists for this exact pattern & field, open it in Edit mode!
-    const std::string p_low = ActivityTracker::to_lower_ascii(pattern);
+    const std::string p_low = text::to_lower_ascii(pattern);
     for (const auto& r : category_rules_) {
-        if (ActivityTracker::to_lower_ascii(r.pattern) == p_low && r.match_field == match_field) {
+        if (text::to_lower_ascii(r.pattern) == p_low && r.match_field == match_field) {
             open_edit_category_rule(r);
             return;
         }

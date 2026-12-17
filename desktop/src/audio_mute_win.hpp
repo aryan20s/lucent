@@ -32,7 +32,6 @@ public:
     bool is_muted_by_us(const std::string& exe_name) const;
 
 private:
-    static std::string to_lower_ascii(std::string s);
     static std::string exe_name_for_pid(DWORD pid);
 
     mutable std::mutex mu_;

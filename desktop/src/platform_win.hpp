@@ -33,6 +33,9 @@ struct PlatformWin {
     static bool copy_to_clipboard(HWND owner, const std::string& utf8);
     static std::wstring paste_from_clipboard(HWND owner);
 
+    // Image file name (e.g. "chrome.exe", original case) of a process, or "" if inaccessible.
+    static std::string exe_name_for_pid(DWORD pid);
+
     // Real live foreground window title + process executable name
     static ForegroundInfo active_foreground_info();
 

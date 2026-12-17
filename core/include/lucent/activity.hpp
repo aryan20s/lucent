@@ -34,7 +34,6 @@ struct ActivitySample {
 //  - ActivityWatch JSON bucket import & JSON/CSV export
 class ActivityTracker {
 public:
-    static std::string to_lower_ascii(std::string s);
     static bool is_browser_exe(const std::string& app_exe);
     static bool is_sensitive_window(const std::string& app_exe, const std::string& window_title, const std::string& url = "");
     static std::string extract_domain_from_url(const std::string& url);

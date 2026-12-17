@@ -56,6 +56,8 @@ public:
     static std::string build_cache_target(const GuardTarget& target);
     // Fills in a missing domain from the URL or window title (the form evaluate() keys the cache on).
     static GuardTarget enrich_target(const GuardTarget& target);
+    // Interprets free text typed into a rule tester: a URL, an "app.exe", or a domain/title.
+    static GuardTarget target_from_query(const std::string& raw);
 
     // Tier 3 results below this confidence block by default; the user can appeal to Tier 4.
     static constexpr float kTier3UncertainThreshold = 0.70f;

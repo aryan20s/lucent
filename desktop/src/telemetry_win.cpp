@@ -1,8 +1,9 @@
 #include "telemetry_win.hpp"
+#include "lucent/activity.hpp"
+#include "platform_win.hpp"
 
 #include <algorithm>
 #include <cmath>
-#include <cwctype>
 
 namespace lucent::win {
 
@@ -118,22 +119,8 @@ void WindowsTelemetry::refresh_cached_state() {
         screen_h_ = static_cast<float>(std::max(1, GetSystemMetrics(SM_CYSCREEN)));
     }
 
-    bool sensitive = false;
-    HWND fg = GetForegroundWindow();
-    if (fg) {
-        wchar_t buf[256]{};
-        const int len = GetWindowTextW(fg, buf, 255);
-        if (len > 0) {
-            std::wstring s(buf, static_cast<size_t>(len));
-            for (wchar_t& c : s) c = static_cast<wchar_t>(std::towlower(c));
-            sensitive = s.find(L"password") != std::wstring::npos ||
-                        s.find(L"1password") != std::wstring::npos ||
-                        s.find(L"bitwarden") != std::wstring::npos ||
-                        s.find(L"keepass") != std::wstring::npos ||
-                        s.find(L"inprivate") != std::wstring::npos ||
-                        s.find(L"incognito") != std::wstring::npos;
-        }
-    }
+    const ForegroundInfo fg = PlatformWin::active_foreground_info();
+    const bool sensitive = ActivityTracker::is_sensitive_window(fg.exe_name, fg.window_title);
     sensitive_fg_.store(sensitive, std::memory_order_relaxed);
 }
 

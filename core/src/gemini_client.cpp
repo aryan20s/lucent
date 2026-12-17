@@ -1,4 +1,5 @@
 #include "lucent/gemini_client.hpp"
+#include "lucent/text_util.hpp"
 
 #include <algorithm>
 #include <cctype>
@@ -10,23 +11,11 @@ namespace lucent {
 
 namespace {
 
-std::string trim_ascii(std::string s) {
-    size_t a = 0;
-    while (a < s.size() && std::isspace(static_cast<unsigned char>(s[a]))) ++a;
-    size_t b = s.size();
-    while (b > a && std::isspace(static_cast<unsigned char>(s[b - 1]))) --b;
-    return s.substr(a, b - a);
-}
-
-std::string to_lower_ascii(std::string s) {
-    for (char& c : s) {
-        c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
-    }
-    return s;
-}
+using text::to_lower_ascii;
+using text::trim_ascii;
 
 std::string strip_quotes(std::string s) {
-    s = trim_ascii(std::move(s));
+    s = trim_ascii(s);
     if (s.size() >= 2 &&
         ((s.front() == '"' && s.back() == '"') || (s.front() == '\'' && s.back() == '\''))) {
         return s.substr(1, s.size() - 2);
@@ -34,192 +23,32 @@ std::string strip_quotes(std::string s) {
     return s;
 }
 
-size_t find_json_string_end(const std::string& json, size_t open_quote) {
-    bool escaped = false;
-    for (size_t i = open_quote + 1; i < json.size(); ++i) {
-        if (escaped) {
-            escaped = false;
-            continue;
-        }
-        if (json[i] == '\\') {
-            escaped = true;
-        } else if (json[i] == '"') {
-            return i;
-        }
-    }
-    return std::string::npos;
-}
-
-std::string unescape_json_string(const std::string& raw) {
-    std::string out;
-    out.reserve(raw.size());
-    for (size_t i = 0; i < raw.size(); ++i) {
-        if (raw[i] == '\\' && i + 1 < raw.size()) {
-            const char n = raw[++i];
-            switch (n) {
-            case '"':  out.push_back('"'); break;
-            case '\\': out.push_back('\\'); break;
-            case '/':  out.push_back('/'); break;
-            case 'n':  out.push_back('\n'); break;
-            case 'r':  out.push_back('\r'); break;
-            case 't':  out.push_back('\t'); break;
-            case 'u':
-                if (i + 4 < raw.size()) {
-                    unsigned int code = 0;
-                    bool hex_ok = true;
-                    for (size_t k = 1; k <= 4; ++k) {
-                        const char hc = raw[i + k];
-                        code <<= 4;
-                        if (hc >= '0' && hc <= '9') code |= static_cast<unsigned int>(hc - '0');
-                        else if (hc >= 'a' && hc <= 'f') code |= static_cast<unsigned int>(10 + hc - 'a');
-                        else if (hc >= 'A' && hc <= 'F') code |= static_cast<unsigned int>(10 + hc - 'A');
-                        else { hex_ok = false; break; }
-                    }
-                    if (hex_ok && code >= 0x20 && code <= 0x7E) {
-                        out.push_back(static_cast<char>(code));
-                    }
-                    i += 4;
-                }
-                break;
-            default:
-                out.push_back(n);
-                break;
-            }
-        } else {
-            out.push_back(raw[i]);
-        }
-    }
-    return out;
-}
-
-// Finds the value start index immediately after `"key" :` (skipping quoted string contents).
-size_t find_json_value_start(const std::string& json, const std::string& key) {
-    const std::string needle = "\"" + key + "\"";
-    size_t i = 0;
-    while (i < json.size()) {
-        if (json[i] == '"') {
-            const size_t end = find_json_string_end(json, i);
-            if (end == std::string::npos) break;
-            const bool match = (end - i + 1 == needle.size() &&
-                                json.compare(i, needle.size(), needle) == 0);
-            size_t j = end + 1;
-            while (j < json.size() && std::isspace(static_cast<unsigned char>(json[j]))) ++j;
-            if (match && j < json.size() && json[j] == ':') {
-                ++j;
-                while (j < json.size() && std::isspace(static_cast<unsigned char>(json[j]))) ++j;
-                return j;
-            }
-            i = end + 1;
-        } else {
-            ++i;
-        }
-    }
-    return std::string::npos;
-}
-
-// Extracts the balanced `{ ... }` JSON object assigned to `"key"`.
 bool extract_json_object(const std::string& json, const std::string& key, std::string& out_obj) {
-    const size_t start = find_json_value_start(json, key);
-    if (start == std::string::npos || start >= json.size() || json[start] != '{') return false;
-    int depth = 0;
-    for (size_t i = start; i < json.size(); ++i) {
-        if (json[i] == '"') {
-            const size_t end = find_json_string_end(json, i);
-            if (end == std::string::npos) return false;
-            i = end;
-            continue;
-        }
-        if (json[i] == '{') {
-            ++depth;
-        } else if (json[i] == '}') {
-            --depth;
-            if (depth == 0) {
-                out_obj = json.substr(start, i - start + 1);
-                return true;
-            }
-        }
-    }
-    return false;
+    auto obj = text::json_object(json, key);
+    if (!obj) return false;
+    out_obj = std::move(*obj);
+    return true;
 }
 
-// Extracts a top-level numeric field inside a JSON object (ignores nested sub-objects like "probabilities").
+// Top-level field of `obj` only, so nested sub-objects like "probabilities" are ignored.
 bool extract_top_level_number(const std::string& obj, const std::string& key, float& out_val) {
-    if (obj.size() < 2 || obj.front() != '{') return false;
-    const std::string needle = "\"" + key + "\"";
-    int depth = 0;
-    for (size_t i = 0; i < obj.size(); ++i) {
-        if (obj[i] == '{' || obj[i] == '[') {
-            ++depth;
-        } else if (obj[i] == '}' || obj[i] == ']') {
-            --depth;
-        } else if (obj[i] == '"') {
-            const size_t end = find_json_string_end(obj, i);
-            if (end == std::string::npos) return false;
-            if (depth == 1 && end - i + 1 == needle.size() &&
-                obj.compare(i, needle.size(), needle) == 0) {
-                size_t j = end + 1;
-                while (j < obj.size() && std::isspace(static_cast<unsigned char>(obj[j]))) ++j;
-                if (j < obj.size() && obj[j] == ':') {
-                    ++j;
-                    while (j < obj.size() && std::isspace(static_cast<unsigned char>(obj[j]))) ++j;
-                    if (j < obj.size() && (std::isdigit(static_cast<unsigned char>(obj[j])) ||
-                                           obj[j] == '-' || obj[j] == '.')) {
-                        try {
-                            out_val = std::stof(obj.substr(j));
-                            return true;
-                        } catch (...) {
-                            return false;
-                        }
-                    }
-                }
-            }
-            i = end;
-        }
-    }
-    return false;
+    const auto v = text::json_number(obj, key, /*top_level_only=*/true);
+    if (!v) return false;
+    out_val = static_cast<float>(*v);
+    return true;
 }
 
-// Extracts a top-level string field inside a JSON object.
 bool extract_top_level_string(const std::string& obj, const std::string& key, std::string& out_val) {
-    if (obj.size() < 2 || obj.front() != '{') return false;
-    const std::string needle = "\"" + key + "\"";
-    int depth = 0;
-    for (size_t i = 0; i < obj.size(); ++i) {
-        if (obj[i] == '{' || obj[i] == '[') {
-            ++depth;
-        } else if (obj[i] == '}' || obj[i] == ']') {
-            --depth;
-        } else if (obj[i] == '"') {
-            const size_t end = find_json_string_end(obj, i);
-            if (end == std::string::npos) return false;
-            if (depth == 1 && end - i + 1 == needle.size() &&
-                obj.compare(i, needle.size(), needle) == 0) {
-                size_t j = end + 1;
-                while (j < obj.size() && std::isspace(static_cast<unsigned char>(obj[j]))) ++j;
-                if (j < obj.size() && obj[j] == ':') {
-                    ++j;
-                    while (j < obj.size() && std::isspace(static_cast<unsigned char>(obj[j]))) ++j;
-                    if (j < obj.size() && obj[j] == '"') {
-                        const size_t vend = find_json_string_end(obj, j);
-                        if (vend != std::string::npos) {
-                            out_val = unescape_json_string(obj.substr(j + 1, vend - j - 1));
-                            return true;
-                        }
-                    }
-                }
-            }
-            i = end;
-        }
-    }
-    return false;
+    auto v = text::json_string(obj, key, /*top_level_only=*/true);
+    if (!v) return false;
+    out_val = std::move(*v);
+    return true;
 }
 
 bool extract_any_string_field(const std::string& json, const std::string& key, std::string& out_val) {
-    const size_t start = find_json_value_start(json, key);
-    if (start == std::string::npos || start >= json.size() || json[start] != '"') return false;
-    const size_t end = find_json_string_end(json, start);
-    if (end == std::string::npos) return false;
-    out_val = unescape_json_string(json.substr(start + 1, end - start - 1));
+    auto v = text::json_string(json, key);
+    if (!v) return false;
+    out_val = std::move(*v);
     return true;
 }
 
@@ -264,7 +93,7 @@ std::string GeminiClient::parse_api_key_from_config(const std::string& config_co
         for (const char* k : {"gemini_api_key", "GEMINI_API_KEY", "api_key", "gemini_token", "token"}) {
             std::string val;
             if (extract_any_string_field(trimmed_all, k, val)) {
-                val = trim_ascii(std::move(val));
+                val = trim_ascii(val);
                 if (!val.empty()) return val;
             }
         }
@@ -275,7 +104,7 @@ std::string GeminiClient::parse_api_key_from_config(const std::string& config_co
     std::istringstream iss(text);
     std::string line;
     while (std::getline(iss, line)) {
-        line = trim_ascii(std::move(line));
+        line = trim_ascii(line);
         if (line.empty() || line[0] == '#' || line[0] == ';' ||
             (line.size() >= 2 && line[0] == '/' && line[1] == '/')) {
             continue;
@@ -299,7 +128,7 @@ std::string GeminiClient::parse_api_key_from_config(const std::string& config_co
         }
         if (!val.empty() && val.back() == ',') {
             val.pop_back();
-            val = trim_ascii(std::move(val));
+            val = trim_ascii(val);
         }
         val = strip_quotes(std::move(val));
         if (!val.empty()) {
@@ -551,7 +380,7 @@ std::string GeminiClient::parse_hydrogen_text(const std::string& json_body) {
         for (char& c : text) {
             if (c == '\n' || c == '\r' || c == '\t') c = ' ';
         }
-        return trim_ascii(std::move(text));
+        return trim_ascii(text);
     }
     return {};
 }

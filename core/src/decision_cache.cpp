@@ -1,10 +1,13 @@
 #include "lucent/decision_cache.hpp"
 #include "lucent/sqlite_store.hpp"
+#include "lucent/text_util.hpp"
 
 #include <algorithm>
 #include <cctype>
 
 namespace lucent {
+
+using text::to_lower_ascii;
 
 void DecisionCache::load_from_store(const SqliteStore& db, size_t limit) {
     clear();
@@ -21,12 +24,6 @@ void DecisionCache::clear() {
     hits_ = 0;
 }
 
-std::string DecisionCache::to_lower_ascii(std::string s) {
-    for (char& c : s) {
-        c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
-    }
-    return s;
-}
 
 std::string DecisionCache::normalize_key(const std::string& context_cluster, const std::string& target) {
     return to_lower_ascii(context_cluster) + "::" + to_lower_ascii(target);

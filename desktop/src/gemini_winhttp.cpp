@@ -1,5 +1,6 @@
 #include "gemini_winhttp.hpp"
 #include "lucent/gemini_client.hpp"
+#include "platform_win.hpp"
 
 #include <windows.h>
 #include <winhttp.h>
@@ -11,18 +12,6 @@
 
 namespace lucent::win {
 
-namespace {
-
-std::wstring utf8_to_wide(const std::string& s) {
-    if (s.empty()) return {};
-    const int n = MultiByteToWideChar(CP_UTF8, 0, s.data(), static_cast<int>(s.size()), nullptr, 0);
-    if (n <= 0) return {};
-    std::wstring out(static_cast<size_t>(n), L'\0');
-    MultiByteToWideChar(CP_UTF8, 0, s.data(), static_cast<int>(s.size()), out.data(), n);
-    return out;
-}
-
-} // namespace
 
 std::wstring GeminiWinHttp::config_file_path() {
     std::vector<wchar_t> buf(MAX_PATH, L'\0');
@@ -62,7 +51,7 @@ std::optional<std::string> GeminiWinHttp::post_json(const std::string& full_url,
     const std::string key = api_key_from_config();
     if (key.empty()) return std::nullopt;
 
-    const std::wstring wurl = utf8_to_wide(full_url);
+    const std::wstring wurl = PlatformWin::to_wide(full_url);
     URL_COMPONENTS uc{};
     uc.dwStructSize = sizeof(uc);
     wchar_t host[256]{};
@@ -94,7 +83,7 @@ std::optional<std::string> GeminiWinHttp::post_json(const std::string& full_url,
         return std::nullopt;
     }
 
-    const std::wstring hdrs = L"Content-Type: application/json\r\nx-goog-api-key: " + utf8_to_wide(key) + L"\r\n";
+    const std::wstring hdrs = L"Content-Type: application/json\r\nx-goog-api-key: " + PlatformWin::to_wide(key) + L"\r\n";
     BOOL ok = WinHttpSendRequest(
         hReq, hdrs.c_str(), static_cast<DWORD>(hdrs.size()),
         const_cast<char*>(json_body.data()),

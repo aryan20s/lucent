@@ -169,19 +169,22 @@ ForegroundInfo PlatformWin::active_foreground_info() {
 
     DWORD pid = 0;
     GetWindowThreadProcessId(fg, &pid);
-    if (pid != 0) {
-        HANDLE proc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
-        if (proc) {
-            wchar_t path_buf[MAX_PATH]{};
-            DWORD sz = MAX_PATH;
-            if (QueryFullProcessImageNameW(proc, 0, path_buf, &sz)) {
-                std::filesystem::path p(path_buf);
-                info.exe_name = to_utf8(p.filename().wstring());
-            }
-            CloseHandle(proc);
-        }
-    }
+    info.exe_name = exe_name_for_pid(pid);
     return info;
+}
+
+std::string PlatformWin::exe_name_for_pid(DWORD pid) {
+    if (pid == 0) return {};
+    HANDLE proc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+    if (!proc) return {};
+    std::string out;
+    wchar_t path_buf[MAX_PATH]{};
+    DWORD sz = MAX_PATH;
+    if (QueryFullProcessImageNameW(proc, 0, path_buf, &sz)) {
+        out = to_utf8(std::filesystem::path(path_buf).filename().wstring());
+    }
+    CloseHandle(proc);
+    return out;
 }
 
 bool PlatformWin::is_exclusive_fullscreen() {

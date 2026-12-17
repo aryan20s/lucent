@@ -1,6 +1,7 @@
 #include "lucent/activity.hpp"
 #include "lucent/gemini_client.hpp"
 #include "lucent/sqlite_store.hpp"
+#include "lucent/text_util.hpp"
 
 #include <algorithm>
 #include <cctype>
@@ -27,12 +28,10 @@ std::string strip_www(std::string d) {
     return d;
 }
 
+using text::to_lower_ascii;
+
 std::string trim_copy(const std::string& s) {
-    size_t a = 0;
-    while (a < s.size() && std::isspace(static_cast<unsigned char>(s[a]))) ++a;
-    size_t b = s.size();
-    while (b > a && std::isspace(static_cast<unsigned char>(s[b - 1]))) --b;
-    return s.substr(a, b - a);
+    return text::trim_ascii(s);
 }
 
 std::string csv_escape(const std::string& s) {
@@ -107,78 +106,22 @@ int64_t parse_iso8601_epoch(const std::string& ts) {
     return base;
 }
 
-// Lightweight JSON string/number extractors for ActivityWatch event objects
+// ActivityWatch event field readers (string-aware; nested "data" objects are searched too)
 std::string json_get_string(const std::string& obj, const std::string& key) {
-    const std::string pat = "\"" + key + "\"";
-    size_t pos = obj.find(pat);
-    if (pos == std::string::npos) return {};
-    pos = obj.find(':', pos + pat.size());
-    if (pos == std::string::npos) return {};
-    ++pos;
-    while (pos < obj.size() && std::isspace(static_cast<unsigned char>(obj[pos]))) ++pos;
-    if (pos >= obj.size() || obj[pos] != '"') return {};
-    ++pos;
-    std::string out;
-    while (pos < obj.size()) {
-        char c = obj[pos++];
-        if (c == '\\' && pos < obj.size()) {
-            char e = obj[pos++];
-            switch (e) {
-            case '"':  out.push_back('"'); break;
-            case '\\': out.push_back('\\'); break;
-            case '/':  out.push_back('/'); break;
-            case 'n':  out.push_back('\n'); break;
-            case 'r':  out.push_back('\r'); break;
-            case 't':  out.push_back('\t'); break;
-            default:   out.push_back(e); break;
-            }
-        } else if (c == '"') {
-            break;
-        } else {
-            out.push_back(c);
-        }
-    }
-    return out;
+    return text::json_string(obj, key).value_or(std::string());
 }
 
 double json_get_double(const std::string& obj, const std::string& key, double fallback = 0.0) {
-    const std::string pat = "\"" + key + "\"";
-    size_t pos = obj.find(pat);
-    if (pos == std::string::npos) return fallback;
-    pos = obj.find(':', pos + pat.size());
-    if (pos == std::string::npos) return fallback;
-    ++pos;
-    while (pos < obj.size() && std::isspace(static_cast<unsigned char>(obj[pos]))) ++pos;
-    try {
-        return std::stod(obj.substr(pos));
-    } catch (...) {
-        return fallback;
-    }
+    return text::json_number(obj, key).value_or(fallback);
 }
 
 int64_t json_get_int64(const std::string& obj, const std::string& key, int64_t fallback = 0) {
-    const std::string pat = "\"" + key + "\"";
-    size_t pos = obj.find(pat);
-    if (pos == std::string::npos) return fallback;
-    pos = obj.find(':', pos + pat.size());
-    if (pos == std::string::npos) return fallback;
-    ++pos;
-    while (pos < obj.size() && std::isspace(static_cast<unsigned char>(obj[pos]))) ++pos;
-    try {
-        return std::stoll(obj.substr(pos));
-    } catch (...) {
-        return fallback;
-    }
+    const auto v = text::json_number(obj, key);
+    return v ? static_cast<int64_t>(*v) : fallback;
 }
 
 } // namespace
 
-std::string ActivityTracker::to_lower_ascii(std::string s) {
-    for (char& c : s) {
-        c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
-    }
-    return s;
-}
 
 bool ActivityTracker::is_browser_exe(const std::string& app_exe) {
     const std::string e = to_lower_ascii(app_exe);
@@ -190,20 +133,16 @@ bool ActivityTracker::is_browser_exe(const std::string& app_exe) {
 bool ActivityTracker::is_sensitive_window(const std::string& app_exe,
                                           const std::string& window_title,
                                           const std::string& url) {
+    // The one privacy list: activity redaction, browser heartbeats and keystroke telemetry all
+    // call this, so a private window can never be redacted in one place but logged in another.
+    // "password" in a title is deliberately broad: over-redacting is the safe failure.
     const std::string e = to_lower_ascii(app_exe);
     const std::string t = to_lower_ascii(window_title);
     const std::string u = to_lower_ascii(url);
-    if (contains_any(e, {"keepass", "1password", "bitwarden", "lastpass", "dashlane"})) {
-        return true;
-    }
-    if (contains_any(t, {"inprivate", "incognito", "private browsing", "password manager",
-                         "1password", "bitwarden", "keepass"})) {
-        return true;
-    }
-    if (contains_any(u, {"chrome://", "edge://", "about:private"})) {
-        return true;
-    }
-    return false;
+    return contains_any(e, {"keepass", "1password", "bitwarden", "lastpass", "dashlane"}) ||
+           contains_any(t, {"inprivate", "incognito", "private browsing", "password",
+                            "bitwarden", "keepass", "lastpass", "dashlane"}) ||
+           contains_any(u, {"chrome://", "edge://", "about:private"});
 }
 
 std::string ActivityTracker::extract_domain_from_url(const std::string& url) {
@@ -1058,12 +997,8 @@ std::vector<ActivityEvent> ActivityTracker::import_activitywatch_json(const std:
         while (pos < json_text.size() && arr_depth > 0) {
             const char c = json_text[pos];
             if (c == '"') {
-                ++pos;
-                while (pos < json_text.size()) {
-                    if (json_text[pos] == '\\') { pos += 2; continue; }
-                    if (json_text[pos] == '"') { ++pos; break; }
-                    ++pos;
-                }
+                const size_t q = text::json_string_end(json_text, pos);
+                pos = (q == std::string::npos) ? json_text.size() : q + 1;
                 continue;
             }
             if (c == '[') { ++arr_depth; ++pos; continue; }
@@ -1073,12 +1008,8 @@ std::vector<ActivityEvent> ActivityTracker::import_activitywatch_json(const std:
                 int obj_depth = 0;
                 while (pos < json_text.size()) {
                     if (json_text[pos] == '"') {
-                        ++pos;
-                        while (pos < json_text.size()) {
-                            if (json_text[pos] == '\\') { pos += 2; continue; }
-                            if (json_text[pos] == '"') { ++pos; break; }
-                            ++pos;
-                        }
+                        const size_t q = text::json_string_end(json_text, pos);
+                        pos = (q == std::string::npos) ? json_text.size() : q + 1;
                         continue;
                     }
                     if (json_text[pos] == '{') ++obj_depth;

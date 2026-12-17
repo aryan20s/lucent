@@ -24,6 +24,7 @@ add_library(lucent_core STATIC
     src/scheduler.cpp
     src/activity.cpp
     src/guard_engine.cpp
+    src/text_util.cpp
 )
 
 target_include_directories(lucent_core PUBLIC
