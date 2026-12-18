@@ -180,6 +180,7 @@ class ReminderActivity : Activity() {
             LucentCore.startAdHoc(reminder.title, reminder.tinyAction, reminder.launchTarget, 0, reminder.durationMinutes, tiny)
         }
         ExactAlarmScheduler.updateSightlineNotification(this)
+        ExactAlarmScheduler.scheduleNext(this) // the started block's start for today is used up
 
         // Dismiss lockscreen if locked so Auto-Launch opens right in front of the user
         val launchFn = {

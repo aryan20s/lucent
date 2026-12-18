@@ -408,6 +408,45 @@ int main() {
             CHECK(!es.is_session_task(id));
         }
 
+        // Stopped before its start time: that instance is still used up. A repeating block's
+        // next day stays pending; a one-off block has no further start.
+        const int64_t next_day_1900 = SchedulerEngine::next_epoch_for_hhmm("19:00", t_1900);
+        for (const TaskBlock& blk : {once, daily}) {
+            SqliteStore sdb;
+            CHECK(sdb.open(":memory:", /*seed_if_empty=*/false));
+            CHECK(sdb.upsert_task(blk));
+            const bool repeating = task_is_repeating(blk);
+            SchedulerEngine ss(sdb);
+            CHECK(ss.start_task(blk.id, false, t_1900 - 600));
+            ss.stop_active(t_1900 - 300, false);
+            CHECK(!ss.session().active);
+
+            const auto next = ss.next_scheduled_reminder(t_1900 - 290);
+            CHECK(next.has_value() == repeating);
+            if (repeating) CHECK(next->fire_epoch_s == next_day_1900);
+            CHECK(ss.tick(1, t_1900).fired_reminders.empty());
+            CHECK(ss.collect_missed_reminders(t_1900 + 300, 3600).fire_now.empty());
+
+            // A fresh engine (app restart) sees the same, since the store records it
+            SchedulerEngine restarted(sdb);
+            CHECK(restarted.tick(1, t_1900 + 30).fired_reminders.empty());
+            CHECK(restarted.tick(1, next_day_1900).fired_reminders.size() == (repeating ? 1u : 0u));
+        }
+
+        // Started late (after today's start, which never fired): tomorrow is not used up
+        {
+            SqliteStore ldb;
+            CHECK(ldb.open(":memory:", /*seed_if_empty=*/false));
+            CHECK(ldb.upsert_task(daily));
+            SchedulerEngine ls(ldb);
+            CHECK(ls.start_task(daily.id, false, t_1900 + 600));
+            ls.stop_active(t_1900 + 900, false);
+            CHECK(ls.collect_missed_reminders(t_1900 + 1200, 3600).fire_now.empty());
+            const auto next = ls.next_scheduled_reminder(t_1900 + 1200);
+            CHECK(next.has_value() && next->fire_epoch_s == next_day_1900);
+            CHECK(ls.tick(1, next_day_1900).fired_reminders.size() == 1);
+        }
+
         // Without a session the same instant fires as normal
         SqliteStore idb;
         CHECK(idb.open(":memory:", /*seed_if_empty=*/false));

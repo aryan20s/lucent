@@ -74,11 +74,12 @@ public:
     // Synchronize active session if a task is marked active in SQLite on startup.
     void sync_from_store(int64_t now_epoch_s);
 
-    // Active block controls. Starting the block that is already the current session keeps its
-    // timer (returns true), so a reminder for a block begun early cannot reset it.
+    // Active block controls. Starting a block uses up its start for the day (a one-off block's
+    // only start), early or late: that start passes without a reminder, and is not reported as
+    // missed, even if the block is stopped first. A repeating block's later days stay pending.
+    // Starting the block that is already the current session keeps its timer (returns true).
     bool start_task(const std::string& task_id, bool tiny_5min, int64_t now_epoch_s);
     // True while `task_id` is the block of the current session (running, paused or at 00:00).
-    // Its scheduled start then passes without a reminder: the block is already underway.
     bool is_session_task(const std::string& task_id) const noexcept;
     void start_ad_hoc(const std::string& title, const std::string& tiny_action,
                       const std::string& launch_target, LifeBucket bucket,
@@ -138,6 +139,11 @@ public:
     void clear_fired_today_cache() { fired_clock_keys_.clear(); store_.clear_fired_reminders(); }
 
 private:
+    // The start of `t` on the logical day of now (later today, else earlier today; a one-off
+    // block's scheduled start), or 0 if it has none that day.
+    int64_t occurrence_for_day(const TaskBlock& t, int64_t now_epoch_s) const;
+    void consume_occurrence(const TaskBlock& t, int64_t now_epoch_s);
+    bool occurrence_consumed(const TaskBlock& t, int64_t at_epoch_s) const;
     SessionLog log_active_session(int64_t ended_s, int64_t dur_s, bool completed);
     void end_session() noexcept;
 

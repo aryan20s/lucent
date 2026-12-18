@@ -228,6 +228,7 @@ class TodayFragment(private val ctx: Context) {
                                 LucentCore.startTask(t.id, true)
                                 if (t.launchTarget.isNotEmpty()) IntentLauncher.launch(ctx, t.launchTarget)
                                 ExactAlarmScheduler.updateSightlineNotification(ctx)
+                                ExactAlarmScheduler.scheduleNext(ctx)
                                 rebuild()
                             }
                         })
@@ -245,6 +246,7 @@ class TodayFragment(private val ctx: Context) {
                                 LucentCore.startTask(t.id, false)
                                 if (t.launchTarget.isNotEmpty()) IntentLauncher.launch(ctx, t.launchTarget)
                                 ExactAlarmScheduler.updateSightlineNotification(ctx)
+                                ExactAlarmScheduler.scheduleNext(ctx)
                                 rebuild()
                             }
                         })
