@@ -49,11 +49,13 @@ ReminderOverlayWindow::~ReminderOverlayWindow() {
 }
 
 float ReminderOverlayWindow::compute_panel_height_dip() const noexcept {
+    // Title ends at 86; details well (if any) at 96; actions 20 below the content, 38 tall, 20 above the edge
     const bool has_step = !current_.tiny_action.empty();
     const bool has_link = !current_.launch_target.empty();
-    if (has_step && has_link) return 266.0f;
-    if (has_step || has_link) return 234.0f;
-    return 178.0f;
+    const float content_bottom = (has_step && has_link) ? (96.0f + 70.0f)
+                               : (has_step || has_link) ? (96.0f + 40.0f)
+                                                        : 90.0f;
+    return content_bottom + 20.0f + 38.0f + 20.0f;
 }
 
 D2D1_RECT_F ReminderOverlayWindow::panel_rect_dip() const noexcept {
@@ -391,12 +393,12 @@ void ReminderOverlayWindow::draw_panel(ID2D1RenderTarget* rt) {
     const bool has_step = !current_.tiny_action.empty();
     const bool has_link = !current_.launch_target.empty();
     if (has_step || has_link) {
-        const float well_h = (has_step && has_link) ? 72.0f : 40.0f;
+        const float well_h = (has_step && has_link) ? 70.0f : 40.0f;
         const D2D1_RECT_F well = D2D1::RectF(l, pr.top + 96.0f, r, pr.top + 96.0f + well_h);
         brush_->SetColor(kWellBg);
-        rt->FillRoundedRectangle(D2D1::RoundedRect(well, 10.0f, 10.0f), brush_.Get());
+        rt->FillRoundedRectangle(D2D1::RoundedRect(well, kCornerRadius, kCornerRadius), brush_.Get());
         brush_->SetColor(kWellBorder);
-        rt->DrawRoundedRectangle(inset_rrect(well, 10.0f, 1.0f), brush_.Get(), 1.0f);
+        rt->DrawRoundedRectangle(inset_rrect(well, kCornerRadius, 1.0f), brush_.Get(), 1.0f);
 
         float wy = well.top + 8.0f;
         if (has_step) {
@@ -404,7 +406,7 @@ void ReminderOverlayWindow::draw_panel(ID2D1RenderTarget* rt) {
             brush_->SetColor(kTextSecondary);
             rt->DrawTextW(step_line.c_str(), static_cast<UINT32>(step_line.size()), fmt_body_.Get(),
                           D2D1::RectF(well.left + 14.0f, wy, well.right - 14.0f, wy + 24.0f), brush_.Get());
-            wy += 30.0f;
+            wy += 30.0f; // 8 above, 6 between, 8 below
         }
         if (has_link) {
             const std::wstring target_line = L"Opens: " + PlatformWin::to_wide(current_.launch_target);
@@ -414,12 +416,13 @@ void ReminderOverlayWindow::draw_panel(ID2D1RenderTarget* rt) {
         }
     }
 
-    // 3 clear action buttons across [l..r]
+    // 3 equal-width action buttons across [l..r]
     const float by = pr.bottom - 58.0f;
     const float bh = 38.0f;
     const float gap = kLargeSpacing;
-    const float w1 = 172.0f;
-    const float w2 = 136.0f;
+    const float bw = std::floor((r - l - gap * 2.0f) / 3.0f);
+    const float w1 = bw;
+    const float w2 = bw;
     const float x1 = l;
     const float x2 = x1 + w1 + gap;
     const float x3 = x2 + w2 + gap;

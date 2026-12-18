@@ -316,6 +316,25 @@ bool AppWindow::run_visual_qa(const std::wstring& out_dir) {
         close_modal();
     }
 
+    // Remaining dialogs, so every dialog's spacing is inspected
+    page_ = NavPage::Today;
+    open_modal(ModalKind::NewHabit);
+    settle_and_snap(L"19a_modal_newhabit");
+    open_modal(ModalKind::NewShelfItem);
+    settle_and_snap(L"19b_modal_shelf_item");
+    open_modal(ModalKind::BarrierTriage);
+    settle_and_snap(L"19c_modal_adjust_block");
+    open_modal(ModalKind::SoftBlockEnd);
+    settle_and_snap(L"19d_modal_block_complete");
+    shutdown_show_sugg_ = false;
+    open_modal(ModalKind::ShutdownRitual);
+    settle_and_snap(L"19e_modal_park_close");
+    open_modal(ModalKind::EmergencyExit);
+    settle_and_snap(L"19f_modal_exit_utility");
+    exit_tab_ = 1;
+    settle_and_snap(L"19g_modal_exit_full");
+    close_modal();
+
     // Capture the real 8x downscale + 4px Gaussian (~32px) blurred Guard Shield over the app window!
     {
         page_ = NavPage::Guard;

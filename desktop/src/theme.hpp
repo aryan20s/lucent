@@ -78,6 +78,20 @@ constexpr float kSectionSpacing         = 16.0f;
 constexpr float kCardPadding            = 18.0f;
 constexpr float kCornerRadius           = 8.0f;
 
+// Shared layout metrics, so every page, card, row and dialog lines up on the same rhythm
+constexpr float kPageHeaderH            = 34.0f;  // page title row; content follows after kSectionSpacing
+constexpr float kButtonH                = 32.0f;  // standalone and header buttons
+constexpr float kRowButtonH             = 30.0f;  // buttons inside list rows
+constexpr float kPillH                  = 20.0f;
+constexpr float kCardTitleTop           = 14.0f;  // card title band: top + 14 .. top + 38
+constexpr float kCardTitleH             = 24.0f;
+constexpr float kCardHeaderH            = 48.0f;  // first content row of a titled card
+constexpr float kRowH                   = 44.0f;  // single-line list row
+constexpr float kRowTallH               = 52.0f;  // two-line list row
+constexpr float kRowGap                 = 8.0f;
+constexpr float kRowPadX                = 12.0f;  // leading text and trailing controls inside a row
+constexpr float kRowBtnGap              = 6.0f;
+
 constexpr const wchar_t* kPrimaryFont   = L"Segoe UI";
 constexpr const wchar_t* kFallbackFont  = L"Segoe UI";
 // Segoe UI uses fixed-width (tabular) digits 0-9 natively, so timers and numbers stay aligned without another font.

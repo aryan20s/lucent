@@ -71,13 +71,13 @@ void AppWindow::draw_placeholder_message(
     const float cx = (r.left + r.right) * 0.5f;
     const float cy = r.top + (r.bottom - r.top) * 0.5f;
     const bool has_btn = (!action_label.empty() && action_id && on_action);
-    const float top_y = cy - (has_btn ? 38.0f : 20.0f);
+    const float top_y = std::floor(cy - (has_btn ? 40.0f : 20.0f));
 
     draw_text(title, D2D1::RectF(r.left + 20.0f, top_y, r.right - 20.0f, top_y + 22.0f), fmt_small_center_.Get(), kTextPrimary);
     draw_text(desc, D2D1::RectF(r.left + 24.0f, top_y + 22.0f, r.right - 24.0f, top_y + 42.0f), fmt_small_center_.Get(), kTextMuted);
     if (has_btn) {
         const float bw = std::clamp(static_cast<float>(action_label.size()) * 7.8f + 34.0f, 128.0f, 220.0f);
-        draw_button(D2D1::RectF(cx - bw * 0.5f, top_y + 48.0f, cx + bw * 0.5f, top_y + 78.0f),
+        draw_button(D2D1::RectF(std::floor(cx - bw * 0.5f), top_y + 48.0f, std::floor(cx + bw * 0.5f), top_y + 48.0f + kButtonH),
                     action_label, action_id, 0, std::move(on_action));
     }
 }
@@ -176,9 +176,9 @@ void AppWindow::draw_button(D2D1_RECT_F r, const std::wstring& label, const char
 }
 
 void AppWindow::draw_toggle_row(D2D1_RECT_F r, const std::wstring& label, const std::wstring& sub, bool on, const char* id, std::function<void()> on_click) {
-    draw_glass_well(r, false, 10.0f);
-    draw_text(label, D2D1::RectF(r.left + 14.0f, r.top + 6.0f, r.right - 80.0f, r.top + 25.0f), fmt_body_.Get(), kTextPrimary);
-    draw_text(sub, D2D1::RectF(r.left + 14.0f, r.top + 25.0f, r.right - 80.0f, r.bottom - 5.0f), fmt_small_.Get(), kTextMuted);
+    draw_glass_well(r, false, kCornerRadius);
+    draw_text(label, D2D1::RectF(r.left + kRowPadX, r.top + 7.0f, r.right - 80.0f, r.top + 27.0f), fmt_body_.Get(), kTextPrimary);
+    draw_text(sub, D2D1::RectF(r.left + kRowPadX, r.top + 27.0f, r.right - 80.0f, r.bottom - 6.0f), fmt_small_.Get(), kTextMuted);
 
     // True KDE HIG Switch control (instant-apply pill track + sliding circular thumb; state clear via position + fill)
     const uint64_t hk = hash_id(id, std::strlen(id));
@@ -186,7 +186,7 @@ void AppWindow::draw_toggle_row(D2D1_RECT_F r, const std::wstring& label, const 
     const float h = (it != hover_anim_.end()) ? it->second : 0.0f;
     const float sw = 44.0f, sh = 24.0f;
     const float cy = (r.top + r.bottom) * 0.5f;
-    D2D1_RECT_F tr = D2D1::RectF(r.right - sw - 16.0f, cy - sh * 0.5f, r.right - 16.0f, cy + sh * 0.5f);
+    D2D1_RECT_F tr = D2D1::RectF(r.right - sw - kRowPadX, cy - sh * 0.5f, r.right - kRowPadX, cy + sh * 0.5f);
     const float rad = sh * 0.5f;
 
     brush_->SetColor(on ? lerp_col(rgba(48, 148, 240, 0.86f), rgba(74, 174, 255, 0.94f), h)
@@ -354,7 +354,7 @@ void AppWindow::draw_scrollbar(D2D1_RECT_F view) {
 float AppWindow::draw_kpi_grid(D2D1_RECT_F view, float y, const KpiCard (&cards)[4], float wrap_below_w) {
     const float w = view.right - view.left;
     const bool grid2x2 = (w < wrap_below_w);
-    constexpr float kGap = 12.0f;
+    constexpr float kGap = kSectionSpacing;
     constexpr float kCardH = 72.0f;
     const float cw = grid2x2 ? (w - kGap) * 0.5f : (w - kGap * 3.0f) / 4.0f;
     for (int i = 0; i < 4; ++i) {
@@ -373,8 +373,9 @@ float AppWindow::draw_kpi_grid(D2D1_RECT_F view, float y, const KpiCard (&cards)
             draw_text(k.meta, D2D1::RectF(c.right - 14.0f - meta_w, c.top + 10.0f, c.right - 14.0f, c.top + 27.0f),
                       fmt_small_right_.Get(), k.meta_col);
         }
+        // Values share one baseline across a row, whether or not a card carries a bar
         const bool has_bar = (k.bar_ratio >= 0.0f);
-        const float val_top = has_bar ? (c.top + 26.0f) : (c.top + 30.0f);
+        const float val_top = c.top + 27.0f;
         draw_text(k.value, D2D1::RectF(c.left + 14.0f, val_top, c.right - 14.0f, val_top + 28.0f), fmt_h1_.Get(), k.value_col);
         if (!has_bar) continue;
 
@@ -478,15 +479,18 @@ void AppWindow::draw_sidebar(float sb_w, float h) {
     }
 
     // Calm secondary sidebar footer actions (KDE HIG Color rule: don't pull attention with bright permanent badges)
-    const float bot = h - 88.0f;
+    // Equal-height footer buttons, inset 12 like the nav items
+    const float exit_top = h - 12.0f - kButtonH;
+    const float park_top = exit_top - kMediumSpacing - kButtonH;
+    const float bot = park_top - 12.0f;
     brush_->SetColor(kSidebarBorder);
-    dc_->DrawLine(D2D1::Point2F(14.0f, bot), D2D1::Point2F(sb_w - 14.0f, bot), brush_.Get(), 1.0f);
+    dc_->DrawLine(D2D1::Point2F(12.0f, bot), D2D1::Point2F(sb_w - 12.0f, bot), brush_.Get(), 1.0f);
 
-    draw_button(D2D1::RectF(12.0f, bot + 12.0f, sb_w - 12.0f, bot + 42.0f), L"Park & Close…", "sb_park", 0, [this]() {
+    draw_button(D2D1::RectF(12.0f, park_top, sb_w - 12.0f, park_top + kButtonH), L"Park & Close…", "sb_park", 0, [this]() {
         shutdown_show_sugg_ = false;
         open_modal(ModalKind::ShutdownRitual);
     });
-    draw_button(D2D1::RectF(12.0f, bot + 48.0f, sb_w - 12.0f, bot + 76.0f), L"Emergency Exit…", "sb_exit", 6, [this]() {
+    draw_button(D2D1::RectF(12.0f, exit_top, sb_w - 12.0f, exit_top + kButtonH), L"Emergency Exit…", "sb_exit", 6, [this]() {
         open_modal(ModalKind::EmergencyExit);
     });
 }

@@ -33,6 +33,25 @@ inline bool pt_in_rect(float x, float y, D2D1_RECT_F r) noexcept {
     return x >= r.left && x <= r.right && y >= r.top && y <= r.bottom;
 }
 
+// Card title band from `left` to `right`, at the shared title offset of card `c`.
+inline D2D1_RECT_F card_title_band(D2D1_RECT_F c, float left, float right) noexcept {
+    using namespace lucent::ui::theme;
+    return D2D1::RectF(left, c.top + kCardTitleTop, right, c.top + kCardTitleTop + kCardTitleH);
+}
+
+// Height of a titled card holding `n` stacked rows of `row_h`.
+inline float list_card_height(size_t n, float row_h) noexcept {
+    using namespace lucent::ui::theme;
+    const float rows = static_cast<float>(n);
+    return kCardHeaderH + rows * (row_h + kRowGap) - kRowGap + kCardPadding;
+}
+
+// A control of width `w` and height `h`, right-aligned at `right` and vertically centered in `row`.
+inline D2D1_RECT_F centered_in_row(D2D1_RECT_F row, float right, float w, float h) noexcept {
+    const float top = std::floor((row.top + row.bottom - h) * 0.5f);
+    return D2D1::RectF(right - w, top, right, top + h);
+}
+
 inline int64_t now_epoch() noexcept {
     return static_cast<int64_t>(std::time(nullptr));
 }

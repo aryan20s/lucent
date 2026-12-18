@@ -383,22 +383,24 @@ void GuardOverlayWindow::render_into(ID2D1RenderTarget* rt, float w_dip, float h
     const std::wstring title = PlatformWin::to_wide(current_.target_label.empty() ? "Blocked Window" : current_.target_label);
     br->SetColor(kTextPrimary);
     rt->DrawText(title.c_str(), static_cast<UINT32>(title.size()), fmt_title_.Get(),
-                 D2D1::RectF(card.left + 22.0f, card.top + 52.0f, card.right - 22.0f, card.top + 86.0f), br.Get());
+                 D2D1::RectF(card.left + 22.0f, card.top + 52.0f, card.right - 22.0f, card.top + 82.0f), br.Get());
 
+    // Both boxes centre vertically: the reason box holds two lines, 20 above the footer divider
     const std::wstring reason = PlatformWin::to_wide(current_.reason);
     br->SetColor(kTextSecondary);
     rt->DrawText(reason.c_str(), static_cast<UINT32>(reason.size()), fmt_body_.Get(),
-                 D2D1::RectF(card.left + 22.0f, card.top + 90.0f, card.right - 22.0f, card.top + 144.0f), br.Get());
+                 D2D1::RectF(card.left + 22.0f, card.top + 84.0f, card.right - 22.0f, card.top + 132.0f), br.Get());
 
-    // Footer divider
+    // Footer divider: edge to edge, like the app's dialog footers
     const float fy = card.bottom - 60.0f;
     br->SetColor(rgba(164, 206, 255, 0.14f));
-    rt->DrawLine(D2D1::Point2F(card.left + 18.0f, fy), D2D1::Point2F(card.right - 18.0f, fy), br.Get(), 1.0f);
+    rt->DrawLine(D2D1::Point2F(card.left + 1.0f, fy), D2D1::Point2F(card.right - 1.0f, fy), br.Get(), 1.0f);
 
-    // Buttons (KDE HIG trailing alignment: primary + secondary actions grouped at bottom-right)
-    const float by1 = card.bottom - 48.0f;
-    const float by2 = card.bottom - 14.0f;
-    float rx = card.right - 20.0f;
+    // Buttons (KDE HIG trailing alignment: primary + secondary actions grouped at bottom-right),
+    // on the same 22 right edge as the title and reason
+    const float by1 = card.bottom - 47.0f;
+    const float by2 = card.bottom - 13.0f;
+    float rx = card.right - 22.0f;
     const D2D1_RECT_F exit_rc = D2D1::RectF(rx - 134.0f, by1, rx, by2);
     rx -= 142.0f;
     D2D1_RECT_F appeal_rc{};

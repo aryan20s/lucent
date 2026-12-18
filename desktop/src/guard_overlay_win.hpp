@@ -83,7 +83,7 @@ private:
     float overlay_w_dip_ = 520.0f;
     float overlay_h_dip_ = 280.0f;
     static constexpr float kCardW = 468.0f;
-    static constexpr float kCardH = 224.0f;
+    static constexpr float kCardH = 212.0f;
 
     // 8x downscaled + 4px Gaussian blurred backdrop (premultiplied BGRA)
     int blur_w_ = 0;
