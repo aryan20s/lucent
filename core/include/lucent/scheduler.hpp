@@ -74,8 +74,12 @@ public:
     // Synchronize active session if a task is marked active in SQLite on startup.
     void sync_from_store(int64_t now_epoch_s);
 
-    // Active block controls
+    // Active block controls. Starting the block that is already the current session keeps its
+    // timer (returns true), so a reminder for a block begun early cannot reset it.
     bool start_task(const std::string& task_id, bool tiny_5min, int64_t now_epoch_s);
+    // True while `task_id` is the block of the current session (running, paused or at 00:00).
+    // Its scheduled start then passes without a reminder: the block is already underway.
+    bool is_session_task(const std::string& task_id) const noexcept;
     void start_ad_hoc(const std::string& title, const std::string& tiny_action,
                       const std::string& launch_target, LifeBucket bucket,
                       Strictness strictness, int duration_minutes,

@@ -1578,10 +1578,15 @@ void AppWindow::dispatch_reminders(const std::vector<ReminderEvent>& evs) {
 }
 
 void AppWindow::show_next_queued_reminder() {
-    if (pending_reminders_.empty() || reminder_win_.is_visible()) return;
-    ReminderEvent ev = pending_reminders_.front();
-    pending_reminders_.pop_front();
-    reminder_win_.show_reminder(ev, settings_.fullscreen_breakthrough);
+    if (reminder_win_.is_visible()) return;
+    while (!pending_reminders_.empty()) {
+        ReminderEvent ev = pending_reminders_.front();
+        pending_reminders_.pop_front();
+        // Queued behind another reminder while the user started this block themselves
+        if (!ev.is_habit && sched_.is_session_task(ev.source_id)) continue;
+        reminder_win_.show_reminder(ev, settings_.fullscreen_breakthrough);
+        return;
+    }
 }
 
 void AppWindow::handle_reminder_action(const ReminderEvent& ev, ReminderAction act) {

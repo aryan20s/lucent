@@ -53,11 +53,20 @@ class LucentAlarmReceiver : BroadcastReceiver() {
             }
 
             ExactAlarmScheduler.ACTION_FIRE_REMINDER -> {
-                launchFullScreenReminder(context, intent)
+                if (!isForBlockInProgress(intent)) launchFullScreenReminder(context, intent)
                 // Immediately arm the next scheduled alarm so chain never breaks
                 ExactAlarmScheduler.scheduleNext(context)
             }
         }
+    }
+
+    /** A block the user already started early (or after a delay) reaches its start time silently. */
+    private fun isForBlockInProgress(intent: Intent): Boolean {
+        if (intent.getBooleanExtra("rem_is_habit", false)) return false
+        if (intent.getStringExtra("rem_id").orEmpty().startsWith("test_alarm_")) return false
+        val sourceId = intent.getStringExtra("rem_source_id").orEmpty()
+        val s = LucentCore.sessionState()
+        return sourceId.isNotEmpty() && s.active && s.taskId == sourceId
     }
 
     private fun launchFullScreenReminder(context: Context, src: Intent) {

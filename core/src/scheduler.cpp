@@ -114,7 +114,12 @@ void SchedulerEngine::sync_from_store(int64_t now_epoch_s) {
     session_.running = false;
 }
 
+bool SchedulerEngine::is_session_task(const std::string& task_id) const noexcept {
+    return session_.active && !task_id.empty() && session_.task_id == task_id;
+}
+
 bool SchedulerEngine::start_task(const std::string& task_id, bool tiny_5min, int64_t now_epoch_s) {
+    if (is_session_task(task_id)) return true;
     const auto task_opt = store_.get_task(task_id);
     if (!task_opt.has_value()) return false;
     store_.set_active_task(task_opt->id, tiny_5min);
@@ -253,10 +258,11 @@ SchedulerTickResult SchedulerEngine::tick(int dt_sec, int64_t now_epoch_s) {
             : (t.start_time == now_hhmm);
         if (!due) continue;
         const std::string key = task_fire_key(t, repeating, day_key, now_hhmm);
-        if (!store_.has_reminder_fired(key) && fired_clock_keys_.insert(key).second) {
-            store_.mark_reminder_fired(key, now_epoch_s);
-            res.fired_reminders.push_back(make_reminder(SqliteStore::generate_id("rem"), t, t.start_time, now_epoch_s));
-        }
+        if (store_.has_reminder_fired(key) || !fired_clock_keys_.insert(key).second) continue;
+        // Consumed either way, so a block started early is not re-announced as missed later.
+        store_.mark_reminder_fired(key, now_epoch_s);
+        if (is_session_task(t.id)) continue;
+        res.fired_reminders.push_back(make_reminder(SqliteStore::generate_id("rem"), t, t.start_time, now_epoch_s));
     }
 
     for (const auto& h : store_.list_habits()) {
@@ -296,6 +302,7 @@ MissedRemindersResult SchedulerEngine::collect_missed_reminders(int64_t now_epoc
 
         store_.mark_reminder_fired(key, now_epoch_s);
         fired_clock_keys_.insert(key);
+        if (is_session_task(t.id)) continue;
 
         if (day_bucket(sched_s) == logical_day && missed_sec <= recent_window_sec) {
             out.fire_now.push_back(make_reminder(SqliteStore::generate_id("rem"), t,

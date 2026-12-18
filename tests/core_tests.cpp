@@ -366,6 +366,56 @@ int main() {
         CHECK(!mdb.has_reminder_fired("task::t_1500::" + std::to_string(t_1500)));
     }
 
+    // 8b. A block started early: its start time passes silently and a late "Start" keeps the timer
+    {
+        const int64_t t_1900 = SchedulerEngine::today_epoch_for_hhmm("19:00", now_s);
+
+        TaskBlock once{};
+        once.id = "t_early";
+        once.title = "Early Block";
+        once.start_time = "19:00";
+        once.scheduled_epoch_s = t_1900;
+        once.duration_minutes = 30;
+
+        TaskBlock daily = once;
+        daily.id = "t_early_rep";
+        daily.title = "Early Daily Block";
+        daily.scheduled_epoch_s = 0;
+        daily.repeat_days_mask = 0x7F;
+        CHECK(task_is_repeating(daily));
+
+        for (const TaskBlock& blk : {once, daily}) {
+            SqliteStore edb;
+            CHECK(edb.open(":memory:", /*seed_if_empty=*/false));
+            CHECK(edb.upsert_task(blk));
+            const std::string& id = blk.id;
+            SchedulerEngine es(edb);
+            CHECK(es.start_task(id, false, t_1900 - 600));
+            es.fast_forward_seconds(600, t_1900 - 1);
+            const int elapsed_before = es.session().elapsed_seconds;
+            CHECK(elapsed_before == 600);
+
+            const auto due = es.tick(1, t_1900);
+            CHECK(due.fired_reminders.empty());
+            CHECK(es.collect_missed_reminders(t_1900 + 300, 3600).fire_now.empty());
+
+            // A reminder that still slipped through (e.g. an Android alarm) must not reset the block
+            CHECK(es.start_task(id, false, t_1900 + 5));
+            CHECK(es.session().active && es.session().task_id == id);
+            CHECK(es.session().elapsed_seconds == elapsed_before + 1);
+            CHECK(es.session().started_epoch_s == t_1900 - 600);
+            es.stop_active(t_1900 + 10, false);
+            CHECK(!es.is_session_task(id));
+        }
+
+        // Without a session the same instant fires as normal
+        SqliteStore idb;
+        CHECK(idb.open(":memory:", /*seed_if_empty=*/false));
+        CHECK(idb.upsert_task(once));
+        SchedulerEngine idle(idb);
+        CHECK(idle.tick(1, t_1900).fired_reminders.size() == 1);
+    }
+
     // 9. Phase 4: ActivityTracker coalescing, privacy redaction, classification, AW JSON import & batched flush
     {
         SqliteStore adb;
