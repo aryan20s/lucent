@@ -47,6 +47,72 @@ std::string format_min_ratio(int64_t used_s, int64_t limit_s) {
 
 } // namespace
 
+int UsageCheckins::marks_reached(int64_t used_sec, int every_sec, int limit_sec) noexcept {
+    if (every_sec <= 0 || limit_sec <= 0 || used_sec <= 0) return 0;
+    const int64_t below_limit = (static_cast<int64_t>(limit_sec) - 1) / every_sec;
+    return static_cast<int>(std::min<int64_t>(used_sec / every_sec, below_limit));
+}
+
+int UsageCheckins::due(const ServiceGroup& svc, int64_t used_sec, const std::string& day_bucket) {
+    const int marks = marks_reached(used_sec, svc.checkin_every_sec, svc.daily_limit_sec);
+    auto [it, first_look] = seen_.try_emplace(svc.id);
+    Seen& s = it->second;
+    if (first_look || s.day != day_bucket || s.every_sec != svc.checkin_every_sec) {
+        s.day = day_bucket;
+        s.every_sec = svc.checkin_every_sec;
+        s.answered = marks;
+        return 0;
+    }
+    return marks > s.answered ? marks : 0;
+}
+
+void UsageCheckins::acknowledge(const std::string& service_id, int mark) {
+    if (auto it = seen_.find(service_id); it != seen_.end()) {
+        it->second.answered = std::max(it->second.answered, mark);
+    }
+}
+
+GuardPrompt GuardEngine::checkin_prompt(const ServiceGroup& svc, int64_t used_sec) {
+    GuardPrompt p{};
+    p.checkin = true;
+    p.title = svc.name;
+    const int64_t limit = std::max(0, svc.daily_limit_sec);
+    p.meta = format_min_ratio(used_sec, limit);
+    const int64_t left = std::max<int64_t>(0, limit / 60 - used_sec / 60);
+    p.message = (left == 1) ? "1 minute left today." : (std::to_string(left) + " minutes left today.");
+    p.meter_used_sec = std::clamp<int64_t>(used_sec, 0, limit);
+    p.meter_limit_sec = limit;
+    p.meter_step_sec = std::max(0, svc.checkin_every_sec);
+    return p;
+}
+
+GuardPrompt GuardEngine::block_prompt(const GuardDecision& dec, const std::string& title, const ActiveSession& session,
+                                      int checkin_every_sec, const std::string& muted_note) {
+    GuardPrompt p{};
+    p.title = title;
+    const auto with_note = [&](std::string m) {
+        if (!muted_note.empty()) m += (m.empty() ? "" : " ") + muted_note;
+        return m;
+    };
+    if (dec.source == "quota") {
+        if (dec.quota_limit_sec <= 0) {
+            p.message = with_note("Always blocked by its service limit.");
+        } else {
+            p.meta = format_min_ratio(dec.quota_used_sec, dec.quota_limit_sec);
+            p.message = with_note("Daily limit reached.");
+            p.meter_used_sec = std::clamp<int64_t>(dec.quota_used_sec, 0, dec.quota_limit_sec);
+            p.meter_limit_sec = dec.quota_limit_sec;
+            p.meter_step_sec = std::max(0, checkin_every_sec);
+        }
+        return p;
+    }
+    // Focus-block reasons: the strictness goes on the title line unless the reason already names it
+    const std::string level = strictness_label(session.strictness);
+    if (session.active && dec.reason.find(level) == std::string::npos) p.meta = level;
+    p.message = with_note(dec.reason);
+    return p;
+}
+
 std::vector<std::string> GuardEngine::parse_token_list(const std::string& raw) {
     std::vector<std::string> tokens;
     std::string cur;
@@ -322,7 +388,7 @@ GuardDecision GuardEngine::evaluate(const GuardTarget& target,
         out.confidence = cached->confidence;
         out.source = cached->source.empty() ? "cache" : cached->source;
         out.reason = (cached->verdict == GuardVerdict::Allow)
-            ? (out.source == "hydrogen" ? "Allowed by Tier 4 for this page" : "Allowed (pinned for this block)")
+            ? (out.source == "hydrogen" ? "Allowed on appeal for this page" : "Allowed (pinned for this block)")
             : "Blocked (pinned rule)";
         return out;
     }

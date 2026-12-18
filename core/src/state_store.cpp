@@ -157,12 +157,12 @@ bool StateStore::record_emergency_exit(const std::string& justification, std::st
         return false;
     }
     const bool escalated = !exits_.empty();
-    exits_.push_back(EmergencyExitRecord{
-        "Today",
-        active_task().title,
-        justification,
-        escalated
-    });
+    EmergencyExitRecord rec{};
+    rec.timestamp = "Today";
+    rec.task_title = active_task().title;
+    rec.justification = justification;
+    rec.escalated = escalated;
+    exits_.push_back(rec);
     out_message = escalated
         ? "Unlocked; repeat pattern logged for Coach Digest"
         : "Unlocked; logged cleanly";

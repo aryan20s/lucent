@@ -322,6 +322,19 @@ int main() {
         const std::string hydro_fail = R"({"candidates":[{"content":{"parts":[{"text":"VERDICT: FAIL Not related to the active block."}]}}]})";
         CHECK(!GeminiClient::parse_verification_response(hydro_fail, true).passed);
 
+        // Grounded Tier 4 reply: text split over parts, grounding metadata after the content
+        const std::string hydro_grounded = R"({"candidates":[{"content":{"parts":[{"text":"VERDICT: "},{"text":"PASS The \"docs\" page covers the API."}],"role":"model"},)"
+            R"("groundingMetadata":{"webSearchQueries":["api docs"],"groundingSupports":[{"segment":{"text":"ignored"}}]}}]})";
+        CHECK(GeminiClient::parse_hydrogen_text(hydro_grounded) == "VERDICT: PASS The \"docs\" page covers the API.");
+        CHECK(GeminiClient::parse_verification_response(hydro_grounded, true).passed);
+
+        // Tier 4 requests carry Google Search grounding and medium thinking
+        for (const std::string& h_req : {GeminiClient::build_hydrogen_appeal_request("Essay", "Draft done", "Needed for sources", 0.5f),
+                                         GeminiClient::build_hydrogen_exit_request("Essay", "Call", {})}) {
+            CHECK(h_req.find(R"("tools":[{"google_search":{}}])") != std::string::npos);
+            CHECK(h_req.find(R"("thinkingLevel":"medium")") != std::string::npos);
+        }
+
         // Config file token parser (INI, quoted, BOM, JSON, empty)
         CHECK(GeminiClient::parse_api_key_from_config("# comment\ngemini_api_key = AIzaTestKey123 # inline\n") == "AIzaTestKey123");
         CHECK(GeminiClient::parse_api_key_from_config("\xEF\xBB\xBFGEMINI_API_KEY=\"AIzaQuoted456\"\r\n") == "AIzaQuoted456");
@@ -738,6 +751,126 @@ int main() {
         auto fin = ge.tick_usage_span(t0 + 46, "2026-12-15", "win-pc", std::nullopt, false, false);
         CHECK(fin.has_value());
         CHECK(fin->end_epoch_s - fin->start_epoch_s == 46);
+    }
+
+    // 10b. Usage check-ins: a pause every N minutes below the daily limit, answered once each
+    {
+        CHECK(UsageCheckins::marks_reached(0, 600, 3600) == 0);
+        CHECK(UsageCheckins::marks_reached(599, 600, 3600) == 0);
+        CHECK(UsageCheckins::marks_reached(600, 600, 3600) == 1);
+        CHECK(UsageCheckins::marks_reached(3000, 600, 3600) == 5);
+        CHECK(UsageCheckins::marks_reached(3600, 600, 3600) == 5);  // the limit itself is the block's
+        CHECK(UsageCheckins::marks_reached(9000, 600, 3600) == 5);
+        CHECK(UsageCheckins::marks_reached(2500, 600, 2700) == 4);  // 45 min: 10, 20, 30, 40
+        CHECK(UsageCheckins::marks_reached(1200, 0, 3600) == 0);    // off
+        CHECK(UsageCheckins::marks_reached(1200, 600, 0) == 0);     // always blocked
+        CHECK(UsageCheckins::marks_reached(1200, 600, 600) == 0);   // interval >= limit
+
+        ServiceGroup disc{"svc_disc", "Discord", "discord.exe, discord.com", 3600, 300, 1800, 4, false, 600};
+        UsageCheckins ck;
+        CHECK(ck.due(disc, 0, "2026-12-18") == 0);       // first look starts from what's passed
+        CHECK(ck.due(disc, 599, "2026-12-18") == 0);
+        CHECK(ck.due(disc, 600, "2026-12-18") == 1);
+        CHECK(ck.due(disc, 600, "2026-12-18") == 1);     // waits until answered
+        ck.acknowledge("svc_disc", 1);
+        CHECK(ck.due(disc, 600, "2026-12-18") == 0);
+        CHECK(ck.due(disc, 1199, "2026-12-18") == 0);
+        CHECK(ck.due(disc, 1200, "2026-12-18") == 2);
+        ck.acknowledge("svc_disc", 2);
+        ck.acknowledge("svc_disc", 1);                   // an old answer never rewinds
+        CHECK(ck.due(disc, 1250, "2026-12-18") == 0);
+        CHECK(ck.due(disc, 3600, "2026-12-18") == 5);    // jumped ahead (other device): one check-in, not three
+        ck.acknowledge("svc_disc", 5);
+        CHECK(ck.due(disc, 3700, "2026-12-18") == 0);
+
+        // A restart mid-day replays nothing; the next mark still comes
+        UsageCheckins fresh;
+        CHECK(fresh.due(disc, 1380, "2026-12-18") == 0);
+        CHECK(fresh.due(disc, 1800, "2026-12-18") == 3);
+        // A new day starts over; changing the interval doesn't fire for marks already passed
+        CHECK(fresh.due(disc, 0, "2026-12-19") == 0);
+        CHECK(fresh.due(disc, 600, "2026-12-19") == 1);
+        ServiceGroup disc5 = disc;
+        disc5.checkin_every_sec = 300;
+        CHECK(fresh.due(disc5, 650, "2026-12-19") == 0);
+        CHECK(fresh.due(disc5, 900, "2026-12-19") == 3);
+        // Off: never due
+        ServiceGroup off = disc;
+        off.id = "svc_off";
+        off.checkin_every_sec = 0;
+        CHECK(fresh.due(off, 0, "2026-12-19") == 0);
+        CHECK(fresh.due(off, 3000, "2026-12-19") == 0);
+
+        // Card text, shared by the desktop shield and the browser extension
+        const GuardPrompt cp = GuardEngine::checkin_prompt(disc, 1200);
+        CHECK(cp.checkin);
+        CHECK(cp.title == "Discord");
+        CHECK(cp.meta == "20 / 60 min");
+        CHECK(cp.message == "40 minutes left today.");
+        CHECK(cp.meter_used_sec == 1200 && cp.meter_limit_sec == 3600 && cp.meter_step_sec == 600);
+        CHECK(GuardEngine::checkin_prompt(disc, 3540).message == "1 minute left today.");
+
+        ActiveSession idle{};
+        std::vector<ServiceGroup> svcs{disc};
+        std::vector<CategoryRule> rules;
+        DecisionCache cache;
+        const auto at_limit = GuardEngine::evaluate({"Discord.exe", "#general - Discord", "", ""}, idle, svcs,
+                                                    {{"svc_disc", 3600}}, rules, cache, false);
+        CHECK(at_limit.verdict == GuardVerdict::Block);
+        const GuardPrompt bp = GuardEngine::block_prompt(at_limit, "Discord", idle, 600, "Sound is muted.");
+        CHECK(!bp.checkin);
+        CHECK(bp.meta == "60 / 60 min");
+        CHECK(bp.message == "Daily limit reached. Sound is muted.");
+        CHECK(bp.meter_used_sec == 3600 && bp.meter_step_sec == 600);
+
+        ServiceGroup xg{"svc_x", "X / Twitter", "x.com", 0, 0, 1800, 4, false, 0};
+        const auto always = GuardEngine::evaluate({"chrome.exe", "Home / X", "x.com", "https://x.com"}, idle,
+                                                  {xg}, {}, rules, cache, false);
+        const GuardPrompt ap = GuardEngine::block_prompt(always, "X / Twitter", idle, 0, "");
+        CHECK(ap.meta.empty() && ap.meter_limit_sec == 0);
+        CHECK(ap.message == "Always blocked by its service limit.");
+
+        ActiveSession foc{};
+        foc.active = true; foc.running = true; foc.title = "Study Physics";
+        foc.bucket = LifeBucket::Work; foc.strictness = Strictness::L2_Focused;
+        GuardDecision unclear{};
+        unclear.verdict = GuardVerdict::Block;
+        unclear.source = "cache";
+        unclear.reason = "Unclear if this is on task (55%)";
+        const GuardPrompt up = GuardEngine::block_prompt(unclear, "Discord", foc, 0, "");
+        CHECK(up.meta == "Focused");
+        CHECK(up.message == "Unclear if this is on task (55%)");
+        GuardDecision drift = unclear;
+        drift.reason = "Mindless Drift blocked during Study Physics (Focused)";
+        CHECK(GuardEngine::block_prompt(drift, "x.com", foc, 0, "").meta.empty()); // already in the reason
+
+        // Stored with the limit; an old database gains the column with check-ins off
+        SqliteStore cdb;
+        CHECK(cdb.open(":memory:", /*seed_if_empty=*/false));
+        CHECK(cdb.upsert_service_group(disc));
+        auto stored = cdb.list_service_groups();
+        CHECK(stored.size() == 1 && stored[0].checkin_every_sec == 600);
+        disc.checkin_every_sec = 0;
+        CHECK(cdb.upsert_service_group(disc));
+        CHECK(cdb.list_service_groups()[0].checkin_every_sec == 0);
+
+        sqlite3* raw = nullptr;
+        const char* uri = "file:lucent_checkin_mig?mode=memory&cache=shared";
+        CHECK(sqlite3_open_v2(uri, &raw, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE | SQLITE_OPEN_URI, nullptr) == SQLITE_OK);
+        CHECK(sqlite3_exec(raw,
+            "CREATE TABLE service_groups (id TEXT PRIMARY KEY, name TEXT NOT NULL, links_summary TEXT NOT NULL DEFAULT '', "
+            "daily_limit_sec INTEGER NOT NULL DEFAULT 900, sitting_limit_sec INTEGER NOT NULL DEFAULT 300, "
+            "cooldown_sec INTEGER NOT NULL DEFAULT 1800, reset_hour_local INTEGER NOT NULL DEFAULT 4, "
+            "exempt_when_on_task INTEGER NOT NULL DEFAULT 0);"
+            "INSERT INTO service_groups (id, name, links_summary, daily_limit_sec) VALUES ('old', 'Reddit', 'reddit.com', 900);",
+            nullptr, nullptr, nullptr) == SQLITE_OK);
+        {
+            SqliteStore old_db;
+            CHECK(old_db.open(uri, /*seed_if_empty=*/false));
+            auto olds = old_db.list_service_groups();
+            CHECK(olds.size() == 1 && olds[0].name == "Reddit" && olds[0].checkin_every_sec == 0);
+        }
+        sqlite3_close(raw);
     }
 
     // 11. Repeating schedules, per-block app whitelists, and exact-page website caching

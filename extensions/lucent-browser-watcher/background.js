@@ -45,7 +45,7 @@ async function deliverGuardState(tabId, state) {
       }
     } catch {
       // Restricted browser page, closed tab, or missing site access.
-      if (state.blocked) await promptForSiteAccess();
+      if (state.blocked || state.checkin) await promptForSiteAccess();
     }
   }
 }
@@ -71,7 +71,8 @@ async function applyTabVerdict(tab, verdict) {
         // Ignore if tab closed.
       }
     }
-    await deliverGuardState(tab.id, { blocked: false });
+    // A usage check-in shows in the tab without muting it
+    await deliverGuardState(tab.id, verdict && verdict.checkin ? verdict : { blocked: false });
   }
 }
 
@@ -162,6 +163,21 @@ api.runtime.onMessage.addListener((msg, sender) => {
         if (tab) return applyTabVerdict(tab, { blocked: false });
       })
       .catch(() => {});
+  } else if (msg.type === "LUCENT_CHECKIN") {
+    const close = msg.choice === "close";
+    fetch(ACTION_URL, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        action: close ? "checkin_close" : "checkin_keep",
+        serviceId: msg.serviceId || "",
+        mark: Number(msg.mark) || 0
+      })
+    })
+      .catch(() => {})
+      .finally(() => {
+        if (close && tab && tab.id != null) api.tabs.remove(tab.id).catch(() => {});
+      });
   } else if (msg.type === "LUCENT_EMERGENCY_EXIT") {
     fetch(ACTION_URL, {
       method: "POST",

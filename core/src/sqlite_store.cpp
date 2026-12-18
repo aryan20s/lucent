@@ -265,7 +265,8 @@ bool SqliteStore::init_schema_locked() {
             sitting_limit_sec INTEGER NOT NULL DEFAULT 300,
             cooldown_sec INTEGER NOT NULL DEFAULT 1800,
             reset_hour_local INTEGER NOT NULL DEFAULT 4,
-            exempt_when_on_task INTEGER NOT NULL DEFAULT 0
+            exempt_when_on_task INTEGER NOT NULL DEFAULT 0,
+            checkin_every_sec INTEGER NOT NULL DEFAULT 0
         );
 
         CREATE TABLE IF NOT EXISTS service_mappings (
@@ -416,6 +417,7 @@ bool SqliteStore::init_schema_locked() {
     exec_sql_locked("ALTER TABLE telemetry_state ADD COLUMN move_grid_blob BLOB;");
     exec_sql_locked("ALTER TABLE telemetry_state ADD COLUMN click_grid_blob BLOB;");
     exec_sql_locked("ALTER TABLE tasks ADD COLUMN start_date TEXT NOT NULL DEFAULT '';");
+    exec_sql_locked("ALTER TABLE service_groups ADD COLUMN checkin_every_sec INTEGER NOT NULL DEFAULT 0;");
     // Added together with start_date: only a database from before repeat rules gets this column now
     if (exec_sql_locked("ALTER TABLE tasks ADD COLUMN repeat_rule TEXT NOT NULL DEFAULT '';")) {
         migrate_task_schedules_locked(static_cast<int64_t>(std::time(nullptr)));
@@ -1116,7 +1118,7 @@ std::vector<ServiceGroup> SqliteStore::list_service_groups() const {
 
     const char* sql =
         "SELECT id, name, links_summary, daily_limit_sec, sitting_limit_sec, cooldown_sec, "
-        "reset_hour_local, exempt_when_on_task FROM service_groups ORDER BY id ASC;";
+        "reset_hour_local, exempt_when_on_task, checkin_every_sec FROM service_groups ORDER BY id ASC;";
     sqlite3_stmt* st = nullptr;
     if (sqlite3_prepare_v2(db_, sql, -1, &st, nullptr) != SQLITE_OK) return out;
     while (sqlite3_step(st) == SQLITE_ROW) {
@@ -1129,6 +1131,7 @@ std::vector<ServiceGroup> SqliteStore::list_service_groups() const {
         g.cooldown_sec = sqlite3_column_int(st, 5);
         g.reset_hour_local = sqlite3_column_int(st, 6);
         g.exempt_when_on_task = sqlite3_column_int(st, 7) != 0;
+        g.checkin_every_sec = std::max(0, sqlite3_column_int(st, 8));
         out.push_back(std::move(g));
     }
     sqlite3_finalize(st);
@@ -1139,12 +1142,12 @@ bool SqliteStore::upsert_service_group(const ServiceGroup& grp) {
     std::lock_guard<std::mutex> lock(mu_);
     if (!db_) return false;
     const char* sql =
-        "INSERT INTO service_groups (id, name, links_summary, daily_limit_sec, sitting_limit_sec, cooldown_sec, reset_hour_local, exempt_when_on_task) "
-        "VALUES (?,?,?,?,?,?,?,?) "
+        "INSERT INTO service_groups (id, name, links_summary, daily_limit_sec, sitting_limit_sec, cooldown_sec, reset_hour_local, exempt_when_on_task, checkin_every_sec) "
+        "VALUES (?,?,?,?,?,?,?,?,?) "
         "ON CONFLICT(id) DO UPDATE SET name=excluded.name, links_summary=excluded.links_summary, "
         "daily_limit_sec=excluded.daily_limit_sec, sitting_limit_sec=excluded.sitting_limit_sec, "
         "cooldown_sec=excluded.cooldown_sec, reset_hour_local=excluded.reset_hour_local, "
-        "exempt_when_on_task=excluded.exempt_when_on_task;";
+        "exempt_when_on_task=excluded.exempt_when_on_task, checkin_every_sec=excluded.checkin_every_sec;";
     sqlite3_stmt* st = nullptr;
     if (sqlite3_prepare_v2(db_, sql, -1, &st, nullptr) != SQLITE_OK) return false;
     bind_text(st, 1, grp.id);
@@ -1155,6 +1158,7 @@ bool SqliteStore::upsert_service_group(const ServiceGroup& grp) {
     sqlite3_bind_int(st, 6, grp.cooldown_sec);
     sqlite3_bind_int(st, 7, grp.reset_hour_local);
     sqlite3_bind_int(st, 8, grp.exempt_when_on_task ? 1 : 0);
+    sqlite3_bind_int(st, 9, std::max(0, grp.checkin_every_sec));
     const bool ok = sqlite3_step(st) == SQLITE_DONE;
     sqlite3_finalize(st);
     return ok;

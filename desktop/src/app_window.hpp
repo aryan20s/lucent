@@ -166,6 +166,9 @@ private:
     void sample_activity_and_guard(bool from_win_event);
     void handle_guard_shield_action(const GuardShieldEvent& ev, GuardShieldAction act);
     void sync_browser_guard_policy();
+    // The usage check-in waiting for an answer ("" / 0: none); the browser extension shows it in-tab.
+    void set_pending_checkin(const std::string& service_id, int mark);
+    void answer_checkin(const std::string& service_id, int mark);
     void process_browser_actions();
     void refresh_gemini_key_status();
     bool promote_desktop_app_to_task_whitelist(const std::string& task_id, const std::string& app_exe);
@@ -179,6 +182,7 @@ private:
                                                  const std::vector<EmergencyExitRecord>& prior_exits);
     void process_completed_gemini_results();
     void import_activitywatch_file();
+    void set_activity_tracking(bool on); // Settings switch and the empty Activity cards
     void export_activity_file();
     void save_window_geometry();
     void update_window_title();
@@ -202,7 +206,10 @@ private:
     void refresh_sightline();
     std::wstring* active_field_buffer();
     void cycle_modal_field(bool reverse = false);
-    std::wstring validate_active_modal() const;
+    // Returns the first problem in the open dialog; `field`, if given, receives the field to fix.
+    std::wstring validate_active_modal(TextFieldId* field = nullptr) const;
+    // Dialog footer keyboard focus: Left/Right between buttons, Enter/Space to press.
+    bool route_footer_key(WPARAM vk);
     void submit_active_modal();
     void perform_undo();
     void run_guard_rule_tester();
@@ -316,6 +323,8 @@ private:
     bool popovers_take_press(float x, float y);
     float cal_minute_at(float y) const noexcept;
     float measure_text_w(const std::wstring& s, IDWriteTextFormat* fmt);
+    // Right-aligned readout of separate facts, laid out as columns with a fixed gap (no "·" or space chaining)
+    void draw_segments_right(const std::vector<std::wstring>& parts, D2D1_RECT_F band, IDWriteTextFormat* fmt, D2D1_COLOR_F col);
     float draw_text_wrapped(const std::wstring& s, float x, float y, float w, IDWriteTextFormat* fmt, D2D1_COLOR_F col);
     float measure_text_wrapped(const std::wstring& s, float w, IDWriteTextFormat* fmt);
     float draw_page_shelves(D2D1_RECT_F view, float y);
@@ -328,7 +337,7 @@ private:
     // Progress statistics, one function per card (each returns the y below it)
     float draw_progress_kpis(D2D1_RECT_F view, float y);
     float draw_momentum_card(D2D1_RECT_F view, float y);
-    std::wstring momentum_readout(bool& highlighted) const;
+    std::vector<std::wstring> momentum_readout(bool& highlighted) const;
     void draw_consistency_strip(D2D1_RECT_F strip);
     void draw_momentum_chart(D2D1_RECT_F chart, float label_top, float label_bottom);
     void draw_bar_segments(D2D1_RECT_F full_bar, float total_h, const std::array<int64_t, 3>& seg_v);
@@ -567,6 +576,9 @@ private:
     HWND last_shielded_hwnd_ = nullptr;
     int64_t last_shield_epoch_s_ = 0;
     std::string last_shield_key_;
+    UsageCheckins checkins_;
+    std::string checkin_service_id_;
+    int checkin_mark_ = 0;
     bool gemini_key_available_ = false;
     struct PendingGeminiResult {
         GuardEntry entry{};
@@ -634,6 +646,7 @@ private:
     bool tune_open_modal_ = false;
     bool strict_help_pinned_ = false;
     bool strict_help_hovered_ = false;
+    D2D1_RECT_F strict_help_pop_rect_{};
     D2D1_RECT_F strict_help_rect_{};
     bool modal_submit_attempted_ = false;
     bool return_to_categories_modal_ = false;
@@ -761,6 +774,7 @@ private:
     std::wstring in_quota_name_;
     std::wstring in_quota_links_;
     std::wstring in_quota_mins_ = L"15";
+    int comp_quota_checkin_min_ = 0; // check in every N minutes; 0 = off
     std::wstring in_guard_test_;
     std::wstring guard_test_result_;
     bool guard_test_allowed_ = true;
@@ -779,11 +793,15 @@ private:
     bool modal_clipping_hits_ = false;
     bool tracking_mouse_ = false;
     uint64_t pressed_btn_hash_ = 0;
+    // Keyboard focus on a dialog footer button (0 = none); shown as a ring, cleared by the mouse.
+    uint64_t focused_btn_hash_ = 0;
+    std::vector<uint64_t> footer_btn_hashes_; // enabled footer buttons of the open dialog, last frame
     bool dragging_scrollbar_ = false;
     bool dragging_modal_scrollbar_ = false;
     D2D1_RECT_F scrollbar_track_{};
     D2D1_RECT_F modal_scrollbar_track_{};
     D2D1_RECT_F modal_body_clip_{};
+    D2D1_RECT_F modal_rect_{}; // the open dialog's frame, last frame (the toast keeps clear of it)
     float scrollbar_drag_offset_ = 0.0f;
     std::vector<HitButton> buttons_;
     std::vector<HitSlider> sliders_;

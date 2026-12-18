@@ -310,9 +310,15 @@ bool AppWindow::run_visual_qa(const std::wstring& out_dir) {
         qa_g0.daily_limit_sec = 0; // 0 min = always blocked
         db_.upsert_service_group(qa_g0);
 
+        ServiceGroup qa_gd{};
+        qa_gd.id = "qa_gd"; qa_gd.name = "Discord"; qa_gd.links_summary = "discord.exe, discord.com";
+        qa_gd.daily_limit_sec = 3600; qa_gd.checkin_every_sec = 600; qa_gd.reset_hour_local = 4;
+        db_.upsert_service_group(qa_gd);
+
         const int64_t tnow = now_epoch();
         const std::string qday = sched_.day_bucket(tnow);
         db_.add_usage_span(UsageSpan{"qa_sp1", "qa_g1", "windows-pc", qday, tnow - 720, tnow - 120, false}); // 10m used
+        db_.add_usage_span(UsageSpan{"qa_sp2", "qa_gd", "windows-pc", qday, tnow - 1500, tnow - 120, false}); // 23m used
 
         std::vector<ActivityEvent> qa_evs{
             ActivityEvent{0, qday, tnow - 7200, tnow - 4200, "Code.exe", "app_window_pages.cpp - Visual Studio Code", "", "", "Work", LifeBucket::Work, false},
@@ -529,7 +535,10 @@ bool AppWindow::run_visual_qa(const std::wstring& out_dir) {
     in_guard_test_.clear(); guard_test_result_.clear();
 
     if (!services_.empty()) {
-        open_edit_quota(services_.front());
+        // The limit with check-ins, when there is one
+        const auto with_checkins = std::find_if(services_.begin(), services_.end(),
+                                                [](const ServiceGroup& g) { return g.checkin_every_sec > 0; });
+        open_edit_quota(with_checkins != services_.end() ? *with_checkins : services_.front());
         settle_and_snap(L"14b_modal_edit_quota");
         close_modal();
     }
@@ -556,6 +565,20 @@ bool AppWindow::run_visual_qa(const std::wstring& out_dir) {
     settle_and_snap(L"19a_modal_newhabit");
     open_modal(ModalKind::NewShelfItem);
     settle_and_snap(L"19b_modal_shelf_item");
+    // Save with no title: the problem is told and the title gets focus
+    submit_active_modal();
+    settle_and_snap(L"19b2_modal_shelf_item_invalid");
+    // Tab past the last field reaches the footer, which shows a focus ring
+    in_shelf_title_ = L"Severance";
+    for (int i = 0; i < 4 && focused_btn_hash_ == 0; ++i) cycle_modal_field(false);
+    settle_and_snap(L"19b3_modal_shelf_item_focus_ring");
+    route_footer_key(VK_RIGHT);
+    settle_and_snap(L"19b4_modal_shelf_item_focus_cancel");
+    // A toast while a dialog is open keeps clear of the dialog
+    show_toast(L"Rule deleted", true);
+    settle_and_snap(L"19b5_modal_toast_clear");
+    toast_until_ms_ = 0; toast_msg_.clear(); toast_has_undo_ = false;
+    in_shelf_title_.clear();
     open_modal(ModalKind::BarrierTriage);
     settle_and_snap(L"19c_modal_adjust_block");
     open_modal(ModalKind::SoftBlockEnd);
@@ -583,12 +606,19 @@ bool AppWindow::run_visual_qa(const std::wstring& out_dir) {
             guard_overlay_.dismiss(/*immediate=*/true);
         };
 
+        // Every card's text comes from the engine, exactly as live enforcement builds it
+        ActiveSession qa_idle{};
+        ActiveSession qa_focus{};
+        qa_focus.active = true; qa_focus.running = true; qa_focus.title = "Study Physics, Ch.4 Dynamics";
+        qa_focus.bucket = LifeBucket::Work; qa_focus.strictness = Strictness::L2_Focused;
+
+        GuardDecision always{};
+        always.verdict = GuardVerdict::Block; always.source = "quota"; always.quota_limit_sec = 0;
         GuardShieldEvent gsev{};
         gsev.blocked_hwnd = hwnd_;
         gsev.app_exe = "Discord.exe";
         gsev.target_label = "Discord";
-        gsev.badge_label = "Blocked";
-        gsev.reason = "Discord is blocked (0 min limit)";
+        gsev.prompt = GuardEngine::block_prompt(always, "Discord", qa_idle, 0, "Sound is muted.");
         gsev.allow_once_enabled = false;
         gsev.appeal_enabled = true;
         gsev.audio_muted = true;
@@ -596,17 +626,44 @@ bool AppWindow::run_visual_qa(const std::wstring& out_dir) {
         snap_overlay(L"14c_guard_blur_overlay");
 
         // Tier 3 unreachable during a Focused block: offline shield
+        GuardDecision offline{};
+        offline.verdict = GuardVerdict::Block; offline.source = "offline";
+        offline.reason = "Offline \xE2\x80\x94 blocked until Gemini is reachable";
         GuardShieldEvent oev = gsev;
-        oev.badge_label = strictness_label(Strictness::L2_Focused);
-        oev.reason = "Offline \xE2\x80\x94 blocked until Gemini is reachable";
+        oev.prompt = GuardEngine::block_prompt(offline, "Discord", qa_focus, 0, "");
         guard_overlay_.show_shield(oev, /*immediate_anim=*/true);
         snap_overlay(L"14e_guard_offline_overlay");
 
         // Uncertain Tier 3 result: blocked by default, appeal offered
+        GuardDecision unclear = offline;
+        unclear.source = "cache";
+        unclear.reason = "Unclear if this is on task (55%)";
         GuardShieldEvent uev = oev;
-        uev.reason = "Unclear if this is on task (55%)";
+        uev.prompt = GuardEngine::block_prompt(unclear, "Discord", qa_focus, 0, "");
         guard_overlay_.show_shield(uev, /*immediate_anim=*/true);
         snap_overlay(L"14f_guard_uncertain_overlay");
+
+        // Usage check-in at 20 of 60 minutes (every 10), then the limit it leads to
+        ServiceGroup qa_disc{};
+        qa_disc.id = "qa_gd"; qa_disc.name = "Discord"; qa_disc.links_summary = "discord.exe, discord.com";
+        qa_disc.daily_limit_sec = 3600; qa_disc.checkin_every_sec = 600;
+        GuardShieldEvent cev{};
+        cev.blocked_hwnd = hwnd_;
+        cev.app_exe = "Discord.exe";
+        cev.target_label = "Discord";
+        cev.prompt = GuardEngine::checkin_prompt(qa_disc, 1200);
+        cev.service_id = qa_disc.id;
+        cev.checkin_mark = 2;
+        guard_overlay_.show_shield(cev, /*immediate_anim=*/true);
+        snap_overlay(L"14g_guard_checkin_overlay");
+
+        GuardDecision reached{};
+        reached.verdict = GuardVerdict::Block; reached.source = "quota";
+        reached.quota_used_sec = 3600; reached.quota_limit_sec = 3600;
+        GuardShieldEvent lev = gsev;
+        lev.prompt = GuardEngine::block_prompt(reached, "Discord", qa_idle, 600, "Sound is muted.");
+        guard_overlay_.show_shield(lev, /*immediate_anim=*/true);
+        snap_overlay(L"14h_guard_limit_overlay");
 
         // Capture Tier 4 Guard Appeal modal (desktop app scope)
         GuardShieldEvent aev{};

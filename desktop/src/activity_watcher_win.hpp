@@ -38,10 +38,12 @@ struct BrowserGuardPolicy {
     std::vector<CategoryRule> category_rules;
     std::vector<GuardEntry> cache_entries;
     std::unordered_set<std::string> offline_blocked;
+    std::string checkin_service_id; // usage check-in waiting for an answer, shown in the service's tabs
+    int checkin_mark = 0;
 };
 
 struct BrowserActionRequest {
-    std::string action;       // "allow_once" | "appeal" | "emergency_exit"
+    std::string action;       // "allow_once" | "appeal" | "emergency_exit" | "checkin_keep" | "checkin_close"
     std::string context;
     std::string cache_target;
     std::string url;
@@ -49,6 +51,8 @@ struct BrowserActionRequest {
     std::string window_title;
     std::string target_label;
     std::string task_id;
+    std::string service_id;   // check-in answers
+    int checkin_mark = 0;
 };
 
 // Phase 4 & 5 Native Windows Watchers:
@@ -56,7 +60,7 @@ struct BrowserActionRequest {
 //  - AFK / Idle Watcher via GetLastInputInfo
 //  - Two-way local loopback HTTP server on 127.0.0.1:56100 for the Manifest V3 Browser Extension:
 //      * POST /api/v1/browser-heartbeat -> ingests tab activity AND returns per-tab Guard verdict
-//      * POST /api/v1/browser-action    -> handles in-tab Allow Once / Emergency Exit actions
+//      * POST /api/v1/browser-action    -> handles in-tab Allow Once / Emergency Exit / check-in answers
 class ActivityWatcherWin {
 public:
     static constexpr uint16_t kDefaultPort = 56100;

@@ -199,6 +199,7 @@ struct ServiceGroup {
     int cooldown_sec = 1800;
     int reset_hour_local = 4;
     bool exempt_when_on_task = false;
+    int checkin_every_sec = 0; // pause for a check-in every N seconds of use; 0 = off
 };
 
 struct ServiceMapping {

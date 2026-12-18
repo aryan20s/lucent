@@ -171,14 +171,25 @@ void AppWindow::draw_button(D2D1_RECT_F r, const std::wstring& label, const char
     } else {
         draw_text(label, r, fmt_small_center_.Get(), tc);
     }
+    if (focused_btn_hash_ != 0 && focused_btn_hash_ == hk) {
+        // Keyboard focus ring, 2 px outside the button
+        brush_->SetColor(kFocusRing);
+        dc_->DrawRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(r.left - 2.5f, r.top - 2.5f, r.right + 2.5f, r.bottom + 2.5f),
+                                                    rad + 2.5f, rad + 2.5f), brush_.Get(), 2.0f);
+    }
     D2D1_RECT_F hr = clip_hit_rect(r);
     if (hr.right > hr.left) buttons_.push_back(HitButton{hr, hk, std::move(on_click), true});
 }
 
 void AppWindow::draw_toggle_row(D2D1_RECT_F r, const std::wstring& label, const std::wstring& sub, bool on, const char* id, std::function<void()> on_click) {
     draw_glass_well(r, false, kCornerRadius);
-    draw_text(label, D2D1::RectF(r.left + kRowPadX, r.top + 7.0f, r.right - 80.0f, r.top + 27.0f), fmt_body_.Get(), kTextPrimary);
-    draw_text(sub, D2D1::RectF(r.left + kRowPadX, r.top + 27.0f, r.right - 80.0f, r.bottom - 6.0f), fmt_small_.Get(), kTextMuted);
+    if (sub.empty()) {
+        // One-line switch row: the label is centered on the row, level with the switch
+        draw_text(label, D2D1::RectF(r.left + kRowPadX, r.top, r.right - 80.0f, r.bottom), fmt_body_.Get(), kTextPrimary);
+    } else {
+        draw_text(label, D2D1::RectF(r.left + kRowPadX, r.top + 7.0f, r.right - 80.0f, r.top + 27.0f), fmt_body_.Get(), kTextPrimary);
+        draw_text(sub, D2D1::RectF(r.left + kRowPadX, r.top + 27.0f, r.right - 80.0f, r.bottom - 6.0f), fmt_small_.Get(), kTextMuted);
+    }
 
     // True KDE HIG Switch control (instant-apply pill track + sliding circular thumb; state clear via position + fill)
     const uint64_t hk = hash_id(id, std::strlen(id));
@@ -492,7 +503,7 @@ void AppWindow::draw_sidebar(float sb_w, float h) {
         shutdown_show_sugg_ = false;
         open_modal(ModalKind::ShutdownRitual);
     });
-    draw_button(D2D1::RectF(12.0f, exit_top, sb_w - 12.0f, exit_top + kButtonH), L"Emergency Exit…", "sb_exit", 6, [this]() {
+    draw_button(D2D1::RectF(12.0f, exit_top, sb_w - 12.0f, exit_top + kButtonH), L"Emergency Exit…", "sb_exit", 0, [this]() {
         open_modal(ModalKind::EmergencyExit);
     });
 }
@@ -532,16 +543,37 @@ void AppWindow::draw_tune_panel(D2D1_RECT_F r, PadConfig& target_cfg, bool is_co
     draw_single_slider(D2D1::RectF(l, r.top + 148.0f, rr, r.top + 182.0f), SliderId::Warmth, L"Warmth filter", buf, target_cfg.warmth_hz, 300.0f, 3200.0f);
 }
 
+void AppWindow::draw_segments_right(const std::vector<std::wstring>& parts, D2D1_RECT_F band, IDWriteTextFormat* fmt, D2D1_COLOR_F col) {
+    constexpr float kSegGap = 18.0f;
+    float x = band.right;
+    for (auto it = parts.rbegin(); it != parts.rend(); ++it) {
+        if (it->empty()) continue;
+        const float tw = std::ceil(measure_text_w(*it, fmt));
+        const float left = std::max(band.left, x - tw);
+        if (left >= x) break;
+        draw_text(*it, D2D1::RectF(left, band.top, x, band.bottom), fmt, col);
+        x = left - kSegGap;
+        if (x <= band.left) break;
+    }
+}
+
 void AppWindow::draw_toast(float w, float h) {
     const float extra_undo = toast_has_undo_ ? 74.0f : 0.0f;
     const float tw = std::min(460.0f, std::max(210.0f, static_cast<float>(toast_msg_.size()) * 7.6f + 40.0f + extra_undo));
-    D2D1_RECT_F r = D2D1::RectF((w - tw) * 0.5f, h - 54.0f, (w + tw) * 0.5f, h - 18.0f);
+    constexpr float kToastH = 36.0f;
+    float top = h - 54.0f;
+    if (modal_ != ModalKind::None && top < modal_rect_.bottom + 10.0f) {
+        // Never cover the open dialog (its footer sits right where the toast would): below it if it fits, else above it
+        if (modal_rect_.bottom + 10.0f + kToastH <= h - 8.0f) top = modal_rect_.bottom + 10.0f;
+        else top = std::max(8.0f, modal_rect_.top - 10.0f - kToastH);
+    }
+    D2D1_RECT_F r = D2D1::RectF((w - tw) * 0.5f, top, (w + tw) * 0.5f, top + kToastH);
     fill_cached_grad_rrect(r, 10.0f, grad_modal_.Get());
     brush_->SetColor(toast_has_undo_ ? kNavActiveRim : kEmeraldRim);
     dc_->DrawRoundedRectangle(inset_rrect(r, 10.0f, 1.1f), brush_.Get(), 1.1f);
     if (toast_has_undo_) {
         draw_text(toast_msg_, D2D1::RectF(r.left + 16.0f, r.top, r.right - 78.0f, r.bottom), fmt_small_.Get(), kTextPrimary);
-        draw_button(D2D1::RectF(r.right - 70.0f, r.top + 5.0f, r.right - 6.0f, r.bottom - 5.0f), L"Undo", "tst_undo", 1, [this]() { perform_undo(); });
+        draw_button(D2D1::RectF(r.right - 70.0f, r.top + 5.0f, r.right - 6.0f, r.bottom - 5.0f), L"Undo", "tst_undo", 0, [this]() { perform_undo(); });
     } else {
         draw_text(toast_msg_, r, fmt_small_center_.Get(), kTextPrimary);
     }

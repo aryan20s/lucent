@@ -248,6 +248,12 @@ std::string GeminiClient::build_verification_decision_request(
     return oss.str();
 }
 
+// Tier 4 runs with Google Search grounding so it can judge pages and topics newer than its
+// training data, and with medium thinking for a more careful verdict.
+static constexpr const char* kHydrogenConfig =
+    "\"tools\":[{\"google_search\":{}}],"
+    "\"generationConfig\":{\"thinkingConfig\":{\"thinkingLevel\":\"medium\"}}";
+
 std::string GeminiClient::build_hydrogen_appeal_request(
     const std::string& task_title,
     const std::string& definition_of_done,
@@ -268,9 +274,7 @@ std::string GeminiClient::build_hydrogen_appeal_request(
     if (!base64_screenshot_png.empty()) {
         oss << ",{\"inline_data\":{\"mime_type\":\"image/png\",\"data\":\"" << base64_screenshot_png << "\"}}";
     }
-    oss << "]}],"
-        << "\"generationConfig\":{\"thinkingConfig\":{\"thinkingLevel\":\"low\"}}"
-        << "}";
+    oss << "]}]," << kHydrogenConfig << "}";
     return oss.str();
 }
 
@@ -289,8 +293,7 @@ std::string GeminiClient::build_hydrogen_exit_request(
         << ". Current reason: " << json_escape(justification)
         << ". Prior exits:\\n" << json_escape(hist.str())
         << "Give a calm, supportive 1-sentence accountability reflection.\"}]}],"
-        << "\"generationConfig\":{\"thinkingConfig\":{\"thinkingLevel\":\"low\"}}"
-        << "}";
+        << kHydrogenConfig << "}";
     return oss.str();
 }
 
@@ -374,15 +377,44 @@ GuardEntry GeminiClient::parse_guard_decision_response(
 }
 
 std::string GeminiClient::parse_hydrogen_text(const std::string& json_body) {
+    // A grounded reply can split its answer over several parts of the first candidate's
+    // "parts" array, so join every "text" in that array. Later "text" keys (for example
+    // groundingSupports segments) sit outside it and are ignored.
     std::string text;
-    if (extract_any_string_field(json_body, "text", text)) {
-        // Collapse newlines into single spaces for clean 1-line UI presentation
-        for (char& c : text) {
-            if (c == '\n' || c == '\r' || c == '\t') c = ' ';
+    const size_t arr = text::json_value_start(json_body, "parts");
+    if (arr != std::string::npos && json_body[arr] == '[') {
+        size_t end = std::string::npos;
+        int depth = 0;
+        for (size_t i = arr; i < json_body.size(); ++i) {
+            const char c = json_body[i];
+            if (c == '"') {
+                i = text::json_string_end(json_body, i);
+                if (i == std::string::npos) break;
+            } else if (c == '[' || c == '{') {
+                ++depth;
+            } else if ((c == ']' || c == '}') && --depth == 0) {
+                end = i;
+                break;
+            }
         }
-        return trim_ascii(text);
+        if (end != std::string::npos) {
+            std::string_view rest(json_body.data() + arr, end - arr + 1);
+            for (;;) {
+                const size_t v = text::json_value_start(rest, "text");
+                if (v == std::string::npos || rest[v] != '"') break;
+                const size_t close = text::json_string_end(rest, v);
+                if (close == std::string::npos) break;
+                text += text::json_unescape(rest.substr(v + 1, close - v - 1));
+                rest.remove_prefix(close + 1);
+            }
+        }
     }
-    return {};
+    if (text.empty() && !extract_any_string_field(json_body, "text", text)) return {};
+    // Collapse newlines into single spaces for clean 1-line UI presentation
+    for (char& c : text) {
+        if (c == '\n' || c == '\r' || c == '\t') c = ' ';
+    }
+    return trim_ascii(text);
 }
 
 VerificationResult GeminiClient::parse_verification_response(const std::string& json_body, bool is_hydrogen_appeal) {
@@ -411,7 +443,7 @@ VerificationResult GeminiClient::parse_verification_response(const std::string& 
         r.unlock_minutes_awarded = pass ? 15 : 0;
         r.reasoning = !text.empty()
             ? text
-            : (pass ? "Verified via Gemini 4 Hydrogen appeal." : "Evidence still insufficient.");
+            : (pass ? "Approved on appeal." : "Evidence still insufficient.");
     } else {
         r.model = decisions_model();
         std::string answers_scope = json_body;
@@ -445,8 +477,8 @@ VerificationResult GeminiClient::parse_verification_response(const std::string& 
         r.points_awarded = r.passed ? 95 : 0;
         r.unlock_minutes_awarded = r.passed ? 15 : 0;
         r.reasoning = r.passed
-            ? "Verified by gemini-decision-2."
-            : "Low confidence — appeal to Gemini 4 Hydrogen if needed.";
+            ? "Verified."
+            : "Low confidence. Appeal if this is needed for the block.";
     }
     return r;
 }

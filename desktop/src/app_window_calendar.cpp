@@ -597,22 +597,33 @@ void AppWindow::draw_cal_event(D2D1_RECT_F r, const CalItem& it, int64_t today, 
         draw_text(L"Active", D2D1::RectF(mx, ty + 16.0f, txr, ty + 32.0f), fmt_mono_.Get(), kAccentCyan);
         mx += 44.0f;
     }
-    std::string meta;
+    // Meta facts as columns with a fixed gap (day view has room for more than the time)
+    std::vector<std::wstring> meta;
     if (!drag_label.empty()) {
-        meta = PlatformWin::to_utf8(drag_label);
+        meta.push_back(drag_label);
     } else {
-        meta = span_text(it.o.start_min, it.o.duration_min);
+        meta.push_back(W(span_text(it.o.start_min, it.o.duration_min)));
         if (cal_view_ == 0) {
-            meta += std::string("   ") + bucket_label(t.bucket) + "   " + strictness_label(t.strictness);
+            meta.push_back(W(bucket_label(t.bucket)));
+            meta.push_back(W(strictness_label(t.strictness)));
             if (task_is_repeating(t)) {
-                meta += "   ";
-                if (!it.o.moved) meta += repeat_rule_label(t.repeat, task_first_day(t), today);
-                else if (it.o.series_day == it.o.day) meta += "Changed on this day only";
-                else meta += "Moved from " + short_date(it.o.series_day, today);
+                if (!it.o.moved) meta.push_back(W(repeat_rule_label(t.repeat, task_first_day(t), today)));
+                else if (it.o.series_day == it.o.day) meta.push_back(L"Changed on this day only");
+                else meta.push_back(W("Moved from " + short_date(it.o.series_day, today)));
             }
         }
     }
-    draw_text(W(meta), D2D1::RectF(mx, ty + 16.0f, txr, ty + 32.0f), fmt_small_.Get(), past ? kTextMuted : kTextSecondary);
+    const D2D1_COLOR_F meta_col = past ? kTextMuted : kTextSecondary;
+    if (meta.size() == 1) {
+        draw_text(meta.front(), D2D1::RectF(mx, ty + 16.0f, txr, ty + 32.0f), fmt_small_.Get(), meta_col);
+    } else {
+        for (const auto& part : meta) {
+            if (mx >= txr) break;
+            const float pw = std::ceil(measure_text_w(part, fmt_small_.Get()));
+            draw_text(part, D2D1::RectF(mx, ty + 16.0f, std::min(txr, mx + pw), ty + 32.0f), fmt_small_.Get(), meta_col);
+            mx += pw + 18.0f;
+        }
+    }
     if (cal_view_ == 0 && !t.tiny_action.empty() && h >= 58.0f && drag_label.empty()) {
         draw_text(W("First step: " + t.tiny_action), D2D1::RectF(tx, ty + 32.0f, txr, ty + 48.0f), fmt_small_.Get(), kTextMuted);
     }
@@ -1133,6 +1144,8 @@ float AppWindow::draw_cal_details_card(D2D1_RECT_F r, const CalItem& it, int64_t
         else rows.push_back({L"Moved from", W(short_date(it.o.series_day, today) + ", " + hhmm_of(usual)), Extra::Restore, 0.0f});
     }
     rows.push_back({L"Repeats", W(repeat_rule_label(t.repeat, task_first_day(t), today)), Extra::None, 0.0f});
+    rows.push_back({L"Life bucket", W(bucket_label(t.bucket)), Extra::None, 0.0f});
+    rows.push_back({L"Strictness", strict_word(t.strictness), Extra::None, 0.0f});
     if (!t.tiny_action.empty()) rows.push_back({L"First step", W(t.tiny_action), Extra::None, 0.0f});
     if (!t.launch_target.empty()) rows.push_back({L"Opens", W(t.launch_target), Extra::None, 0.0f});
     if (!t.allowed_apps.empty() && t.strictness != Strictness::L1_Gentle) rows.push_back({L"Allowed apps", W(t.allowed_apps), Extra::None, 0.0f});
@@ -1150,7 +1163,8 @@ float AppWindow::draw_cal_details_card(D2D1_RECT_F r, const CalItem& it, int64_t
     }
     kv_h -= 7.0f;
     const bool done = it.done;
-    const float h = 14.0f + title_h + 8.0f + 22.0f + 14.0f + kv_h + (done ? 10.0f + 18.0f : 0.0f) + 16.0f + kRowButtonH + 16.0f;
+    const float pill_h = active ? 22.0f + 14.0f : 6.0f; // the Active badge, when running, is the only badge
+    const float h = 14.0f + title_h + 8.0f + pill_h + kv_h + (done ? 10.0f + 18.0f : 0.0f) + 16.0f + kRowButtonH + 16.0f;
     const D2D1_RECT_F c = D2D1::RectF(r.left, r.top, r.right, r.top + h);
     draw_glass_card(c, 12.0f);
 
@@ -1160,17 +1174,8 @@ float AppWindow::draw_cal_details_card(D2D1_RECT_F r, const CalItem& it, int64_t
     draw_button(D2D1::RectF(rr - kRowButtonH, y, rr, y + kRowButtonH), L"×", "cal_d_x", 0, [this]() { cal_clear_selection(); });
     y += title_h + 8.0f;
 
-    float px = l;
-    const auto pill = [&](const std::wstring& s, D2D1_COLOR_F bg, D2D1_COLOR_F fg) {
-        const float pw = static_cast<float>(s.size()) * 7.0f + 22.0f;
-        draw_pill(D2D1::RectF(px, y, px + pw, y + 22.0f), s, bg, fg);
-        px += pw + 6.0f;
-    };
-    const D2D1_COLOR_F bc = bucket_color(t.bucket);
-    pill(W(bucket_label(t.bucket)), with_alpha(bc, 0.16f), bc);
-    pill(strict_word(t.strictness), rgba(255, 255, 255, 0.07f), kTextSecondary);
-    if (active) pill(L"Active", rgba(84, 174, 255, 0.20f), kAccentCyan);
-    y += 22.0f + 14.0f;
+    if (active) draw_pill(D2D1::RectF(l, y, l + 64.0f, y + 22.0f), L"Active", rgba(84, 174, 255, 0.20f), kAccentCyan);
+    y += pill_h;
 
     const Occurrence o = it.o;
     for (const auto& row : rows) {
@@ -1289,7 +1294,7 @@ void AppWindow::draw_cal_popovers(float w, float h) {
             if (f) f();
         });
         x -= 8.0f + 116.0f;
-        draw_button(D2D1::RectF(x, y, x + 116.0f, y + kButtonH), L"Only This Day", "sc_one", del ? 6 : 1, [this]() {
+        draw_button(D2D1::RectF(x, y, x + 116.0f, y + kButtonH), L"Only This Day", "sc_one", del ? 0 : 1, [this]() { // only the wider delete is red
             const auto f = cal_scope_.one;
             cal_close_popovers();
             if (f) f();

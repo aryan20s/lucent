@@ -33,6 +33,39 @@ struct GuardDecision {
     std::string cache_target; // DecisionCache target for the enriched target (empty before the cache step)
 };
 
+// What a Guard card says: the desktop shield and the browser extension's in-tab card draw the same
+// thing. Icon + title, a short meta on the title's line, one message line and an optional meter.
+struct GuardPrompt {
+    bool checkin = false;         // a usage check-in (otherwise a block)
+    std::string title;            // "Discord"
+    std::string meta;             // "20 / 60 min" or the block's strictness ("Focused"); may be empty
+    std::string message;          // "40 minutes left today."
+    int64_t meter_used_sec = 0;
+    int64_t meter_limit_sec = 0;  // 0: no meter
+    int meter_step_sec = 0;       // > 0: one segment per step (the check-in interval)
+};
+
+// Usage check-ins: a service with a daily limit pauses every `checkin_every_sec` of use and asks
+// before going on. Marks fall strictly below the limit, where the Daily Limit block takes over.
+class UsageCheckins {
+public:
+    // Marks passed at `used_sec`: 0 when check-ins are off or the service has no time to use.
+    static int marks_reached(int64_t used_sec, int every_sec, int limit_sec) noexcept;
+
+    // The mark waiting for an answer for `svc`, or 0. The first look at a service on a day (or after
+    // its interval changes) starts from the marks already passed, so a restart never replays them.
+    int due(const ServiceGroup& svc, int64_t used_sec, const std::string& day_bucket);
+    void acknowledge(const std::string& service_id, int mark);
+
+private:
+    struct Seen {
+        std::string day;
+        int every_sec = 0;
+        int answered = 0;
+    };
+    std::unordered_map<std::string, Seen> seen_;
+};
+
 // Pure portable C++20 Phase 5 Guard & Quota Engine:
 //  - Parses ServiceGroup link patterns & matches live foreground apps/domains/titles
 //  - Coalesces foreground UsageSpans in RAM (0 SQLite writes/sec; flushed on switch or 60s batch)
@@ -76,6 +109,13 @@ public:
                                   const DecisionCache& cache,
                                   bool utility_unlocked,
                                   const std::unordered_set<std::string>* offline_blocked = nullptr);
+
+    // Card text for a usage check-in at `used_sec`.
+    static GuardPrompt checkin_prompt(const ServiceGroup& svc, int64_t used_sec);
+    // Card text for a blocked target. `muted_note` ("Sound is muted.") follows the message when set;
+    // `checkin_every_sec` splits a reached limit's meter into the same segments its check-ins used.
+    static GuardPrompt block_prompt(const GuardDecision& dec, const std::string& title, const ActiveSession& session,
+                                    int checkin_every_sec, const std::string& muted_note);
 
     // Coalesces foreground service usage into UsageSpans in RAM.
     // Returns a finalized span ONLY when switching off a tracked service or across day boundaries.

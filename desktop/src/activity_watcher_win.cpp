@@ -30,6 +30,16 @@ bool json_extract_bool(const std::string& body, const std::string& key, bool fal
     return text::json_bool(body, key).value_or(fallback);
 }
 
+// The card fields both the block shield and the check-in send, so content.js draws one layout
+void append_prompt_json(std::ostringstream& oss, const GuardPrompt& p) {
+    oss << ",\"title\":\"" << GeminiClient::json_escape(p.title) << "\""
+        << ",\"meta\":\"" << GeminiClient::json_escape(p.meta) << "\""
+        << ",\"message\":\"" << GeminiClient::json_escape(p.message) << "\""
+        << ",\"meterUsedSec\":" << p.meter_used_sec
+        << ",\"meterLimitSec\":" << p.meter_limit_sec
+        << ",\"meterStepSec\":" << p.meter_step_sec;
+}
+
 } // namespace
 
 ActivityWatcherWin::~ActivityWatcherWin() {
@@ -209,12 +219,27 @@ std::string ActivityWatcherWin::evaluate_browser_tab_json(const std::string& url
         policy_.category_rules, policy_cache_, policy_.utility_unlocked, &policy_.offline_blocked);
 
     if (dec.verdict != GuardVerdict::Block) {
+        // A usage check-in for this tab's service: shown in the tab, which keeps playing
+        if (dec.verdict == GuardVerdict::Allow && dec.source == "quota" && policy_.checkin_mark > 0 &&
+            !dec.matched_service_id.empty() && dec.matched_service_id == policy_.checkin_service_id) {
+            const auto svc = std::find_if(policy_.services.begin(), policy_.services.end(),
+                                          [&](const ServiceGroup& g) { return g.id == dec.matched_service_id; });
+            if (svc != policy_.services.end()) {
+                std::ostringstream oss;
+                oss << "{\"ok\":true,\"blocked\":false,\"checkin\":true";
+                append_prompt_json(oss, GuardEngine::checkin_prompt(*svc, dec.quota_used_sec));
+                oss << ",\"serviceId\":\"" << GeminiClient::json_escape(svc->id) << "\""
+                    << ",\"mark\":" << policy_.checkin_mark << "}";
+                return oss.str();
+            }
+        }
         return "{\"ok\":true,\"blocked\":false}";
     }
 
-    const std::string badge = (dec.source == "quota")
-        ? (dec.quota_limit_sec <= 0 ? "Blocked" : "Daily Limit")
-        : std::string(strictness_label(policy_.session.strictness));
+    int checkin_every = 0;
+    for (const auto& g : policy_.services) {
+        if (g.id == dec.matched_service_id) checkin_every = g.checkin_every_sec;
+    }
     const std::string target_lbl = !dec.matched_service_name.empty()
         ? dec.matched_service_name
         : (!tgt.domain.empty() ? tgt.domain : "Blocked Site");
@@ -226,10 +251,10 @@ std::string ActivityWatcherWin::evaluate_browser_tab_json(const std::string& url
     const bool appeal_enabled = policy_.session.active || (dec.source == "quota");
 
     std::ostringstream oss;
-    oss << "{\"ok\":true,\"blocked\":true"
-        << ",\"badge\":\"" << GeminiClient::json_escape(badge) << "\""
-        << ",\"target\":\"" << GeminiClient::json_escape(target_lbl) << "\""
-        << ",\"reason\":\"" << GeminiClient::json_escape(dec.reason) << "\""
+    oss << "{\"ok\":true,\"blocked\":true";
+    // The extension mutes every blocked tab
+    append_prompt_json(oss, GuardEngine::block_prompt(dec, target_lbl, policy_.session, checkin_every, "Tab is muted."));
+    oss << ",\"target\":\"" << GeminiClient::json_escape(target_lbl) << "\""
         << ",\"appealEnabled\":" << (appeal_enabled ? "true" : "false")
         << ",\"context\":\"" << GeminiClient::json_escape(ctx) << "\""
         << ",\"cacheTarget\":\"" << GeminiClient::json_escape(cache_tgt) << "\""
@@ -265,7 +290,17 @@ std::string ActivityWatcherWin::handle_http_request(const std::string& req_text)
         act.window_title = json_extract_str(body, "windowTitle");
         act.target_label = json_extract_str(body, "target");
         act.task_id = json_extract_str(body, "taskId");
+        act.service_id = json_extract_str(body, "serviceId");
+        act.checkin_mark = static_cast<int>(text::json_number(body, "mark").value_or(0.0));
         if (!act.action.empty()) {
+            // An answered check-in stops showing at once, before the app thread syncs the policy again
+            if ((act.action == "checkin_keep" || act.action == "checkin_close") && !act.service_id.empty()) {
+                std::lock_guard<std::mutex> plock(policy_mu_);
+                if (policy_.checkin_service_id == act.service_id && act.checkin_mark >= policy_.checkin_mark) {
+                    policy_.checkin_service_id.clear();
+                    policy_.checkin_mark = 0;
+                }
+            }
             // Immediately apply allow_once into our local policy_cache_ so the very next heartbeat allows cleanly
             if (act.action == "allow_once" && !act.cache_target.empty()) {
                 std::lock_guard<std::mutex> plock(policy_mu_);

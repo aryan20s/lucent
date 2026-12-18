@@ -676,6 +676,7 @@ void AppWindow::open_modal(ModalKind m, bool keep_edit_state) {
             in_quota_name_.clear();
             in_quota_links_.clear();
             in_quota_mins_ = L"15";
+            comp_quota_checkin_min_ = 0;
         } else if (m == ModalKind::EditCategoryRule) {
             in_cat_pattern_.clear();
             in_cat_name_ = L"Work";
@@ -706,6 +707,8 @@ void AppWindow::open_modal(ModalKind m, bool keep_edit_state) {
     modal_submit_attempted_ = false;
     dragging_modal_scrollbar_ = false;
     field_all_selected_ = false;
+    focused_btn_hash_ = 0;
+    footer_btn_hashes_.clear();
     if (m == ModalKind::NewBlock || m == ModalKind::NewHabit) focused_field_ = TextFieldId::BlockTitle;
     else if (m == ModalKind::NewShelfItem) focused_field_ = TextFieldId::ShelfTitle;
     else if (m == ModalKind::NewQuota) focused_field_ = TextFieldId::QuotaName;
@@ -795,6 +798,7 @@ void AppWindow::open_edit_quota(const ServiceGroup& g) {
     in_quota_name_ = to_wide(g.name);
     in_quota_links_ = to_wide(g.links_summary);
     in_quota_mins_ = std::to_wstring(std::max(0, g.daily_limit_sec / 60));
+    comp_quota_checkin_min_ = std::max(0, g.checkin_every_sec / 60);
     open_modal(ModalKind::NewQuota, /*keep_edit_state=*/true);
 }
 
@@ -853,6 +857,8 @@ void AppWindow::close_modal() {
     strict_help_hovered_ = false;
     dragging_modal_scrollbar_ = false;
     focused_field_ = TextFieldId::None;
+    focused_btn_hash_ = 0;
+    footer_btn_hashes_.clear();
     field_all_selected_ = false;
     request_redraw();
 }
@@ -1044,8 +1050,16 @@ void AppWindow::sample_activity_and_guard(bool from_win_event) {
                              (matched_svc.has_value() && matched_svc->exempt_when_on_task &&
                               dec.verdict == GuardVerdict::Allow &&
                               (dec.source == "cache" || dec.source == "hydrogen"));
+    // Usage check-in: at each mark the service's timer pauses until the check-in is answered
+    int checkin_mark = 0;
+    if (settings_.guard_enforcement_enabled && matched_svc.has_value() && !exempt_span &&
+        dec.verdict == GuardVerdict::Allow && dec.source == "quota") {
+        checkin_mark = checkins_.due(*matched_svc, dec.quota_used_sec, day_b);
+    }
+    set_pending_checkin(checkin_mark > 0 ? matched_svc->id : std::string(), checkin_mark);
+
     auto finished_span = guard_engine_.tick_usage_span(
-        now_s, day_b, "windows-pc", matched_svc, live_snap_.is_afk, exempt_span);
+        now_s, day_b, "windows-pc", checkin_mark > 0 ? std::nullopt : matched_svc, live_snap_.is_afk, exempt_span);
     if (finished_span.has_value()) {
         db_.add_usage_span(*finished_span);
         refresh_service_usage_cache();
@@ -1060,8 +1074,38 @@ void AppWindow::sample_activity_and_guard(bool from_win_event) {
         dispatch_async_gemini_check(ctx, dod, tgt, /*update_tester_ui=*/false);
     }
 
-    // If user switched to an allowed window (or AFK / Guard disabled), dismiss any active blur overlay cleanly
-    if (!settings_.guard_enforcement_enabled || live_snap_.is_afk || dec.verdict != GuardVerdict::Block) {
+    // Browser tab-level delegation: when the Lucent browser extension is active, it shows blocks and
+    // check-ins ONLY in the tab, so other tabs stay usable. Only when the extension is reporting the
+    // very tab in the focused window; on pages it can't see (non-http, stale), the native shield
+    // covers the window instead.
+    const bool browser_handled_by_ext =
+        ActivityTracker::is_browser_exe(live_snap_.app_exe) &&
+        live_snap_.browser_ext_active &&
+        activity_watcher_.browser_extension_seen_recently(now_s);
+
+    if (checkin_mark > 0) {
+        if (browser_handled_by_ext) {
+            if (guard_overlay_.is_visible()) guard_overlay_.dismiss();
+        } else if (guard_overlay_.showing_checkin()) {
+            // Back on the paused app: the check-in stays in front until it is answered
+            guard_overlay_.bring_to_front();
+        } else if (live_snap_.fg_hwnd && live_snap_.fg_hwnd != hwnd_ && !reminder_win_.is_visible()) {
+            if (guard_overlay_.is_visible()) guard_overlay_.dismiss(/*immediate=*/true);
+            GuardShieldEvent cev{};
+            cev.blocked_hwnd = live_snap_.fg_hwnd;
+            cev.app_exe = live_snap_.app_exe;
+            cev.domain = live_snap_.domain;
+            cev.url = live_snap_.url;
+            cev.window_title = live_snap_.window_title;
+            cev.target_label = matched_svc->name;
+            cev.prompt = GuardEngine::checkin_prompt(*matched_svc, dec.quota_used_sec);
+            cev.service_id = matched_svc->id;
+            cev.checkin_mark = checkin_mark;
+            guard_overlay_.show_shield(cev);
+        }
+    } else if (!settings_.guard_enforcement_enabled || live_snap_.is_afk || dec.verdict != GuardVerdict::Block) {
+        // Switched to an allowed window (or AFK / Guard disabled): dismiss any active blur overlay cleanly.
+        // An unanswered check-in comes back when its app does.
         if (guard_overlay_.is_visible()) {
             guard_overlay_.dismiss();
         }
@@ -1071,15 +1115,8 @@ void AppWindow::sample_activity_and_guard(bool from_win_event) {
             audio_muter_.unmute_app(live_snap_.app_exe);
         }
     } else if (!reminder_win_.is_visible()) {
-        // Browser tab-level delegation: when the Lucent browser extension is active, it blurs and mutes ONLY
-        // the blocked tab inside the browser so other tabs stay completely usable!
-        // Only when the extension is reporting the very tab in the focused window; on pages it can't
-        // see (non-http, stale), the native shield covers the window instead.
-        const bool browser_handled_by_ext =
-            ActivityTracker::is_browser_exe(live_snap_.app_exe) &&
-            live_snap_.browser_ext_active &&
-            activity_watcher_.browser_extension_seen_recently(now_s);
-
+        // A check-in left over another window gives way to the block
+        if (guard_overlay_.showing_checkin()) guard_overlay_.dismiss(/*immediate=*/true);
         if (browser_handled_by_ext) {
             if (guard_overlay_.is_visible()) guard_overlay_.dismiss();
         } else if (live_snap_.fg_hwnd && live_snap_.fg_hwnd != hwnd_ && !guard_overlay_.is_visible()) {
@@ -1110,10 +1147,9 @@ void AppWindow::sample_activity_and_guard(bool from_win_event) {
                 sev.target_label = !dec.matched_service_name.empty()
                     ? dec.matched_service_name
                     : (!live_snap_.domain.empty() ? live_snap_.domain : live_snap_.app_exe);
-                sev.badge_label = (dec.source == "quota")
-                    ? (dec.quota_limit_sec <= 0 ? "Blocked" : "Daily Limit")
-                    : std::string(strictness_label(sched_.session().strictness));
-                sev.reason = dec.reason;
+                sev.prompt = GuardEngine::block_prompt(dec, sev.target_label, sched_.session(),
+                                                       matched_svc.has_value() ? matched_svc->checkin_every_sec : 0,
+                                                       muted_now ? "Sound is muted." : "");
                 sev.context_cluster = GuardEngine::session_context_cluster(sched_.session());
                 // Same enriched key evaluate() reads, so an approved appeal's pin actually lifts the block
                 sev.cache_target = !dec.cache_target.empty()
@@ -1151,7 +1187,22 @@ void AppWindow::sync_browser_guard_policy() {
     pol.category_rules = category_rules_;
     pol.cache_entries = guard_cache_.list_entries(256);
     pol.offline_blocked = offline_blocked_;
+    pol.checkin_service_id = checkin_service_id_;
+    pol.checkin_mark = checkin_mark_;
     activity_watcher_.update_guard_policy(std::move(pol));
+}
+
+void AppWindow::set_pending_checkin(const std::string& service_id, int mark) {
+    if (service_id == checkin_service_id_ && mark == checkin_mark_) return;
+    checkin_service_id_ = service_id;
+    checkin_mark_ = service_id.empty() ? 0 : mark;
+    sync_browser_guard_policy();
+}
+
+void AppWindow::answer_checkin(const std::string& service_id, int mark) {
+    if (service_id.empty() || mark <= 0) return;
+    checkins_.acknowledge(service_id, mark);
+    if (service_id == checkin_service_id_ && mark >= checkin_mark_) set_pending_checkin(std::string(), 0);
 }
 
 void AppWindow::process_browser_actions() {
@@ -1183,6 +1234,8 @@ void AppWindow::process_browser_actions() {
         } else if (a.action == "emergency_exit") {
             restore_from_tray();
             open_modal(ModalKind::EmergencyExit);
+        } else if (a.action == "checkin_keep" || a.action == "checkin_close") {
+            answer_checkin(a.service_id, a.checkin_mark);
         }
     }
 }
@@ -1216,6 +1269,12 @@ void AppWindow::handle_guard_shield_action(const GuardShieldEvent& ev, GuardShie
         audio_muter_.unmute_app(ev.app_exe);
         restore_from_tray();
         open_modal(ModalKind::EmergencyExit);
+    } else if (act == GuardShieldAction::CheckinKeepUsing) {
+        answer_checkin(ev.service_id, ev.checkin_mark);
+        if (ev.blocked_hwnd && IsWindow(ev.blocked_hwnd)) SetForegroundWindow(ev.blocked_hwnd);
+    } else if (act == GuardShieldAction::CheckinClose) {
+        answer_checkin(ev.service_id, ev.checkin_mark);
+        if (ev.blocked_hwnd && IsWindow(ev.blocked_hwnd)) ShowWindowAsync(ev.blocked_hwnd, SW_MINIMIZE);
     }
 }
 
@@ -1252,14 +1311,14 @@ void AppWindow::submit_guard_appeal() {
     if (appeal_pending_) return;
     const std::string reason = PlatformWin::to_utf8(in_appeal_reason_);
     if (reason.size() < 4) {
-        appeal_feedback_ = L"Add a brief explanation of why this is needed for your block.";
+        appeal_feedback_ = L"Add a short reason this is needed for the block.";
         appeal_feedback_ok_ = false;
         request_redraw();
         return;
     }
     refresh_gemini_key_status();
     if (!gemini_key_available_) {
-        appeal_feedback_ = L"Configure gemini_api_key in lucent.cfg next to lucent.exe to use Tier 4 appeals.";
+        appeal_feedback_ = L"AI review is off. Add gemini_api_key to lucent.cfg to turn it on.";
         appeal_feedback_ok_ = false;
         request_redraw();
         return;
@@ -1427,13 +1486,13 @@ void AppWindow::process_completed_gemini_results() {
         for (const auto& res : appeals) {
             appeal_pending_ = false;
             if (!res.network_ok) {
-                appeal_feedback_ = L"Could not reach Gemini 4 Hydrogen. Check your network and lucent.cfg token.";
+                appeal_feedback_ = L"AI review is unreachable. Check the network connection and the key in lucent.cfg.";
                 appeal_feedback_ok_ = false;
                 request_redraw();
                 continue;
             }
             if (!res.passed) {
-                appeal_feedback_ = to_wide(res.reasoning.empty() ? "Tier 4 declined this appeal." : res.reasoning);
+                appeal_feedback_ = to_wide(res.reasoning.empty() ? "Appeal declined." : res.reasoning);
                 appeal_feedback_ok_ = false;
                 request_redraw();
                 continue;
@@ -1483,7 +1542,7 @@ void AppWindow::process_completed_gemini_results() {
             if (whitelisted_app) {
                 show_toast(L"Approved — added " + to_wide(ev.app_exe) + L" to task whitelist");
             } else {
-                show_toast(L"Approved by Tier 4 for this exact page");
+                show_toast(L"Appeal approved for this page");
             }
         }
     }
@@ -1706,7 +1765,6 @@ void AppWindow::handle_reminder_action(const ReminderEvent& ev, ReminderAction a
             }
             reload_cache();
         }
-        show_toast(L"Delayed 15 minutes");
     }
     show_next_queued_reminder();
 }
@@ -1806,9 +1864,7 @@ LRESULT AppWindow::handle_message(UINT msg, WPARAM wp, LPARAM lp) {
                 dispatch_reminders(pres.missed.fire_now);
             } else if (pres.closed_stale_session) {
                 show_toast(L"Previous session moved to carryover");
-            } else if (pres.paused_short_sleep) {
-                show_toast(L"Session auto-paused during sleep");
-            }
+            } // a short sleep pauses the session, which the Today hero already shows (Paused)
             refresh_sightline();
             request_redraw();
             return TRUE;

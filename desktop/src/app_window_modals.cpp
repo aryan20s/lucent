@@ -15,6 +15,7 @@ constexpr Strictness kStrictLevels[3] = {Strictness::L1_Gentle, Strictness::L2_F
 constexpr TriggerType kHabitTriggers[3] = {TriggerType::PcUnlock, TriggerType::IdleReturn15m, TriggerType::AfterBlock};
 constexpr int kBlockDurations[4] = {15, 25, 45, 60};
 constexpr int kQuotaMinutes[4] = {0, 15, 30, 60};
+constexpr int kCheckinMinutes[5] = {0, 5, 10, 15, 30};
 constexpr int kCpiPresets[6] = {400, 800, 1000, 1200, 1600, 3200};
 constexpr double kCalRefInches[3] = {10.0 / 2.54, 8.56 / 2.54, 1.0};
 constexpr int kGoalWindows[3] = {14, 20, 30};
@@ -84,6 +85,7 @@ void AppWindow::draw_dialog_footer(const DialogFrame& f, std::initializer_list<D
     float x = row.right - total;
     for (const auto& a : actions) {
         draw_button(D2D1::RectF(x, row.top, x + a.width, row.bottom), a.label, a.id, a.style, a.on_click, a.enabled);
+        if (a.enabled) footer_btn_hashes_.push_back(hash_id(a.id, std::strlen(a.id)));
         x += a.width + kGap;
     }
 }
@@ -137,7 +139,7 @@ float AppWindow::modal_height(bool compact, float err_h) const {
     case ModalKind::NewShelfItem:
         return dialog_h(kLabelStep * 4.0f + kChoiceH + kFieldH * 3.0f + kFormGap * 3.0f, compact) + err_h;
     case ModalKind::NewQuota:
-        return dialog_h(kLabelStep * 3.0f + kFieldH * 3.0f + kChoiceH + kFormGap * 3.0f, compact) + err_h;
+        return dialog_h(kLabelStep * 4.0f + kFieldH * 3.0f + kChoiceH * 2.0f + kFormGap * 4.0f, compact) + err_h;
     case ModalKind::ShutdownRitual:
         return dialog_h(shutdown_show_sugg_ ? 72.0f : 56.0f, false);
     case ModalKind::EmergencyExit:
@@ -171,6 +173,7 @@ void AppWindow::draw_modal(float w, float h) {
     buttons_.clear();
     fields_.clear();
     sliders_.clear();
+    footer_btn_hashes_.clear();
 
     const float alpha = std::clamp(modal_anim_, 0.0f, 1.0f);
     brush_->SetColor(rgba(2, 6, 14, 0.74f * alpha));
@@ -197,6 +200,7 @@ void AppWindow::draw_modal(float w, float h) {
     f.ml = f.m.left + 22.0f;
     f.mr = f.m.right - 22.0f;
     f.top = f.m.top + 18.0f;
+    modal_rect_ = f.m;
 
     fill_cached_grad_rrect(f.m, 14.0f, grad_modal_.Get());
     brush_->SetColor(rgba(186, 224, 255, 0.34f));
@@ -825,7 +829,7 @@ void AppWindow::draw_modal_composer(const DialogFrame& f) {
         });
     }
     draw_dialog_footer(f, {
-        {is_edit ? L"Save Changes" : L"Save Block", "mc_sv", 1, [this]() { submit_active_modal(); }, 124.0f, f.err.empty()},
+        {is_edit ? L"Save Changes" : L"Save Block", "mc_sv", 1, [this]() { submit_active_modal(); }, 124.0f, true},
         cancel_action("mc_cn"),
     });
 
@@ -926,7 +930,7 @@ void AppWindow::draw_modal_habit(const DialogFrame& f) {
         });
     }
     draw_dialog_footer(f, {
-        {is_edit ? L"Save Changes" : L"Save Habit", "mc_sv", 1, [this]() { submit_active_modal(); }, 124.0f, f.err.empty()},
+        {is_edit ? L"Save Changes" : L"Save Habit", "mc_sv", 1, [this]() { submit_active_modal(); }, 124.0f, true},
         cancel_action("mc_cn"),
     });
 }
@@ -952,6 +956,8 @@ void AppWindow::draw_strictness_help(const DialogFrame& f) {
     const bool place_below = (anchor.bottom + pop_h + 10.0f <= m.bottom);
     const float py = place_below ? (anchor.bottom + 8.0f) : (anchor.top - pop_h - 8.0f);
     D2D1_RECT_F pop = D2D1::RectF(std::floor(px), std::floor(py), std::floor(px + pop_w), std::floor(py + pop_h));
+
+    strict_help_pop_rect_ = pop; // a pinned popover eats clicks (see on_mouse_down)
 
     brush_->SetColor(rgba(2, 6, 14, 0.52f));
     dc_->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(pop.left + 2.0f, pop.top + 4.0f, pop.right + 2.0f, pop.bottom + 4.0f), 10.0f, 10.0f), brush_.Get());
@@ -999,9 +1005,11 @@ void AppWindow::draw_modal_shelf_item(const DialogFrame& f) {
         const std::wstring picked = PlatformWin::browse_file_dialog(hwnd_);
         if (!picked.empty()) in_shelf_launch_ = picked;
     });
+    cy += kFieldH + kFormGap;
+    if (f.show_err) draw_inline_message(D2D1::RectF(ml, cy, mr, cy + kErrH), f.err, 2);
 
     draw_dialog_footer(f, {
-        {is_edit ? L"Save Changes" : L"Add Item", "ms_sv", 1, [this]() { submit_active_modal(); }, 124.0f, f.err.empty()},
+        {is_edit ? L"Save Changes" : L"Add Item", "ms_sv", 1, [this]() { submit_active_modal(); }, 124.0f, true},
         cancel_action("ms_cn"),
     });
 }
@@ -1027,10 +1035,16 @@ void AppWindow::draw_modal_quota(const DialogFrame& f) {
     draw_text(L"minutes per day (0 blocks always; resets at 04:00)",
               D2D1::RectF(ml + 104.0f + kFormGap, cy, mr, cy + kFieldH), fmt_small_.Get(), kTextMuted);
     cy += kFieldH + kFormGap;
+
+    draw_text(L"Check in every", D2D1::RectF(ml, cy, mr, cy + kLabelH), fmt_small_.Get(), kTextSecondary); cy += kLabelStep;
+    draw_segmented(D2D1::RectF(ml, cy, mr, cy + kChoiceH), {L"Off", L"5 min", L"10 min", L"15 min", L"30 min"},
+                   index_of(kCheckinMinutes, comp_quota_checkin_min_), "mqc_",
+                   [this](int i) { comp_quota_checkin_min_ = kCheckinMinutes[i]; });
+    cy += kChoiceH + kFormGap;
     if (f.show_err) draw_inline_message(D2D1::RectF(ml, cy, mr, cy + kErrH), f.err, 2);
 
     draw_dialog_footer(f, {
-        {is_edit ? L"Save Changes" : L"Save Limit", "mq_sv", 1, [this]() { submit_active_modal(); }, 124.0f, f.err.empty()},
+        {is_edit ? L"Save Changes" : L"Save Limit", "mq_sv", 1, [this]() { submit_active_modal(); }, 124.0f, true},
         cancel_action("mq_cn"),
     });
 }
@@ -1040,7 +1054,7 @@ void AppWindow::draw_modal_soft_block_end(const DialogFrame& f) {
     float cy = f.top;
     draw_text(L"Block Complete", D2D1::RectF(ml, cy, mr, cy + 20.0f), fmt_small_.Get(), kAccentMint); cy += 22.0f;
     draw_text(to_wide(sched_.session().active ? sched_.session().title : "Focus Block"), D2D1::RectF(ml, cy, mr, cy + 30.0f), fmt_h1_.Get(), kTextPrimary); cy += 38.0f;
-    draw_text(L"Extend for 15 minutes to keep flowing, or wrap up this block.", D2D1::RectF(ml, cy, mr, cy + 24.0f), fmt_body_.Get(), kTextSecondary);
+    draw_text(L"Extend this block by 15 minutes, or finish it now.", D2D1::RectF(ml, cy, mr, cy + 24.0f), fmt_body_.Get(), kTextSecondary);
 
     draw_dialog_footer(f, {
         {L"Extend 15 min", "se_fl", 0, [this]() {
@@ -1066,7 +1080,7 @@ void AppWindow::draw_modal_barrier_triage(const DialogFrame& f) {
     float cy = f.top;
     draw_dialog_title(f, cy, L"Adjust Block", "bt_x");
     cy += kDlgTitleStep;
-    draw_text(L"Choose a lighter option without losing progress:", D2D1::RectF(ml, cy, mr, cy + 22.0f), fmt_small_.Get(), kTextSecondary); cy += 30.0f;
+    draw_text(L"Time already spent still counts.", D2D1::RectF(ml, cy, mr, cy + 22.0f), fmt_small_.Get(), kTextSecondary); cy += 30.0f;
     auto shrink_to = [this](int secs) {
         sched_.session().remaining_seconds = secs;
         sched_.session().total_seconds = secs;
@@ -1176,7 +1190,6 @@ void AppWindow::draw_modal_emergency_exit(const DialogFrame& f) {
             {L"Unlock for 30 min", "ex_go0", 1, [this]() {
                 utility_unlock_until_epoch_ = now_epoch() + 1800;
                 close_modal();
-                show_toast(L"Utility access unlocked for 30 minutes");
             }, 160.0f},
             cancel_action("ex_c"),
         });
@@ -1268,7 +1281,7 @@ void AppWindow::draw_modal_calibrate_mouse(const DialogFrame& f) {
     draw_text_input(D2D1::RectF(ml, cy, ml + 124.0f, cy + kFieldH), TextFieldId::MouseCpiInput, in_mouse_cpi_, L"800");
     draw_text(L"DPI", D2D1::RectF(ml + 124.0f + kMediumSpacing, cy, ml + 170.0f, cy + kFieldH), fmt_mono_.Get(), kTextMuted);
     draw_button(D2D1::RectF(mr - 168.0f, cy, mr, cy + kFieldH), measuring ? L"Stop Measuring" : L"Start Measuring", "cm_meas",
-                measuring ? 3 : 0, [this]() {
+                measuring ? 5 : 0, [this]() { // pressed-in look while measuring; nothing is destroyed
         if (!win_tel_.is_calibrating()) {
             cal_measured_cpi_ = 0.0;
             win_tel_.start_calibration();
@@ -1288,7 +1301,7 @@ void AppWindow::draw_modal_calibrate_mouse(const DialogFrame& f) {
     if (f.show_err) draw_inline_message(D2D1::RectF(ml, cy, mr, cy + kErrH), f.err, 2);
 
     draw_dialog_footer(f, {
-        {L"Save", "cm_sv", 1, [this]() { submit_active_modal(); }, 112.0f, f.err.empty()},
+        {L"Save", "cm_sv", 1, [this]() { submit_active_modal(); }, 112.0f, true},
         cancel_action("cm_cn"),
     });
 }
@@ -1339,7 +1352,7 @@ void AppWindow::draw_modal_category_rules(const DialogFrame& f) {
 
             // Trailing controls, right to left: [×][Edit][category pill]
             const D2D1_RECT_F del_r = centered_in_row(row, row.right - kRowPadX, kRowButtonH, kRowButtonH);
-            const D2D1_RECT_F edit_r = centered_in_row(row, del_r.left - kRowBtnGap, 48.0f, kRowButtonH);
+            const D2D1_RECT_F edit_r = centered_in_row(row, del_r.left - kRowBtnGap, 56.0f, kRowButtonH);
             const D2D1_RECT_F cat_r = centered_in_row(row, edit_r.left - kLargeSpacing, 102.0f, kPillH);
             draw_text(to_wide(r.pattern), D2D1::RectF(row.left + kRowPadX, row.top + 7.0f, cat_r.left - kLargeSpacing, row.top + 27.0f), fmt_body_.Get(), kTextPrimary);
             draw_text(flbl, D2D1::RectF(row.left + kRowPadX, row.top + 27.0f, cat_r.left - kLargeSpacing, row.bottom - 6.0f), fmt_small_.Get(), kTextMuted);
@@ -1347,7 +1360,7 @@ void AppWindow::draw_modal_category_rules(const DialogFrame& f) {
             const D2D1_COLOR_F pcol = (r.category == "Mindless Drift") ? kBucketDrift : bucket_color(r.bucket);
             draw_pill(cat_r, to_wide(r.category), D2D1_COLOR_F{pcol.r, pcol.g, pcol.b, 0.16f}, pcol);
 
-            draw_button_dyn(edit_r, L"Edit", "cre_" + r.id, 0, [this, copy = r]() {
+            draw_button_dyn(edit_r, L"Edit…", "cre_" + r.id, 0, [this, copy = r]() {
                 return_to_categories_modal_ = true;
                 open_edit_category_rule(copy);
             });
@@ -1407,7 +1420,7 @@ void AppWindow::draw_modal_edit_category_rule(const DialogFrame& f) {
     if (f.show_err) draw_inline_message(D2D1::RectF(ml, cy, mr, cy + kErrH), f.err, 2);
 
     draw_dialog_footer(f, {
-        {is_edit ? L"Save Changes" : L"Save Rule", "ce_sv", 1, [this]() { submit_active_modal(); }, 124.0f, f.err.empty()},
+        {is_edit ? L"Save Changes" : L"Save Rule", "ce_sv", 1, [this]() { submit_active_modal(); }, 124.0f, true},
         cancel_action("ce_cn"),
     });
 }
@@ -1465,7 +1478,7 @@ void AppWindow::draw_modal_progress_goals(const DialogFrame& f) {
 void AppWindow::draw_modal_guard_appeal(const DialogFrame& f) {
     const float ml = f.ml, mr = f.mr;
     float cy = f.top;
-    draw_dialog_title(f, cy, L"Appeal to Tier 4", "ga_x");
+    draw_dialog_title(f, cy, L"Appeal", "ga_x");
     cy += kDlgTitleStep;
 
     GuardTarget atgt{};
@@ -1494,12 +1507,13 @@ void AppWindow::draw_modal_guard_appeal(const DialogFrame& f) {
     cy += kFieldH + kFormGap;
 
     if (appeal_pending_) {
-        draw_inline_message(D2D1::RectF(ml, cy, mr, cy + kFieldH), L"Evaluating appeal with Gemini 4 Hydrogen…", 3);
+        draw_inline_message(D2D1::RectF(ml, cy, mr, cy + kFieldH), L"Checking the appeal…", 3);
     } else if (!appeal_feedback_.empty()) {
         draw_inline_message(D2D1::RectF(ml, cy, mr, cy + kFieldH), appeal_feedback_, appeal_feedback_ok_ ? 3 : 2);
     }
 
-    const bool can_submit = !appeal_pending_ && PlatformWin::to_utf8(in_appeal_reason_).size() >= 4;
+    // Enabled whenever no check is running: a too-short reason is told inline on submit
+    const bool can_submit = !appeal_pending_;
     draw_dialog_footer(f, {
         {appeal_pending_ ? L"Checking…" : L"Submit Appeal", "ga_go", 1, [this]() { submit_guard_appeal(); }, 128.0f, can_submit},
         cancel_action("ga_cn"),

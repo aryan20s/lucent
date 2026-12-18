@@ -67,34 +67,81 @@ void AppWindow::cycle_modal_field(bool reverse) {
     } else if (modal_ == ModalKind::GuardAppeal) {
         order = {TextFieldId::AppealReason};
     }
-    if (order.empty()) return;
-    auto it = std::find(order.begin(), order.end(), focused_field_);
-    if (it == order.end()) {
-        focused_field_ = reverse ? order.back() : order.front();
-        return;
+    // One ring: the fields top to bottom, then the footer buttons left to right
+    const size_t n = order.size() + footer_btn_hashes_.size();
+    if (n == 0) return;
+    size_t idx = n;
+    if (focused_btn_hash_ != 0) {
+        auto b = std::find(footer_btn_hashes_.begin(), footer_btn_hashes_.end(), focused_btn_hash_);
+        if (b != footer_btn_hashes_.end()) idx = order.size() + static_cast<size_t>(b - footer_btn_hashes_.begin());
+    } else {
+        auto it = std::find(order.begin(), order.end(), focused_field_);
+        if (it != order.end()) idx = static_cast<size_t>(it - order.begin());
     }
-    const size_t idx = static_cast<size_t>(it - order.begin());
-    const size_t next = reverse ? ((idx + order.size() - 1) % order.size()) : ((idx + 1) % order.size());
-    focused_field_ = order[next];
+    const size_t next = (idx == n) ? (reverse ? n - 1 : 0)
+                                   : (reverse ? (idx + n - 1) % n : (idx + 1) % n);
+    if (next < order.size()) {
+        focused_field_ = order[next];
+        focused_btn_hash_ = 0;
+    } else {
+        focused_field_ = TextFieldId::None;
+        focused_btn_hash_ = footer_btn_hashes_[next - order.size()];
+    }
 }
 
-std::wstring AppWindow::validate_active_modal() const {
+bool AppWindow::route_footer_key(WPARAM vk) {
+    if (focused_btn_hash_ == 0) return false;
+    auto b = std::find(footer_btn_hashes_.begin(), footer_btn_hashes_.end(), focused_btn_hash_);
+    if (b == footer_btn_hashes_.end()) { focused_btn_hash_ = 0; return false; }
+    if (vk == VK_LEFT || vk == VK_RIGHT) {
+        const size_t n = footer_btn_hashes_.size();
+        const size_t i = static_cast<size_t>(b - footer_btn_hashes_.begin());
+        focused_btn_hash_ = footer_btn_hashes_[vk == VK_LEFT ? (i + n - 1) % n : (i + 1) % n];
+        request_redraw();
+        return true;
+    }
+    if (vk == VK_RETURN || vk == VK_SPACE) {
+        for (const auto& hb : buttons_) {
+            if (hb.hash == focused_btn_hash_ && hb.enabled && hb.on_click) {
+                auto click = hb.on_click; // the click may rebuild buttons_
+                click();
+                request_redraw();
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+std::wstring AppWindow::validate_active_modal(TextFieldId* field) const {
+    TextFieldId dummy = TextFieldId::None;
+    TextFieldId& at = field ? *field : dummy;
+    at = TextFieldId::None;
     if (modal_ == ModalKind::NewBlock) {
+        at = TextFieldId::BlockTitle;
         if (text::trim_ascii(PlatformWin::to_utf8(in_block_title_)).empty()) return L"Enter a title for this block.";
+        at = TextFieldId::BlockTime;
         if (composer_start_min() < 0) return L"Use 24-hour time for the start, for example 19:00.";
+        at = comp_dur_custom_ ? TextFieldId::BlockDuration : TextFieldId::None;
         if (composer_duration() < 0) return L"Set a duration from 5 to 480 min.";
+        at = TextFieldId::None;
         const std::string rule_problem = repeat_rule_problem(composer_rule(), comp_date_);
         if (!rule_problem.empty()) return to_wide(rule_problem);
         if (comp_strict_ != Strictness::L1_Gentle) {
+            at = comp_more_open_ ? TextFieldId::BlockAllowedApps : TextFieldId::None;
             const std::wstring apps = allowed_apps_problem(PlatformWin::to_utf8(in_block_allowed_));
             if (!apps.empty()) return apps;
         }
     } else if (modal_ == ModalKind::NewHabit) {
+        at = TextFieldId::BlockTitle;
         if (PlatformWin::to_utf8(in_block_title_).empty()) return L"Enter a title for this habit.";
     } else if (modal_ == ModalKind::NewShelfItem) {
+        at = TextFieldId::ShelfTitle;
         if (PlatformWin::to_utf8(in_shelf_title_).empty()) return L"Enter a title for this item.";
     } else if (modal_ == ModalKind::NewQuota) {
+        at = TextFieldId::QuotaName;
         if (PlatformWin::to_utf8(in_quota_name_).empty()) return L"Enter a service name.";
+        at = TextFieldId::QuotaMins;
         try {
             const int mins = std::stoi(PlatformWin::to_utf8(in_quota_mins_));
             if (mins < 0 || mins > 600) return L"Daily limit must be between 0 and 600 minutes.";
@@ -102,6 +149,7 @@ std::wstring AppWindow::validate_active_modal() const {
             return L"Enter a daily limit in minutes (0–600; 0 blocks always).";
         }
     } else if (modal_ == ModalKind::CalibrateMouse) {
+        at = TextFieldId::MouseCpiInput;
         try {
             const float cpi = std::stof(PlatformWin::to_utf8(in_mouse_cpi_));
             if (cpi < 100.0f || cpi > 30000.0f) return L"Mouse sensitivity must be between 100 and 30000 DPI.";
@@ -109,16 +157,26 @@ std::wstring AppWindow::validate_active_modal() const {
             return L"Enter a numeric mouse sensitivity between 100 and 30000 DPI.";
         }
     } else if (modal_ == ModalKind::EditCategoryRule) {
+        at = TextFieldId::CatPattern;
         if (PlatformWin::to_utf8(in_cat_pattern_).empty()) return L"Enter an app name, domain, or title keyword to match.";
+        at = TextFieldId::CatName;
         if (PlatformWin::to_utf8(in_cat_name_).empty()) return L"Enter a category name.";
     }
+    at = TextFieldId::None;
     return {};
 }
 
 void AppWindow::submit_active_modal() {
-    const std::wstring err = validate_active_modal();
+    TextFieldId bad = TextFieldId::None;
+    const std::wstring err = validate_active_modal(&bad);
     if (!err.empty()) {
+        // Save stays enabled: trying it shows the problem and moves focus to the field to fix
         modal_submit_attempted_ = true;
+        if (bad != TextFieldId::None) {
+            focused_field_ = bad;
+            focused_btn_hash_ = 0;
+            field_all_selected_ = false;
+        }
         request_redraw();
         return;
     }
@@ -248,8 +306,10 @@ void AppWindow::submit_active_modal() {
         g.links_summary = PlatformWin::to_utf8(in_quota_links_);
         if (g.links_summary.empty()) g.links_summary = name;
         g.daily_limit_sec = mins * 60;
+        g.checkin_every_sec = std::max(0, comp_quota_checkin_min_) * 60;
         db_.upsert_service_group(g);
         in_quota_name_.clear(); in_quota_links_.clear(); in_quota_mins_ = L"15";
+        comp_quota_checkin_min_ = 0;
         reload_cache();
         close_modal();
     } else if (modal_ == ModalKind::EditCategoryRule) {
@@ -531,9 +591,11 @@ void AppWindow::on_key_down(WPARAM vk) {
     if (modal_ == ModalKind::None && page_ == NavPage::Schedule && cal_key(vk, ctrl, shift)) return;
 
     if (vk == VK_ESCAPE) {
+        if (strict_help_pinned_) { strict_help_pinned_ = false; request_redraw(); return; }
         if (modal_ != ModalKind::None) { close_modal(); return; }
         if (focused_field_ != TextFieldId::None) { focused_field_ = TextFieldId::None; field_all_selected_ = false; request_redraw(); return; }
     }
+    if (modal_ != ModalKind::None && focused_field_ == TextFieldId::None && route_footer_key(vk)) return;
 
     if (focused_field_ != TextFieldId::None) {
         auto* buf = active_field_buffer();
@@ -879,9 +941,16 @@ void AppWindow::on_mouse_down(float x, float y) {
     mouse_x_ = x;
     mouse_y_ = y;
     pressed_btn_hash_ = 0;
+    focused_btn_hash_ = 0; // the focus ring is for keyboard use only
 
     // A press outside a popover closes it first; on the calendar it may start a drag
     if (popovers_take_press(x, y)) return;
+    if (strict_help_pinned_ && modal_ != ModalKind::None) {
+        // The pinned Strictness help takes this press: outside it closes it, and nothing beneath reacts
+        if (!pt_in_rect(x, y, strict_help_pop_rect_)) strict_help_pinned_ = false;
+        request_redraw();
+        return;
+    }
     if (cal_mouse_down(x, y)) return;
 
     // Modal scrollbar thumb drag
