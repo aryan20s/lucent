@@ -1,5 +1,5 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="app_name">Lucent</string>
-    <string name="guard_service_desc">Reads foreground app and browser title/URL to block off-task distractions contextually during active focus sessions.</string>
+    <string name="guard_service_desc">Notes which app, and in a browser which site, is in front. Lucent uses this to record where your time goes and, during focus blocks and service limits, to cover distracting apps. Nothing leaves this phone unless you add a Gemini key for AI review.</string>
 </resources>

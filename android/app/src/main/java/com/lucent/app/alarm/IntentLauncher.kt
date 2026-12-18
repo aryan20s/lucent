@@ -3,11 +3,10 @@ package com.lucent.app.alarm
 import android.content.Context
 import android.content.Intent
 import android.net.Uri
-import android.widget.Toast
 
 /**
- * 1-Click Auto-Launch for Android: opens URLs, custom app URIs (crunchyroll://, steam://),
- * or installed Android package names cleanly without crashing.
+ * Opens what a block or shelf item points at: an installed package, an app URI (steam://) or a
+ * web address. Returns false when nothing could open it; the caller says so.
  */
 object IntentLauncher {
     fun launch(ctx: Context, rawTarget: String): Boolean {
@@ -28,10 +27,6 @@ object IntentLauncher {
         val viewIntent = Intent(Intent.ACTION_VIEW, Uri.parse(uriStr)).apply {
             addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
         }
-        val ok = runCatching { ctx.startActivity(viewIntent); true }.getOrDefault(false)
-        if (!ok) {
-            Toast.makeText(ctx, "Could not launch: $target", Toast.LENGTH_SHORT).show()
-        }
-        return ok
+        return runCatching { ctx.startActivity(viewIntent); true }.getOrDefault(false)
     }
 }

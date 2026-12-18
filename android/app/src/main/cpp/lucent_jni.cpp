@@ -1,3 +1,8 @@
+// JNI bridge between the Kotlin app and the shared C++ core. Every list and record crosses as
+// JSON (written here, read with org.json on the Kotlin side), so a new field never needs a new
+// signature. All state lives behind one mutex: the activity, the alarm receiver and the guard
+// service share it in one process.
+
 #include <jni.h>
 
 #include "lucent/activity.hpp"
@@ -5,53 +10,176 @@
 #include "lucent/gemini_client.hpp"
 #include "lucent/guard_engine.hpp"
 #include "lucent/pad_synth.hpp"
+#include "lucent/recurrence.hpp"
 #include "lucent/scheduler.hpp"
 #include "lucent/sqlite_store.hpp"
+#include "lucent/text_util.hpp"
 
+#include <algorithm>
+#include <cmath>
 #include <cstdio>
 #include <ctime>
+#include <fstream>
+#include <functional>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <sstream>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
+
+using namespace lucent;
 
 namespace {
 
 std::mutex g_mu;
-lucent::DecisionCache g_cache;
-lucent::SqliteStore g_db;
-std::unique_ptr<lucent::SchedulerEngine> g_sched;
+DecisionCache g_cache;
+SqliteStore g_db;
+std::unique_ptr<SchedulerEngine> g_sched;
+ActivityTracker g_tracker;
+GuardEngine g_guard;
+UsageCheckins g_checkins;
+std::unordered_set<std::string> g_offline_blocked;
+std::unordered_map<std::string, int64_t> g_ai_inflight;
+std::function<void()> g_undo;
+std::string g_state_path;
+int64_t g_last_tick = 0;
+int64_t g_utility_until = 0;
+int64_t g_last_flush = 0;
 
-int64_t now_epoch() noexcept {
-    return static_cast<int64_t>(std::time(nullptr));
+struct LastForeground {
+    std::string app;
+    std::string label;
+    std::string domain;
+    std::string source;
+    std::string reason;
+    bool blocked = false;
+    int64_t at = 0;
+};
+LastForeground g_last_fg;
+
+int64_t now_epoch() noexcept { return static_cast<int64_t>(std::time(nullptr)); }
+
+// ---------------------------------------------------------------------------------------------
+// Strings: JNI's own UTF conversions use modified UTF-8, which mangles emoji. Go through bytes.
+// ---------------------------------------------------------------------------------------------
+
+jclass string_class(JNIEnv* env) {
+    static jclass cls = static_cast<jclass>(env->NewGlobalRef(env->FindClass("java/lang/String")));
+    return cls;
 }
 
-std::string from_jstring(JNIEnv* env, jstring s) {
+std::string from_j(JNIEnv* env, jstring s) {
     if (!s) return {};
-    const char* chars = env->GetStringUTFChars(s, nullptr);
-    if (!chars) return {};
-    std::string out(chars);
-    env->ReleaseStringUTFChars(s, chars);
+    static jmethodID get_bytes = env->GetMethodID(string_class(env), "getBytes", "(Ljava/lang/String;)[B");
+    jstring cs = env->NewStringUTF("UTF-8");
+    auto arr = static_cast<jbyteArray>(env->CallObjectMethod(s, get_bytes, cs));
+    env->DeleteLocalRef(cs);
+    if (!arr) return {};
+    const jsize n = env->GetArrayLength(arr);
+    std::string out(static_cast<size_t>(n), '\0');
+    if (n > 0) env->GetByteArrayRegion(arr, 0, n, reinterpret_cast<jbyte*>(out.data()));
+    env->DeleteLocalRef(arr);
     return out;
 }
 
-// Replace delimiter chars so simple pipe/newline serialization is always safe
-std::string clean_field(std::string s) {
-    for (char& c : s) {
-        if (c == '|' || c == '\n' || c == '\r') c = ' ';
-    }
-    return s;
+jstring to_j(JNIEnv* env, const std::string& s) {
+    static jmethodID ctor = env->GetMethodID(string_class(env), "<init>", "([BLjava/lang/String;)V");
+    const auto n = static_cast<jsize>(s.size());
+    jbyteArray arr = env->NewByteArray(n);
+    if (n > 0) env->SetByteArrayRegion(arr, 0, n, reinterpret_cast<const jbyte*>(s.data()));
+    jstring cs = env->NewStringUTF("UTF-8");
+    auto out = static_cast<jstring>(env->NewObject(string_class(env), ctor, arr, cs));
+    env->DeleteLocalRef(arr);
+    env->DeleteLocalRef(cs);
+    return out;
 }
 
-lucent::PadConfig make_pad_cfg(
-    const std::string& seed, jint timbre,
-    jfloat min_hz, jfloat max_hz, jfloat step_sec,
-    jint notes, jfloat attack, jfloat release, jfloat warmth_hz) {
-    lucent::PadConfig c{};
+// ---------------------------------------------------------------------------------------------
+// JSON writer
+// ---------------------------------------------------------------------------------------------
+
+class JW {
+public:
+    JW& o() { sep(); s_ += '{'; first_.push_back(true); return *this; }
+    JW& c() { s_ += '}'; first_.pop_back(); return *this; }
+    JW& a() { sep(); s_ += '['; first_.push_back(true); return *this; }
+    JW& ca() { s_ += ']'; first_.pop_back(); return *this; }
+    JW& k(const char* key) { sep(); s_ += '"'; s_ += key; s_ += "\":"; after_key_ = true; return *this; }
+    JW& s(const std::string& v) { sep(); s_ += '"'; s_ += GeminiClient::json_escape(v); s_ += '"'; return *this; }
+    JW& n(int64_t v) { sep(); s_ += std::to_string(v); return *this; }
+    JW& d(double v) {
+        sep();
+        char buf[32]{};
+        std::snprintf(buf, sizeof(buf), "%.6g", std::isfinite(v) ? v : 0.0);
+        s_ += buf;
+        return *this;
+    }
+    JW& b(bool v) { sep(); s_ += v ? "true" : "false"; return *this; }
+    JW& null() { sep(); s_ += "null"; return *this; }
+    JW& raw(const std::string& json) { sep(); s_ += json; return *this; }
+    JW& ks(const char* key, const std::string& v) { return k(key).s(v); }
+    JW& kn(const char* key, int64_t v) { return k(key).n(v); }
+    JW& kd(const char* key, double v) { return k(key).d(v); }
+    JW& kb(const char* key, bool v) { return k(key).b(v); }
+    const std::string& str() const { return s_; }
+
+private:
+    void sep() {
+        if (after_key_) { after_key_ = false; return; }
+        if (!first_.empty()) {
+            if (!first_.back()) s_ += ',';
+            first_.back() = false;
+        }
+    }
+    std::string s_;
+    std::vector<bool> first_;
+    bool after_key_ = false;
+};
+
+// ---------------------------------------------------------------------------------------------
+// JSON readers (top-level keys of small trusted payloads from Kotlin)
+// ---------------------------------------------------------------------------------------------
+
+bool jhas(const std::string& j, const char* k) { return text::json_value_start(j, k, true) != std::string::npos; }
+std::string jstr(const std::string& j, const char* k, const std::string& def = {}) {
+    const auto v = text::json_string(j, k, true);
+    return v ? *v : def;
+}
+int64_t jnum(const std::string& j, const char* k, int64_t def) {
+    const auto v = text::json_number(j, k, true);
+    return v ? static_cast<int64_t>(std::llround(*v)) : def;
+}
+double jdbl(const std::string& j, const char* k, double def) {
+    const auto v = text::json_number(j, k, true);
+    return v ? *v : def;
+}
+bool jbool(const std::string& j, const char* k, bool def) {
+    const auto v = text::json_bool(j, k, true);
+    return v ? *v : def;
+}
+std::string jobj(const std::string& j, const char* k) {
+    const auto v = text::json_object(j, k);
+    return v ? *v : std::string{};
+}
+
+// ---------------------------------------------------------------------------------------------
+// Shared helpers
+// ---------------------------------------------------------------------------------------------
+
+void ensure_sched_locked() {
+    if (!g_sched) g_sched = std::make_unique<SchedulerEngine>(g_db);
+}
+
+std::string day_b(int64_t now) { return g_sched->day_bucket(now); }
+
+PadConfig make_pad_cfg(const std::string& seed, jint timbre, jfloat min_hz, jfloat max_hz, jfloat step_sec,
+                       jint notes, jfloat attack, jfloat release, jfloat warmth_hz) {
+    PadConfig c{};
     c.seed = seed.empty() ? "PAD-4F9A" : seed;
-    c.timbre = static_cast<lucent::PadTimbre>(timbre % 4);
+    c.timbre = static_cast<PadTimbre>(((timbre % 4) + 4) % 4);
     c.min_hz = min_hz;
     c.max_hz = max_hz;
     c.step_sec = step_sec;
@@ -59,64 +187,369 @@ lucent::PadConfig make_pad_cfg(
     c.attack_sec = attack;
     c.release_sec = release;
     c.warmth_hz = warmth_hz;
-    return lucent::PadSynth::sanitized(c);
+    return PadSynth::sanitized(c);
 }
 
-void ensure_sched_locked() {
-    if (!g_sched) {
-        g_sched = std::make_unique<lucent::SchedulerEngine>(g_db);
+void write_pad(JW& w, const PadConfig& p) {
+    w.o().ks("seed", p.seed).kn("timbre", static_cast<int>(p.timbre))
+        .kd("min_hz", p.min_hz).kd("max_hz", p.max_hz).kd("step_sec", p.step_sec)
+        .kn("notes", p.note_count).kd("attack", p.attack_sec).kd("release", p.release_sec)
+        .kd("warmth", p.warmth_hz).c();
+}
+
+PadConfig read_pad(const std::string& obj, const PadConfig& base) {
+    if (obj.empty()) return base;
+    PadConfig p = base;
+    p.seed = jstr(obj, "seed", base.seed);
+    if (p.seed.empty()) p.seed = PadSynth::random_seed();
+    p.timbre = static_cast<PadTimbre>(std::clamp<int64_t>(jnum(obj, "timbre", static_cast<int>(base.timbre)), 0, 3));
+    p.min_hz = static_cast<float>(jdbl(obj, "min_hz", base.min_hz));
+    p.max_hz = static_cast<float>(jdbl(obj, "max_hz", base.max_hz));
+    p.step_sec = static_cast<float>(jdbl(obj, "step_sec", base.step_sec));
+    p.note_count = static_cast<int>(jnum(obj, "notes", base.note_count));
+    p.attack_sec = static_cast<float>(jdbl(obj, "attack", base.attack_sec));
+    p.release_sec = static_cast<float>(jdbl(obj, "release", base.release_sec));
+    p.warmth_hz = static_cast<float>(jdbl(obj, "warmth", base.warmth_hz));
+    return PadSynth::sanitized(p);
+}
+
+void write_rule(JW& w, const RepeatRule& r) {
+    w.o().kn("freq", static_cast<int>(r.freq)).kn("interval", r.interval).kn("weekdays", r.weekdays)
+        .kn("monthly", static_cast<int>(r.monthly)).kn("end", static_cast<int>(r.end))
+        .ks("until", r.until).kn("count", r.count).c();
+}
+
+RepeatRule read_rule(const std::string& obj) {
+    RepeatRule r{};
+    if (obj.empty()) return r;
+    r.freq = static_cast<RepeatFreq>(std::clamp<int64_t>(jnum(obj, "freq", 0), 0, 3));
+    r.interval = static_cast<int>(std::clamp<int64_t>(jnum(obj, "interval", 1), 1, 99));
+    r.weekdays = static_cast<uint8_t>(jnum(obj, "weekdays", 0) & 0x7F);
+    r.monthly = static_cast<MonthlyBy>(std::clamp<int64_t>(jnum(obj, "monthly", 0), 0, 2));
+    r.end = static_cast<RepeatEnd>(std::clamp<int64_t>(jnum(obj, "end", 0), 0, 2));
+    r.until = jstr(obj, "until");
+    r.count = static_cast<int>(std::clamp<int64_t>(jnum(obj, "count", 0), 0, 999));
+    return r;
+}
+
+std::string date_at(int64_t day, int start_min, int64_t today) {
+    return (day == today ? std::string("Today") : (day == today + 1 ? std::string("Tomorrow") : short_date(day, today))) +
+           ", " + hhmm_of(start_min);
+}
+
+void write_task(JW& w, const TaskBlock& t, int64_t now, int64_t today, const std::string& logical) {
+    w.o().ks("id", t.id).ks("title", t.title).ks("start_time", t.start_time).ks("end_time", t.end_time)
+        .kn("dur", t.duration_minutes).kn("strict", static_cast<int>(t.strictness)).kn("bucket", static_cast<int>(t.bucket))
+        .ks("tiny", t.tiny_action).ks("launch", t.launch_target).ks("allowed", t.allowed_apps)
+        .ks("start_date", t.start_date).kb("completed", t.completed).kb("active", t.active)
+        .ks("status", t.status).kn("snooze", t.snooze_count)
+        .kb("done_today", task_completed_for_day(t, logical));
+    w.k("repeat");
+    write_rule(w, t.repeat);
+    w.k("pad");
+    write_pad(w, t.pad);
+    const int64_t first = task_first_day(t);
+    w.kn("first_day_epoch", first == kNoDay ? today : first);
+    w.ks("first_day", day_key(first == kNoDay ? today : first));
+    w.ks("repeat_label", task_is_repeating(t) ? repeat_rule_label(t.repeat, first == kNoDay ? today : first, today) : "Once");
+    w.kn("exceptions", static_cast<int64_t>(t.exceptions.size()));
+    const auto occ = g_sched->occurrence_for_day(t, now);
+    w.k("today");
+    if (occ && SqliteStore::compute_day_bucket(occ->start_epoch_s, g_sched->reset_hour()) == logical) {
+        w.o().kn("start", occ->start_min).kn("dur", occ->duration_min).kb("moved", occ->moved)
+            .ks("series_day", day_key(occ->series_day)).ks("day", day_key(occ->day))
+            .kn("epoch", occ->start_epoch_s).c();
+    } else {
+        w.null();
+    }
+    const Occurrence nx = next_occurrence_after(t, now, now);
+    w.ks("next_label", nx.start_epoch_s > 0 ? date_at(nx.day, nx.start_min, today) : std::string());
+    w.c();
+}
+
+void write_reminder(JW& w, const ReminderEvent& ev) {
+    w.o().ks("id", ev.id).ks("source_id", ev.source_id).kb("habit", ev.is_habit).ks("title", ev.title)
+        .ks("tiny", ev.tiny_action).ks("launch", ev.launch_target).kn("strict", static_cast<int>(ev.strictness))
+        .kn("bucket", static_cast<int>(ev.bucket)).kn("dur", ev.duration_minutes).ks("reason", ev.trigger_reason)
+        .kn("fire", ev.fire_epoch_s);
+    w.k("pad");
+    write_pad(w, ev.pad);
+    w.c();
+}
+
+std::string reminders_json(const std::vector<ReminderEvent>& evs) {
+    JW w;
+    w.a();
+    for (const auto& ev : evs) write_reminder(w, ev);
+    w.ca();
+    return w.str();
+}
+
+void write_session(JW& w, const ActiveSession& s) {
+    w.o().kb("active", s.active).kb("running", s.running).kb("tiny", s.tiny_mode).kb("extended", s.extended_from_tiny)
+        .kb("soft_ended", s.soft_ended).ks("task_id", s.task_id).ks("source", s.source_kind).ks("anchor", s.habit_anchor)
+        .ks("title", s.title).ks("context", s.context_cluster).ks("dod", s.definition_of_done)
+        .ks("tiny_action", s.tiny_action).ks("launch", s.launch_target).ks("allowed", s.allowed_apps)
+        .kn("bucket", static_cast<int>(s.bucket)).kn("strict", static_cast<int>(s.strictness))
+        .kn("total", s.total_seconds).kn("remaining", s.remaining_seconds).kn("elapsed", s.elapsed_seconds)
+        .kn("started", s.started_epoch_s);
+    w.k("pad");
+    write_pad(w, s.pad);
+    w.c();
+}
+
+void write_shelf(JW& w, const ShelfItem& s) {
+    w.o().ks("id", s.id).kn("kind", static_cast<int>(s.kind)).ks("title", s.title).kn("est", s.est_minutes)
+        .ks("energy", s.energy_level).ks("progress", s.progress_cursor).ks("launch", s.launch_target)
+        .ks("tiny", s.tiny_action).c();
+}
+
+// The session and the utility unlock survive the process being killed: Android stops apps in the
+// background far more often than Windows. `saved_at` is the instant `remaining` was true, so a
+// running block is wound forward by the time the process was gone.
+void save_state_locked() {
+    if (g_state_path.empty() || !g_sched) return;
+    JW w;
+    w.o().kn("saved_at", g_last_tick > 0 ? g_last_tick : now_epoch()).kn("utility_until", g_utility_until);
+    w.k("session");
+    write_session(w, g_sched->session());
+    w.c();
+    std::ofstream f(g_state_path, std::ios::binary | std::ios::trunc);
+    if (f) f << w.str();
+}
+
+void restore_state_locked(int64_t now) {
+    std::ifstream f(g_state_path, std::ios::binary);
+    if (!f) return;
+    std::stringstream ss;
+    ss << f.rdbuf();
+    const std::string j = ss.str();
+    g_utility_until = jnum(j, "utility_until", 0);
+    const int64_t saved_at = jnum(j, "saved_at", now);
+    const std::string so = jobj(j, "session");
+    if (so.empty() || !jbool(so, "active", false)) return;
+
+    ActiveSession s{};
+    s.active = true;
+    s.running = jbool(so, "running", false);
+    s.tiny_mode = jbool(so, "tiny", false);
+    s.extended_from_tiny = jbool(so, "extended", false);
+    s.soft_ended = jbool(so, "soft_ended", false);
+    s.task_id = jstr(so, "task_id");
+    s.source_kind = jstr(so, "source", "block");
+    s.habit_anchor = jstr(so, "anchor");
+    s.title = jstr(so, "title");
+    s.context_cluster = jstr(so, "context");
+    s.definition_of_done = jstr(so, "dod");
+    s.tiny_action = jstr(so, "tiny_action");
+    s.launch_target = jstr(so, "launch");
+    s.allowed_apps = jstr(so, "allowed");
+    s.bucket = static_cast<LifeBucket>(std::clamp<int64_t>(jnum(so, "bucket", 0), 0, 3));
+    s.strictness = static_cast<Strictness>(std::clamp<int64_t>(jnum(so, "strict", 1), 1, 4));
+    s.total_seconds = static_cast<int>(jnum(so, "total", 0));
+    s.remaining_seconds = static_cast<int>(jnum(so, "remaining", 0));
+    s.elapsed_seconds = static_cast<int>(jnum(so, "elapsed", 0));
+    s.started_epoch_s = jnum(so, "started", now);
+    s.pad = read_pad(jobj(so, "pad"), PadConfig{});
+
+    // A block whose task was deleted or finished elsewhere is not brought back
+    if (!s.task_id.empty()) {
+        const auto t = g_db.get_task(s.task_id);
+        if (!t || !t->active) return;
+    }
+    g_sched->session() = s;
+    // A block left running across the daily reset is closed, crediting the time it ran
+    if (day_b(s.started_epoch_s) != day_b(now)) {
+        g_sched->stop_active(now, true);
+        g_last_tick = now;
+        return;
+    }
+    g_last_tick = std::min(saved_at, now);
+}
+
+// Seconds of wall-clock time since the last tick, applied to the session in one step.
+SchedulerTickResult wall_tick_locked(int64_t now) {
+    const int64_t dt = (g_last_tick > 0) ? std::clamp<int64_t>(now - g_last_tick, 0, 7 * 86400) : 0;
+    g_last_tick = now;
+    const bool was_soft = g_sched->session().soft_ended;
+    SchedulerTickResult r = g_sched->tick(static_cast<int>(dt), now);
+    if (r.soft_block_ended || was_soft != g_sched->session().soft_ended) save_state_locked();
+    return r;
+}
+
+std::unordered_map<std::string, int64_t> used_map_locked(const std::vector<ServiceGroup>& services, const std::string& day) {
+    std::unordered_map<std::string, int64_t> used;
+    for (const auto& g : services) {
+        used[g.id] = g_db.compute_used_seconds(g.id, day) + g_guard.open_span_extra_seconds(g.id, day);
+    }
+    return used;
+}
+
+std::string session_dod() {
+    const auto& s = g_sched->session();
+    return !s.definition_of_done.empty() ? s.definition_of_done : s.tiny_action;
+}
+
+// The Tier 3 request for `tgt`, or empty when nothing identifies it or a check for it is in flight.
+std::string ai_request_locked(JW& w, const GuardTarget& tgt, int64_t now) {
+    const std::string ctx = GuardEngine::session_context_cluster(g_sched->session());
+    const GuardTarget etgt = GuardEngine::enrich_target(tgt);
+    const std::string target_key = GuardEngine::build_cache_target(etgt);
+    if (target_key.empty()) return {};
+    const std::string norm = DecisionCache::normalize_key(ctx, target_key);
+    if (auto it = g_ai_inflight.find(norm); it != g_ai_inflight.end() && now - it->second < 30) return {};
+    g_ai_inflight[norm] = now;
+    const std::string url_or_app = !etgt.url.empty() ? etgt.url : (!etgt.domain.empty() ? etgt.domain : etgt.app_exe);
+    const std::string body = GeminiClient::build_guard_decision_request(ctx, session_dod(), url_or_app, etgt.window_title);
+    w.o().ks("context", ctx).ks("target_key", target_key).ks("norm", norm).ks("body", body).c();
+    return norm;
+}
+
+void flush_locked(int64_t now, bool finalize) {
+    if (finalize) {
+        auto act = g_tracker.finalize_current(now);
+        auto sp = g_guard.finalize_open_span(now);
+        ActivityEvent act_copy{};
+        ActivityEvent* act_ptr = nullptr;
+        if (act) { act_copy = *act; act_ptr = &act_copy; }
+        const UsageSpan* sp_ptr = sp ? &(*sp) : nullptr;
+        if (act_ptr || sp_ptr) g_db.flush_periodic_batch(nullptr, act_ptr, sp_ptr);
+        g_last_flush = now;
+        return;
+    }
+    ActivityEvent* act_ptr = g_tracker.is_dirty() ? g_tracker.current_event_mut() : nullptr;
+    const UsageSpan* sp_ptr = g_guard.is_span_dirty() ? g_guard.open_span() : nullptr;
+    g_last_flush = now;
+    if (!act_ptr && !sp_ptr) return;
+    if (g_db.flush_periodic_batch(nullptr, act_ptr, sp_ptr)) {
+        if (act_ptr) g_tracker.mark_clean();
+        if (sp_ptr) g_guard.mark_span_clean();
     }
 }
 
-std::string serialize_reminder(const lucent::ReminderEvent& ev) {
-    std::ostringstream oss;
-    oss << clean_field(ev.id) << "|"
-        << clean_field(ev.source_id) << "|"
-        << (ev.is_habit ? 1 : 0) << "|"
-        << clean_field(ev.title) << "|"
-        << clean_field(ev.tiny_action) << "|"
-        << clean_field(ev.launch_target) << "|"
-        << static_cast<int>(ev.strictness) << "|"
-        << static_cast<int>(ev.bucket) << "|"
-        << ev.duration_minutes << "|"
-        << clean_field(ev.pad.seed) << "|"
-        << static_cast<int>(ev.pad.timbre) << "|"
-        << clean_field(ev.trigger_reason) << "|"
-        << ev.fire_epoch_s;
-    return oss.str();
+std::vector<std::string> range_buckets(int64_t now, int range_days, int reset_hour) {
+    if (range_days <= 0) return {};
+    return SqliteStore::compute_recent_day_buckets(now, range_days, reset_hour);
+}
+
+ProgressSummary progress_locked(int64_t now, int range_days) {
+    const auto set = g_db.load_settings();
+    ProgressOptions opts{};
+    opts.range_days = range_days;
+    opts.consistency_window_days = set.consistency_window_days;
+    opts.consistency_target_pct = set.consistency_target_pct;
+    opts.daily_baseline_minutes = set.daily_baseline_minutes;
+    const std::vector<std::string> q = (range_days <= 0)
+        ? std::vector<std::string>{}
+        : SqliteStore::compute_recent_day_buckets(now, 60, set.daily_reset_hour);
+    const auto& s = g_sched->session();
+    return ActivityTracker::compute_progress(
+        now, set.daily_reset_hour, opts, g_db.list_session_logs(q), g_db.list_activity_events(q),
+        g_db.list_milestone_events(q), g_db.list_service_groups(), g_db.list_usage_spans(q),
+        g_tracker.current_event(), (s.active && s.elapsed_seconds > 0) ? s.elapsed_seconds : 0);
+}
+
+ActivitySummary activity_locked(int64_t now, int range_days, const std::string& filter) {
+    const auto set = g_db.load_settings();
+    const auto events = g_db.list_activity_events(range_buckets(now, range_days, set.daily_reset_hour), filter);
+    const ActivityEvent* live = g_tracker.current_event();
+    if (live && !filter.empty()) {
+        const std::string fl = text::to_lower_ascii(filter);
+        const bool match = text::to_lower_ascii(live->app_exe).find(fl) != std::string::npos ||
+                           text::to_lower_ascii(live->window_title).find(fl) != std::string::npos ||
+                           text::to_lower_ascii(live->domain).find(fl) != std::string::npos ||
+                           text::to_lower_ascii(live->category).find(fl) != std::string::npos;
+        if (!match) live = nullptr;
+    }
+    return ActivityTracker::summarize(events, live, 12);
+}
+
+void write_point(JW& w, const DailyProgressPoint& p) {
+    w.o().ks("day", p.day_bucket).ks("label", p.short_label).kn("focus", p.focus_seconds).kn("work", p.work_seconds)
+        .kn("hobby", p.hobby_seconds).kn("fun", p.fun_seconds).kn("drift", p.drift_seconds)
+        .kn("blocks", p.completed_blocks).kb("qualified", p.qualified).kb("light", p.light_day).c();
+}
+
+void write_item_totals(JW& w, const std::vector<ActivityItemTotal>& items) {
+    w.a();
+    for (const auto& it : items) {
+        w.o().ks("label", it.label).ks("category", it.category).kn("bucket", static_cast<int>(it.bucket))
+            .kn("seconds", it.seconds).c();
+    }
+    w.ca();
+}
+
+int reclassify_locked() {
+    const auto rules = g_db.list_category_rules();
+    const int updated = g_db.reclassify_activity_events(rules);
+    if (auto* cur = g_tracker.current_event_mut(); cur && !cur->is_afk) {
+        const auto cls = ActivityTracker::classify(cur->app_exe, cur->window_title, cur->domain, cur->url, false, rules);
+        cur->category = cls.category;
+        cur->bucket = cls.bucket;
+    }
+    return updated;
+}
+
+void refresh_session_from_task_locked(const TaskBlock& t) {
+    auto& s = g_sched->session();
+    if (!s.active || s.task_id != t.id) return;
+    s.title = s.tiny_mode ? (t.title + " (5 min)") : t.title;
+    s.context_cluster = (!t.context_cluster.empty() && t.context_cluster != "general") ? t.context_cluster : t.title;
+    s.tiny_action = t.tiny_action;
+    s.launch_target = t.launch_target;
+    s.allowed_apps = t.allowed_apps;
+    s.strictness = t.strictness;
+    s.bucket = t.bucket;
+    s.pad = t.pad;
+    save_state_locked();
+}
+
+std::string timestamp_short() {
+    const std::time_t tt = std::time(nullptr);
+    std::tm tm_val{};
+    localtime_r(&tt, &tm_val);
+    char buf[32]{};
+    std::snprintf(buf, sizeof(buf), "%02d-%02d %02d:%02d", tm_val.tm_mon + 1, tm_val.tm_mday, tm_val.tm_hour, tm_val.tm_min);
+    return buf;
 }
 
 } // namespace
 
 extern "C" {
 
+// ---------------------------------------------------------------------------------------------
+// Setup and sound
+// ---------------------------------------------------------------------------------------------
+
 JNIEXPORT jboolean JNICALL
-Java_com_lucent_app_LucentCore_nativeInitDb(JNIEnv* env, jclass, jstring jpath) {
+Java_com_lucent_app_LucentCore_nInit(JNIEnv* env, jclass, jstring jdb, jstring jstate) {
     std::lock_guard<std::mutex> lock(g_mu);
-    const std::string path = from_jstring(env, jpath);
     if (g_db.is_open()) return JNI_TRUE;
-    const bool ok = g_db.open(path, /*seed_if_empty=*/false);
+    const bool ok = g_db.open(from_j(env, jdb), /*seed_if_empty=*/false);
     ensure_sched_locked();
+    g_state_path = from_j(env, jstate);
     if (ok) {
+        const int64_t now = now_epoch();
         g_cache.load_from_store(g_db);
         g_sched->set_reset_hour(g_db.load_settings().daily_reset_hour);
-        g_sched->sync_from_store(now_epoch());
+        g_sched->sync_from_store(now);
+        g_last_tick = now;
+        restore_state_locked(now);
     }
     return ok ? JNI_TRUE : JNI_FALSE;
 }
 
 JNIEXPORT jstring JNICALL
 Java_com_lucent_app_LucentCore_nativeRandomSeed(JNIEnv* env, jclass) {
-    return env->NewStringUTF(lucent::PadSynth::random_seed().c_str());
+    return to_j(env, PadSynth::random_seed());
 }
 
 JNIEXPORT jfloatArray JNICALL
 Java_com_lucent_app_LucentCore_nativeComputeMotifNorms(
-    JNIEnv* env, jclass,
-    jstring jseed, jint timbre, jfloat min_hz, jfloat max_hz,
+    JNIEnv* env, jclass, jstring jseed, jint timbre, jfloat min_hz, jfloat max_hz,
     jfloat step_sec, jint notes, jfloat attack, jfloat release, jfloat warmth_hz) {
-    auto cfg = make_pad_cfg(from_jstring(env, jseed), timbre, min_hz, max_hz, step_sec, notes, attack, release, warmth_hz);
-    auto motif = lucent::PadSynth::compute_motif(cfg);
+    const auto cfg = make_pad_cfg(from_j(env, jseed), timbre, min_hz, max_hz, step_sec, notes, attack, release, warmth_hz);
+    const auto motif = PadSynth::compute_motif(cfg);
     jfloatArray arr = env->NewFloatArray(static_cast<jsize>(motif.size()));
     std::vector<jfloat> norms(motif.size());
     for (size_t i = 0; i < motif.size(); ++i) norms[i] = motif[i].norm;
@@ -126,431 +559,1369 @@ Java_com_lucent_app_LucentCore_nativeComputeMotifNorms(
 
 JNIEXPORT jshortArray JNICALL
 Java_com_lucent_app_LucentCore_nativeSynthesizePadPcm16(
-    JNIEnv* env, jclass,
-    jstring jseed, jint timbre, jfloat min_hz, jfloat max_hz,
-    jfloat step_sec, jint notes, jfloat attack, jfloat release, jfloat warmth_hz,
-    jint sample_rate) {
-    auto cfg = make_pad_cfg(from_jstring(env, jseed), timbre, min_hz, max_hz, step_sec, notes, attack, release, warmth_hz);
-    auto pcm = lucent::PadSynth::synthesize_pcm16(cfg, sample_rate);
+    JNIEnv* env, jclass, jstring jseed, jint timbre, jfloat min_hz, jfloat max_hz,
+    jfloat step_sec, jint notes, jfloat attack, jfloat release, jfloat warmth_hz, jint sample_rate) {
+    const auto cfg = make_pad_cfg(from_j(env, jseed), timbre, min_hz, max_hz, step_sec, notes, attack, release, warmth_hz);
+    const auto pcm = PadSynth::synthesize_pcm16(cfg, sample_rate);
     jshortArray arr = env->NewShortArray(static_cast<jsize>(pcm.size()));
     env->SetShortArrayRegion(arr, 0, static_cast<jsize>(pcm.size()), reinterpret_cast<const jshort*>(pcm.data()));
     return arr;
 }
 
+// ---------------------------------------------------------------------------------------------
+// Settings
+// ---------------------------------------------------------------------------------------------
+
 JNIEXPORT jstring JNICALL
-Java_com_lucent_app_LucentCore_nativeListTasks(JNIEnv* env, jclass) {
+Java_com_lucent_app_LucentCore_nSettings(JNIEnv* env, jclass) {
     std::lock_guard<std::mutex> lock(g_mu);
-    std::ostringstream oss;
-    for (const auto& t : g_db.list_tasks()) {
-        oss << clean_field(t.id) << "|"
-            << clean_field(t.start_time) << "|"
-            << clean_field(t.end_time) << "|"
-            << t.duration_minutes << "|"
-            << clean_field(t.title) << "|"
-            << clean_field(t.tiny_action) << "|"
-            << clean_field(t.launch_target) << "|"
-            << static_cast<int>(t.strictness) << "|"
-            << static_cast<int>(t.bucket) << "|"
-            << clean_field(t.pad.seed) << "|"
-            << static_cast<int>(t.pad.timbre) << "|"
-            << (t.completed ? 1 : 0) << "|"
-            << (t.active ? 1 : 0) << "|"
-            << clean_field(t.status) << "\n";
-    }
-    return env->NewStringUTF(oss.str().c_str());
+    const auto s = g_db.load_settings();
+    JW w;
+    w.o().kb("sightline", s.sightline_enabled).kb("off_duty", s.off_duty).kb("tracking", s.activity_tracking_enabled)
+        .kb("enforcement", s.guard_enforcement_enabled).kn("reset_hour", s.daily_reset_hour)
+        .kn("goal_window", s.consistency_window_days).kn("goal_target", s.consistency_target_pct)
+        .kn("goal_baseline", s.daily_baseline_minutes).kb("fullscreen", s.fullscreen_breakthrough);
+    w.k("pad");
+    write_pad(w, s.default_pad);
+    w.c();
+    return to_j(env, w.str());
 }
 
-JNIEXPORT jboolean JNICALL
-Java_com_lucent_app_LucentCore_nativeUpsertTask(
-    JNIEnv* env, jclass,
-    jstring jid, jstring jstart, jint dur_min, jstring jtitle, jstring jtiny,
-    jstring jlaunch, jint strictness, jint bucket, jstring jseed, jint timbre) {
+JNIEXPORT void JNICALL
+Java_com_lucent_app_LucentCore_nSaveSettings(JNIEnv* env, jclass, jstring jjson) {
     std::lock_guard<std::mutex> lock(g_mu);
-    const std::string id = from_jstring(env, jid);
-    // Editing keeps what this screen does not show (repeat rule, date, one-day changes, allowed apps)
-    const auto existing = id.empty() ? std::nullopt : g_db.get_task(id);
-    lucent::TaskBlock t = existing.value_or(lucent::TaskBlock{});
-    t.id = id.empty() ? lucent::SqliteStore::generate_id("t") : id;
-    t.start_time = from_jstring(env, jstart);
-    if (!existing.has_value()) {
-        // A new block runs the next time its start comes round
-        const int64_t at = lucent::SchedulerEngine::next_epoch_for_hhmm(t.start_time, static_cast<int64_t>(std::time(nullptr)));
-        if (at > 0) t.start_date = lucent::day_key(lucent::local_day_of(at));
-    }
-    t.end_time = lucent::SchedulerEngine::compute_end_hhmm(t.start_time, dur_min);
-    t.duration_minutes = dur_min;
-    t.title = from_jstring(env, jtitle);
-    t.tiny_action = from_jstring(env, jtiny);
-    t.launch_target = from_jstring(env, jlaunch);
-    t.strictness = static_cast<lucent::Strictness>(strictness);
-    t.bucket = static_cast<lucent::LifeBucket>(bucket);
-    if (!existing.has_value()) t.pad = g_db.load_settings().default_pad;
-    t.pad.seed = from_jstring(env, jseed);
-    t.pad.timbre = static_cast<lucent::PadTimbre>(timbre % 4);
-    return g_db.upsert_task(t) ? JNI_TRUE : JNI_FALSE;
+    const std::string j = from_j(env, jjson);
+    auto s = g_db.load_settings();
+    s.sightline_enabled = jbool(j, "sightline", s.sightline_enabled);
+    s.off_duty = jbool(j, "off_duty", s.off_duty);
+    s.activity_tracking_enabled = jbool(j, "tracking", s.activity_tracking_enabled);
+    s.guard_enforcement_enabled = jbool(j, "enforcement", s.guard_enforcement_enabled);
+    s.fullscreen_breakthrough = jbool(j, "fullscreen", s.fullscreen_breakthrough);
+    s.consistency_window_days = static_cast<int>(std::clamp<int64_t>(jnum(j, "goal_window", s.consistency_window_days), 7, 30));
+    s.consistency_target_pct = static_cast<int>(std::clamp<int64_t>(jnum(j, "goal_target", s.consistency_target_pct), 0, 100));
+    s.daily_baseline_minutes = static_cast<int>(std::clamp<int64_t>(jnum(j, "goal_baseline", s.daily_baseline_minutes), 5, 120));
+    if (jhas(j, "pad")) s.default_pad = read_pad(jobj(j, "pad"), s.default_pad);
+    // Tracking off: the open interval ends now instead of stretching to the next sample
+    if (!s.activity_tracking_enabled) flush_locked(now_epoch(), true);
+    g_db.save_settings(s);
 }
 
-JNIEXPORT jboolean JNICALL
-Java_com_lucent_app_LucentCore_nativeDeleteTask(JNIEnv* env, jclass, jstring jid) {
+// ---------------------------------------------------------------------------------------------
+// Lists
+// ---------------------------------------------------------------------------------------------
+
+JNIEXPORT jstring JNICALL
+Java_com_lucent_app_LucentCore_nTasks(JNIEnv* env, jclass) {
     std::lock_guard<std::mutex> lock(g_mu);
-    return g_db.delete_task(from_jstring(env, jid)) ? JNI_TRUE : JNI_FALSE;
+    ensure_sched_locked();
+    const int64_t now = now_epoch();
+    const int64_t today = local_day_of(now);
+    const std::string logical = day_b(now);
+    JW w;
+    w.a();
+    for (const auto& t : g_db.list_tasks()) write_task(w, t, now, today, logical);
+    w.ca();
+    return to_j(env, w.str());
 }
 
-JNIEXPORT jboolean JNICALL
-Java_com_lucent_app_LucentCore_nativeCompleteTask(JNIEnv* env, jclass, jstring jid, jboolean completed) {
+JNIEXPORT jstring JNICALL
+Java_com_lucent_app_LucentCore_nTask(JNIEnv* env, jclass, jstring jid) {
     std::lock_guard<std::mutex> lock(g_mu);
-    return g_db.set_task_completed(from_jstring(env, jid), completed == JNI_TRUE) ? JNI_TRUE : JNI_FALSE;
+    ensure_sched_locked();
+    const auto t = g_db.get_task(from_j(env, jid));
+    if (!t) return to_j(env, "");
+    const int64_t now = now_epoch();
+    JW w;
+    write_task(w, *t, now, local_day_of(now), day_b(now));
+    return to_j(env, w.str());
 }
 
-JNIEXPORT jboolean JNICALL
-Java_com_lucent_app_LucentCore_nativeParkOpenWorkTasks(JNIEnv*, jclass) {
+// "Today, Fri 18 Dec", "Tomorrow, …", "Yesterday, …", else the short date.
+JNIEXPORT jstring JNICALL
+Java_com_lucent_app_LucentCore_nDayLabel(JNIEnv* env, jclass, jstring jday) {
+    int64_t day = 0;
+    const int64_t today = local_day_of(now_epoch());
+    if (!parse_day_key(from_j(env, jday), day)) day = today;
+    const int64_t d = day - today;
+    const char* rel = d == 0 ? "Today, " : (d == 1 ? "Tomorrow, " : (d == -1 ? "Yesterday, " : ""));
+    return to_j(env, rel + short_date(day, today));
+}
+
+// The block composer's live hints, as the desktop works them out: the rule in words or why it
+// cannot be saved, its next three days, what it overlaps, and the monthly options for its day.
+JNIEXPORT jstring JNICALL
+Java_com_lucent_app_LucentCore_nComposerHints(JNIEnv* env, jclass, jstring jjson) {
     std::lock_guard<std::mutex> lock(g_mu);
-    for (const auto& t : g_db.list_tasks()) {
-        if (!t.completed && t.bucket == lucent::LifeBucket::Work) {
-            g_db.set_task_status(t.id, "parked_tomorrow");
+    const std::string j = from_j(env, jjson);
+    const int64_t now = now_epoch();
+    const int64_t today = local_day_of(now);
+    int64_t first = today;
+    parse_day_key(jstr(j, "first_day"), first);
+    const RepeatRule r = read_rule(jobj(j, "rule"));
+    const int st = static_cast<int>(jnum(j, "start", -1));
+    const int du = static_cast<int>(jnum(j, "dur", -1));
+    const std::string editing = jstr(j, "editing_id");
+
+    TaskBlock preview{};
+    preview.id = editing;
+    preview.repeat = r;
+    preview.start_date = day_key(first);
+    preview.start_time = hhmm_of(std::max(0, st));
+    preview.duration_minutes = std::max(1, du);
+
+    JW w;
+    w.o();
+    std::string problem;
+    if (r.freq != RepeatFreq::None) {
+        problem = repeat_rule_problem(r, first);
+        if (!problem.empty()) {
+            w.ks("summary", problem).kb("rule_error", true);
+        } else {
+            w.ks("summary", repeat_rule_label(r, first, today) + ".").kb("rule_error", false);
+            std::string next;
+            int64_t d = std::max(first, today);
+            for (int k = 0; k < 3; ++k) {
+                d = next_series_day(preview, d);
+                if (d == kNoDay) break;
+                next += (k ? ", " : "") + short_date(d, today);
+                ++d;
+            }
+            w.ks("next", next.empty() ? std::string("This repeat has ended.") : "Next: " + next);
         }
     }
+    w.k("monthly").a();
+    for (int by = 0; by < 3; ++by) {
+        w.o().ks("label", monthly_by_label(static_cast<MonthlyBy>(by), first))
+            .kb("available", monthly_by_available(static_cast<MonthlyBy>(by), first)).c();
+    }
+    w.ca();
+
+    // Overlaps over the next 120 days, grouped by block
+    std::string overlap;
+    if (st >= 0 && du > 0 && problem.empty()) {
+        std::vector<int64_t> days;
+        if (r.freq == RepeatFreq::None) {
+            days.push_back(first);
+        } else {
+            const int64_t from = std::max(first, today);
+            int64_t d = from;
+            while (days.size() < 40) {
+                d = next_series_day(preview, d);
+                if (d == kNoDay || d > from + 120) break;
+                days.push_back(d);
+                ++d;
+            }
+        }
+        const auto tasks = g_db.list_tasks();
+        struct Hit { size_t task; std::vector<int64_t> days; Occurrence o; };
+        std::vector<Hit> hits;
+        const int en = st + du;
+        for (const int64_t d : days) {
+            for (size_t ti = 0; ti < tasks.size(); ++ti) {
+                if (!editing.empty() && tasks[ti].id == editing) continue;
+                for (const Occurrence& o : occurrences_on(tasks[ti], d, now)) {
+                    if (!(o.start_min < en && st < o.start_min + o.duration_min)) continue;
+                    auto h = std::find_if(hits.begin(), hits.end(), [&](const Hit& x) { return x.task == ti; });
+                    if (h == hits.end()) hits.push_back(Hit{ti, {d}, o});
+                    else if (h->days.back() != d) h->days.push_back(d);
+                }
+            }
+        }
+        const auto weekly = [](const RepeatRule& x) {
+            return x.freq != RepeatFreq::None && x.interval == 1 && (x.freq == RepeatFreq::Weekly || x.freq == RepeatFreq::Daily);
+        };
+        std::vector<std::string> parts;
+        for (const Hit& h : hits) {
+            const TaskBlock& other = tasks[h.task];
+            std::string when;
+            if (h.days.size() == 1) {
+                when = short_date(h.days.front(), today);
+            } else if (!weekly(r) || !weekly(other.repeat)) {
+                when = "from " + short_date(h.days.front(), today);
+            } else {
+                uint8_t m = 0;
+                for (const int64_t d : h.days) m = static_cast<uint8_t>(m | (1u << weekday_of(d)));
+                when = (m == 0x7Fu) ? "every day" : (m == 0x3Eu ? "weekdays" : weekday_list(m));
+            }
+            const int end_min = std::min(h.o.start_min + h.o.duration_min, 24 * 60);
+            parts.push_back(other.title + " (" + when + ", " + hhmm_of(h.o.start_min) + " \u2013 " + hhmm_of(end_min) + ")");
+        }
+        if (!parts.empty()) {
+            overlap = "Overlaps " + parts[0];
+            if (parts.size() > 1) overlap += " and " + parts[1];
+            if (parts.size() > 2) overlap += " and " + std::to_string(parts.size() - 2) + " more";
+            overlap += ".";
+        }
+    }
+    w.ks("overlap", overlap).ks("first_label", short_date(first, today));
+    int64_t until = 0;
+    w.ks("until_label", parse_day_key(r.until, until) ? short_date(until, today) : std::string());
+    w.kn("first_weekday", weekday_of(first));
+    w.c();
+    return to_j(env, w.str());
+}
+
+// The agenda of one calendar day: every block occurrence that runs on it, by start time.
+JNIEXPORT jstring JNICALL
+Java_com_lucent_app_LucentCore_nOccurrencesOn(JNIEnv* env, jclass, jstring jday) {
+    std::lock_guard<std::mutex> lock(g_mu);
     ensure_sched_locked();
-    g_sched->stop_active();
-    auto set = g_db.load_settings();
-    set.off_duty = true;
-    g_db.save_settings(set);
+    int64_t day = 0;
+    const int64_t now = now_epoch();
+    if (!parse_day_key(from_j(env, jday), day)) day = local_day_of(now);
+    const std::string key = day_key(day);
+    const auto done_set = g_db.list_task_completions(key, key);
+    struct Row { TaskBlock t; Occurrence o; };
+    std::vector<Row> rows;
+    for (const auto& t : g_db.list_tasks()) {
+        for (const auto& o : occurrences_on(t, day, now)) rows.push_back({t, o});
+    }
+    std::sort(rows.begin(), rows.end(), [](const Row& a, const Row& b) { return a.o.start_min < b.o.start_min; });
+    JW w;
+    w.a();
+    for (const auto& r : rows) {
+        const bool done = task_is_repeating(r.t)
+            ? (done_set.count(r.t.id + "|" + day_key(r.o.series_day)) > 0 || done_set.count(r.t.id + "|" + key) > 0)
+            : r.t.completed;
+        w.o().ks("task_id", r.t.id).ks("title", r.t.title).kn("start", r.o.start_min).kn("dur", r.o.duration_min)
+            .kb("moved", r.o.moved).ks("series_day", day_key(r.o.series_day)).ks("day", key)
+            .kn("bucket", static_cast<int>(r.t.bucket)).kn("strict", static_cast<int>(r.t.strictness))
+            .kb("repeating", task_is_repeating(r.t)).kb("done", done)
+            .kb("active", g_sched->is_session_task(r.t.id) && day == local_day_of(now)).c();
+    }
+    w.ca();
+    return to_j(env, w.str());
+}
+
+JNIEXPORT jstring JNICALL
+Java_com_lucent_app_LucentCore_nHabits(JNIEnv* env, jclass) {
+    std::lock_guard<std::mutex> lock(g_mu);
+    JW w;
+    w.a();
+    for (const auto& h : g_db.list_habits()) {
+        w.o().ks("id", h.id).ks("title", h.title).ks("tiny", h.tiny_action).ks("launch", h.launch_target)
+            .kn("trigger", static_cast<int>(h.trigger_type)).ks("spec", h.trigger_spec)
+            .kn("bucket", static_cast<int>(h.bucket)).kb("enabled", h.enabled);
+        w.k("pad");
+        write_pad(w, h.pad);
+        w.c();
+    }
+    w.ca();
+    return to_j(env, w.str());
+}
+
+JNIEXPORT jstring JNICALL
+Java_com_lucent_app_LucentCore_nShelves(JNIEnv* env, jclass) {
+    std::lock_guard<std::mutex> lock(g_mu);
+    JW w;
+    w.a();
+    for (const auto& s : g_db.list_shelf_items()) write_shelf(w, s);
+    w.ca();
+    return to_j(env, w.str());
+}
+
+JNIEXPORT jstring JNICALL
+Java_com_lucent_app_LucentCore_nServices(JNIEnv* env, jclass) {
+    std::lock_guard<std::mutex> lock(g_mu);
+    ensure_sched_locked();
+    const std::string day = day_b(now_epoch());
+    const auto services = g_db.list_service_groups();
+    const auto used = used_map_locked(services, day);
+    JW w;
+    w.a();
+    for (const auto& g : services) {
+        const auto it = used.find(g.id);
+        w.o().ks("id", g.id).ks("name", g.name).ks("links", g.links_summary).kn("limit_sec", g.daily_limit_sec)
+            .kn("checkin_sec", g.checkin_every_sec).kn("used_sec", it != used.end() ? it->second : 0)
+            .kb("exempt", g.exempt_when_on_task).c();
+    }
+    w.ca();
+    return to_j(env, w.str());
+}
+
+JNIEXPORT jstring JNICALL
+Java_com_lucent_app_LucentCore_nCategoryRules(JNIEnv* env, jclass) {
+    std::lock_guard<std::mutex> lock(g_mu);
+    JW w;
+    w.a();
+    for (const auto& r : g_db.list_category_rules()) {
+        w.o().ks("id", r.id).ks("pattern", r.pattern).ks("field", r.match_field).ks("category", r.category)
+            .kn("bucket", static_cast<int>(r.bucket)).kn("priority", r.priority).c();
+    }
+    w.ca();
+    return to_j(env, w.str());
+}
+
+JNIEXPORT jstring JNICALL
+Java_com_lucent_app_LucentCore_nExits(JNIEnv* env, jclass) {
+    std::lock_guard<std::mutex> lock(g_mu);
+    JW w;
+    w.a();
+    for (const auto& e : g_db.list_emergency_exits(20)) {
+        w.o().kn("id", e.id).ks("time", e.timestamp).ks("title", e.task_title).ks("reason", e.justification)
+            .kb("repeat", e.escalated).ks("reflection", e.reflection).c();
+    }
+    w.ca();
+    return to_j(env, w.str());
+}
+
+JNIEXPORT jstring JNICALL
+Java_com_lucent_app_LucentCore_nGuardStatus(JNIEnv* env, jclass) {
+    std::lock_guard<std::mutex> lock(g_mu);
+    const int64_t now = now_epoch();
+    JW w;
+    w.o().kn("cache_size", static_cast<int64_t>(g_cache.size())).kn("hit_rate", g_cache.hit_rate_percent())
+        .kn("utility_left", std::max<int64_t>(0, g_utility_until - now))
+        .ks("app", g_last_fg.app).ks("label", g_last_fg.label).ks("domain", g_last_fg.domain)
+        .ks("source", g_last_fg.source).ks("reason", g_last_fg.reason).kb("blocked", g_last_fg.blocked)
+        .kn("age", g_last_fg.at > 0 ? now - g_last_fg.at : -1).c();
+    return to_j(env, w.str());
+}
+
+// ---------------------------------------------------------------------------------------------
+// Blocks, habits, shelves, limits, categories — saves and deletes (one Undo slot, like desktop)
+// ---------------------------------------------------------------------------------------------
+
+JNIEXPORT jstring JNICALL
+Java_com_lucent_app_LucentCore_nSaveTask(JNIEnv* env, jclass, jstring jjson) {
+    std::lock_guard<std::mutex> lock(g_mu);
+    ensure_sched_locked();
+    const std::string j = from_j(env, jjson);
+    const std::string id = jstr(j, "id");
+    TaskBlock t{};
+    bool existed = false;
+    if (!id.empty()) {
+        if (auto ex = g_db.get_task(id)) { t = *ex; existed = true; }
+        else t.id = id;
+    } else {
+        t.id = SqliteStore::generate_id("t");
+        t.pad = g_db.load_settings().default_pad;
+        t.pad.seed = PadSynth::random_seed();
+    }
+    const TaskBlock before = t;
+    t.title = text::trim_ascii(jstr(j, "title", t.title));
+    t.start_time = jstr(j, "start_time", t.start_time);
+    t.duration_minutes = static_cast<int>(std::clamp<int64_t>(jnum(j, "dur", t.duration_minutes), 5, 480));
+    t.end_time = SchedulerEngine::compute_end_hhmm(t.start_time, t.duration_minutes);
+    t.repeat = read_rule(jobj(j, "repeat"));
+    t.scheduled_epoch_s = 0;
+    const std::string date = jstr(j, "start_date");
+    if (task_is_repeating(t)) {
+        t.completed = false;
+        t.start_date = date;
+        // Days changed on their own stay while their day still belongs to the rule
+        std::vector<TaskException> keep;
+        for (const auto& x : before.exceptions) {
+            int64_t sd = 0;
+            if (parse_day_key(x.series_day, sd) && series_has_day(t, sd)) keep.push_back(x);
+        }
+        t.exceptions = std::move(keep);
+    } else {
+        t.start_date = date;
+        t.exceptions.clear();
+        // Rescheduling a finished one-off block makes it due again
+        if (existed && (t.start_date != before.start_date || t.start_time != before.start_time)) t.completed = false;
+    }
+    t.bucket = static_cast<LifeBucket>(std::clamp<int64_t>(jnum(j, "bucket", static_cast<int>(t.bucket)), 0, 2));
+    t.strictness = static_cast<Strictness>(std::clamp<int64_t>(jnum(j, "strict", static_cast<int>(t.strictness)), 1, 3));
+    t.tiny_action = jstr(j, "tiny", t.tiny_action);
+    t.launch_target = jstr(j, "launch", t.launch_target);
+    t.allowed_apps = jstr(j, "allowed", t.allowed_apps);
+    if (jhas(j, "pad")) t.pad = read_pad(jobj(j, "pad"), t.pad);
+    g_db.upsert_task(t);
+    refresh_session_from_task_locked(t);
+    return to_j(env, t.id);
+}
+
+JNIEXPORT void JNICALL
+Java_com_lucent_app_LucentCore_nDeleteTask(JNIEnv* env, jclass, jstring jid) {
+    std::lock_guard<std::mutex> lock(g_mu);
+    ensure_sched_locked();
+    const auto t = g_db.get_task(from_j(env, jid));
+    if (!t) return;
+    if (g_sched->is_session_task(t->id)) {
+        g_sched->stop_active(now_epoch(), true);
+        save_state_locked();
+    }
+    g_db.delete_task(t->id);
+    g_undo = [copy = *t]() { g_db.upsert_task(copy); };
+}
+
+// One day of a repeating block removed; the rest of the series stays.
+JNIEXPORT void JNICALL
+Java_com_lucent_app_LucentCore_nSkipTaskDay(JNIEnv* env, jclass, jstring jid, jstring jday) {
+    std::lock_guard<std::mutex> lock(g_mu);
+    const auto t = g_db.get_task(from_j(env, jid));
+    if (!t) return;
+    const std::string series = from_j(env, jday);
+    TaskBlock after = *t;
+    std::erase_if(after.exceptions, [&](const TaskException& x) { return x.series_day == series; });
+    TaskException skip{};
+    skip.series_day = series;
+    skip.skipped = true;
+    after.exceptions.push_back(skip);
+    g_db.upsert_task(after);
+    g_undo = [copy = *t]() { g_db.upsert_task(copy); };
+}
+
+// One day of a block at another time or date (the desktop's drag with "Only This Day"). Moving
+// it back to its usual slot drops the change. Returns the status line for the Undo toast.
+JNIEXPORT jstring JNICALL
+Java_com_lucent_app_LucentCore_nMoveTaskDay(JNIEnv* env, jclass, jstring jid, jstring jseries, jstring jday, jint start, jint dur) {
+    std::lock_guard<std::mutex> lock(g_mu);
+    const auto t = g_db.get_task(from_j(env, jid));
+    if (!t) return to_j(env, "");
+    const std::string series = from_j(env, jseries);
+    const std::string day = from_j(env, jday);
+    int64_t series_d = 0, day_d = 0;
+    if (!parse_day_key(series, series_d) || !parse_day_key(day, day_d)) return to_j(env, "");
+    const int64_t today = local_day_of(now_epoch());
+    const int st = std::clamp<int>(start, 0, 24 * 60 - 1);
+    const int du = std::clamp<int>(dur, 5, 480);
+    TaskBlock after = *t;
+    std::erase_if(after.exceptions, [&](const TaskException& x) { return x.series_day == series; });
+    const int usual = std::max(0, minute_of_day(t->start_time));
+    std::string msg;
+    if (day_d == series_d && st == usual && du == t->duration_minutes) {
+        msg = t->title + " is back to its usual time on " + short_date(series_d, today);
+    } else {
+        TaskException mv{};
+        mv.series_day = series;
+        mv.day = day;
+        mv.start_time = hhmm_of(st);
+        mv.duration_minutes = du;
+        after.exceptions.push_back(mv);
+        msg = t->title + " moved to " + short_date(day_d, today) + ", " + hhmm_of(st);
+    }
+    // A one-off block moves as a whole: its date and time are the block
+    if (t->repeat.freq == RepeatFreq::None) {
+        after.exceptions.clear();
+        after.start_date = day;
+        after.start_time = hhmm_of(st);
+        after.duration_minutes = du;
+        after.end_time = SchedulerEngine::compute_end_hhmm(after.start_time, du);
+        after.completed = false;
+        msg = t->title + " moved to " + short_date(day_d, today) + ", " + hhmm_of(st);
+    }
+    g_db.upsert_task(after);
+    g_undo = [copy = *t]() { g_db.upsert_task(copy); };
+    if (g_sched && g_sched->is_session_task(after.id)) save_state_locked();
+    return to_j(env, msg);
+}
+
+JNIEXPORT jboolean JNICALL
+Java_com_lucent_app_LucentCore_nUndo(JNIEnv*, jclass) {
+    std::lock_guard<std::mutex> lock(g_mu);
+    if (!g_undo) return JNI_FALSE;
+    const auto restore = std::move(g_undo);
+    g_undo = nullptr;
+    restore();
     return JNI_TRUE;
 }
 
 JNIEXPORT jstring JNICALL
-Java_com_lucent_app_LucentCore_nativeListShelves(JNIEnv* env, jclass) {
+Java_com_lucent_app_LucentCore_nSaveHabit(JNIEnv* env, jclass, jstring jjson) {
     std::lock_guard<std::mutex> lock(g_mu);
-    std::ostringstream oss;
-    for (const auto& s : g_db.list_shelf_items()) {
-        oss << clean_field(s.id) << "|"
-            << static_cast<int>(s.kind) << "|"
-            << clean_field(s.title) << "|"
-            << s.est_minutes << "|"
-            << clean_field(s.energy_level) << "|"
-            << clean_field(s.progress_cursor) << "|"
-            << clean_field(s.launch_target) << "|"
-            << clean_field(s.tiny_action) << "\n";
+    const std::string j = from_j(env, jjson);
+    const std::string id = jstr(j, "id");
+    HabitTrigger h{};
+    if (!id.empty()) {
+        for (const auto& ex : g_db.list_habits()) if (ex.id == id) { h = ex; break; }
+        if (h.id.empty()) h.id = id;
+    } else {
+        h.id = SqliteStore::generate_id("h");
+        h.pad = g_db.load_settings().default_pad;
+        h.pad.seed = PadSynth::random_seed();
     }
-    return env->NewStringUTF(oss.str().c_str());
+    h.title = text::trim_ascii(jstr(j, "title", h.title));
+    h.tiny_action = jstr(j, "tiny", h.tiny_action);
+    h.launch_target = jstr(j, "launch", h.launch_target);
+    h.trigger_type = static_cast<TriggerType>(std::clamp<int64_t>(jnum(j, "trigger", static_cast<int>(h.trigger_type)), 0, 5));
+    h.trigger_spec = trigger_type_label(h.trigger_type);
+    h.strictness = Strictness::L1_Gentle;
+    h.bucket = static_cast<LifeBucket>(std::clamp<int64_t>(jnum(j, "bucket", static_cast<int>(h.bucket)), 0, 2));
+    h.duration_minutes = 5;
+    if (jhas(j, "pad")) h.pad = read_pad(jobj(j, "pad"), h.pad);
+    g_db.upsert_habit(h);
+    return to_j(env, h.id);
 }
 
-JNIEXPORT jboolean JNICALL
-Java_com_lucent_app_LucentCore_nativeUpsertShelf(
-    JNIEnv* env, jclass,
-    jstring jid, jint kind, jstring jtitle, jint est_min, jstring jenergy,
-    jstring jprogress, jstring jlaunch, jstring jtiny) {
+JNIEXPORT void JNICALL
+Java_com_lucent_app_LucentCore_nDeleteHabit(JNIEnv* env, jclass, jstring jid) {
     std::lock_guard<std::mutex> lock(g_mu);
-    lucent::ShelfItem s{};
-    s.id = from_jstring(env, jid);
-    if (s.id.empty()) s.id = lucent::SqliteStore::generate_id("s");
-    s.kind = static_cast<lucent::ShelfKind>(kind);
-    s.title = from_jstring(env, jtitle);
-    s.est_minutes = est_min;
-    s.energy_level = from_jstring(env, jenergy);
-    s.progress_cursor = from_jstring(env, jprogress);
-    s.launch_target = from_jstring(env, jlaunch);
-    s.tiny_action = from_jstring(env, jtiny);
-    return g_db.upsert_shelf_item(s) ? JNI_TRUE : JNI_FALSE;
-}
-
-JNIEXPORT jboolean JNICALL
-Java_com_lucent_app_LucentCore_nativeDeleteShelf(JNIEnv* env, jclass, jstring jid) {
-    std::lock_guard<std::mutex> lock(g_mu);
-    return g_db.delete_shelf_item(from_jstring(env, jid)) ? JNI_TRUE : JNI_FALSE;
-}
-
-JNIEXPORT jstring JNICALL
-Java_com_lucent_app_LucentCore_nativeAdvanceShelf(JNIEnv* env, jclass, jstring jid) {
-    std::lock_guard<std::mutex> lock(g_mu);
-    return env->NewStringUTF(g_db.advance_shelf_progress(from_jstring(env, jid)).c_str());
-}
-
-JNIEXPORT jstring JNICALL
-Java_com_lucent_app_LucentCore_nativeListHabits(JNIEnv* env, jclass) {
-    std::lock_guard<std::mutex> lock(g_mu);
-    std::ostringstream oss;
+    const std::string id = from_j(env, jid);
     for (const auto& h : g_db.list_habits()) {
-        oss << clean_field(h.id) << "|"
-            << clean_field(h.title) << "|"
-            << clean_field(h.tiny_action) << "|"
-            << clean_field(h.launch_target) << "|"
-            << static_cast<int>(h.trigger_type) << "|"
-            << clean_field(h.trigger_spec) << "|"
-            << clean_field(h.pad.seed) << "|"
-            << static_cast<int>(h.pad.timbre) << "\n";
+        if (h.id != id) continue;
+        g_db.delete_habit(id);
+        g_undo = [copy = h]() { g_db.upsert_habit(copy); };
+        return;
     }
-    return env->NewStringUTF(oss.str().c_str());
+}
+
+JNIEXPORT void JNICALL
+Java_com_lucent_app_LucentCore_nSetHabitEnabled(JNIEnv* env, jclass, jstring jid, jboolean enabled) {
+    std::lock_guard<std::mutex> lock(g_mu);
+    const std::string id = from_j(env, jid);
+    for (auto h : g_db.list_habits()) {
+        if (h.id != id) continue;
+        h.enabled = (enabled == JNI_TRUE);
+        g_db.upsert_habit(h);
+        return;
+    }
 }
 
 JNIEXPORT jstring JNICALL
-Java_com_lucent_app_LucentCore_nativeNextAlarm(JNIEnv* env, jclass) {
+Java_com_lucent_app_LucentCore_nSaveShelf(JNIEnv* env, jclass, jstring jjson) {
     std::lock_guard<std::mutex> lock(g_mu);
-    ensure_sched_locked();
-    const auto nxt = g_sched->next_scheduled_reminder(now_epoch());
-    if (!nxt.has_value()) return env->NewStringUTF("");
-    return env->NewStringUTF(serialize_reminder(*nxt).c_str());
+    const std::string j = from_j(env, jjson);
+    const std::string id = jstr(j, "id");
+    const int kind = static_cast<int>(std::clamp<int64_t>(jnum(j, "kind", 0), 0, 3));
+    ShelfItem s{};
+    if (!id.empty()) {
+        for (const auto& ex : g_db.list_shelf_items()) if (ex.id == id) { s = ex; break; }
+        if (s.id.empty()) s.id = id;
+    } else {
+        s.id = SqliteStore::generate_id("s");
+        s.est_minutes = (kind == 1) ? 24 : 25;
+        s.energy_level = (kind == 1) ? "Low" : "Med";
+    }
+    s.kind = static_cast<ShelfKind>(kind);
+    s.title = text::trim_ascii(jstr(j, "title", s.title));
+    s.progress_cursor = jstr(j, "progress", s.progress_cursor);
+    const std::string tiny = jstr(j, "tiny");
+    s.tiny_action = tiny.empty() ? "Start for 5 minutes" : tiny;
+    s.launch_target = jstr(j, "launch", s.launch_target);
+    g_db.upsert_shelf_item(s);
+    return to_j(env, s.id);
+}
+
+JNIEXPORT void JNICALL
+Java_com_lucent_app_LucentCore_nDeleteShelf(JNIEnv* env, jclass, jstring jid) {
+    std::lock_guard<std::mutex> lock(g_mu);
+    const std::string id = from_j(env, jid);
+    for (const auto& s : g_db.list_shelf_items()) {
+        if (s.id != id) continue;
+        g_db.delete_shelf_item(id);
+        g_undo = [copy = s]() { g_db.upsert_shelf_item(copy); };
+        return;
+    }
 }
 
 JNIEXPORT jstring JNICALL
-Java_com_lucent_app_LucentCore_nativeFireAnchor(JNIEnv* env, jclass, jint trigger_type, jboolean ignore_cooldown) {
+Java_com_lucent_app_LucentCore_nAdvanceShelf(JNIEnv* env, jclass, jstring jid) {
     std::lock_guard<std::mutex> lock(g_mu);
     ensure_sched_locked();
-    auto evs = g_sched->fire_anchor_event(
-        static_cast<lucent::TriggerType>(trigger_type), now_epoch(), ignore_cooldown == JNI_TRUE);
-    if (evs.empty()) return env->NewStringUTF("");
-    return env->NewStringUTF(serialize_reminder(evs.front()).c_str());
+    const std::string id = from_j(env, jid);
+    const std::string cursor = g_db.advance_shelf_progress(id);
+    std::string title;
+    for (const auto& s : g_db.list_shelf_items()) if (s.id == id) { title = s.title; break; }
+    const int64_t now = now_epoch();
+    MilestoneEvent m{};
+    m.day_bucket = day_b(now);
+    m.epoch_s = now;
+    m.kind = "shelf_progress";
+    m.title = title;
+    m.detail = cursor;
+    g_db.add_milestone_event(m);
+    return to_j(env, cursor);
+}
+
+JNIEXPORT jstring JNICALL
+Java_com_lucent_app_LucentCore_nSaveService(JNIEnv* env, jclass, jstring jjson) {
+    std::lock_guard<std::mutex> lock(g_mu);
+    const std::string j = from_j(env, jjson);
+    const std::string id = jstr(j, "id");
+    ServiceGroup g{};
+    if (!id.empty()) {
+        for (const auto& ex : g_db.list_service_groups()) if (ex.id == id) { g = ex; break; }
+        if (g.id.empty()) g.id = id;
+    } else {
+        g.id = SqliteStore::generate_id("svc");
+        g.reset_hour_local = g_db.load_settings().daily_reset_hour;
+    }
+    g.name = text::trim_ascii(jstr(j, "name", g.name));
+    g.links_summary = text::trim_ascii(jstr(j, "links", g.links_summary));
+    if (g.links_summary.empty()) g.links_summary = g.name;
+    g.daily_limit_sec = static_cast<int>(std::clamp<int64_t>(jnum(j, "limit_min", g.daily_limit_sec / 60), 0, 600)) * 60;
+    g.checkin_every_sec = static_cast<int>(std::max<int64_t>(0, jnum(j, "checkin_min", g.checkin_every_sec / 60))) * 60;
+    g_db.upsert_service_group(g);
+    return to_j(env, g.id);
+}
+
+JNIEXPORT void JNICALL
+Java_com_lucent_app_LucentCore_nDeleteService(JNIEnv* env, jclass, jstring jid) {
+    std::lock_guard<std::mutex> lock(g_mu);
+    const std::string id = from_j(env, jid);
+    for (const auto& g : g_db.list_service_groups()) {
+        if (g.id != id) continue;
+        g_db.delete_service_group(id);
+        g_undo = [copy = g]() { g_db.upsert_service_group(copy); };
+        return;
+    }
+}
+
+JNIEXPORT jint JNICALL
+Java_com_lucent_app_LucentCore_nSaveCategoryRule(JNIEnv* env, jclass, jstring jjson) {
+    std::lock_guard<std::mutex> lock(g_mu);
+    const std::string j = from_j(env, jjson);
+    CategoryRule r{};
+    r.id = jstr(j, "id");
+    if (r.id.empty()) r.id = SqliteStore::generate_id("cr");
+    r.pattern = text::trim_ascii(jstr(j, "pattern"));
+    static constexpr const char* kFields[4] = {"any", "exe", "domain", "title"};
+    r.match_field = kFields[std::clamp<int64_t>(jnum(j, "field", 0), 0, 3)];
+    r.category = text::trim_ascii(jstr(j, "category"));
+    const int64_t bucket = jnum(j, "bucket", 0);
+    if (bucket == 3) {
+        r.bucket = LifeBucket::Fun;
+        if (r.category.empty()) r.category = "Mindless Drift";
+    } else {
+        r.bucket = static_cast<LifeBucket>(std::clamp<int64_t>(bucket, 0, 2));
+    }
+    r.priority = 50;
+    g_db.upsert_category_rule(r);
+    return reclassify_locked();
+}
+
+JNIEXPORT jint JNICALL
+Java_com_lucent_app_LucentCore_nDeleteCategoryRule(JNIEnv* env, jclass, jstring jid) {
+    std::lock_guard<std::mutex> lock(g_mu);
+    const std::string id = from_j(env, jid);
+    for (const auto& r : g_db.list_category_rules()) {
+        if (r.id != id) continue;
+        g_db.delete_category_rule(id);
+        g_undo = [copy = r]() { g_db.upsert_category_rule(copy); reclassify_locked(); };
+        return reclassify_locked();
+    }
+    return 0;
+}
+
+JNIEXPORT void JNICALL
+Java_com_lucent_app_LucentCore_nClearAllData(JNIEnv*, jclass) {
+    std::lock_guard<std::mutex> lock(g_mu);
+    ensure_sched_locked();
+    const int64_t now = now_epoch();
+    g_tracker.finalize_current(now);
+    g_guard.finalize_open_span(now);
+    g_db.clear_all_user_data();
+    g_cache.clear();
+    g_sched->stop_active(now, /*log_partial=*/false);
+    auto s = g_db.load_settings();
+    s.off_duty = false;
+    g_db.save_settings(s);
+    g_undo = nullptr;
+    g_offline_blocked.clear();
+    g_ai_inflight.clear();
+    g_utility_until = 0;
+    g_last_fg = LastForeground{};
+    save_state_locked();
+}
+
+// ---------------------------------------------------------------------------------------------
+// The focus session
+// ---------------------------------------------------------------------------------------------
+
+JNIEXPORT jstring JNICALL
+Java_com_lucent_app_LucentCore_nSession(JNIEnv* env, jclass) {
+    std::lock_guard<std::mutex> lock(g_mu);
+    ensure_sched_locked();
+    wall_tick_locked(now_epoch());
+    JW w;
+    write_session(w, g_sched->session());
+    return to_j(env, w.str());
+}
+
+// Advances the session by the wall-clock time since the last tick and returns any reminders
+// that came due, so the open app and the alarm receiver never both show the same one.
+JNIEXPORT jstring JNICALL
+Java_com_lucent_app_LucentCore_nTick(JNIEnv* env, jclass) {
+    std::lock_guard<std::mutex> lock(g_mu);
+    ensure_sched_locked();
+    const auto r = wall_tick_locked(now_epoch());
+    JW w;
+    w.o().kb("soft_ended", r.soft_block_ended).k("reminders").raw(reminders_json(r.fired_reminders)).c();
+    return to_j(env, w.str());
 }
 
 JNIEXPORT jboolean JNICALL
-Java_com_lucent_app_LucentCore_nativeStartTask(JNIEnv* env, jclass, jstring jid, jboolean tiny_5m) {
+Java_com_lucent_app_LucentCore_nStartTask(JNIEnv* env, jclass, jstring jid, jboolean tiny) {
     std::lock_guard<std::mutex> lock(g_mu);
     ensure_sched_locked();
-    const bool ok = g_sched->start_task(from_jstring(env, jid), tiny_5m == JNI_TRUE, now_epoch());
+    const int64_t now = now_epoch();
+    wall_tick_locked(now);
+    const bool ok = g_sched->start_task(from_j(env, jid), tiny == JNI_TRUE, now);
     if (ok) {
-        auto set = g_db.load_settings();
-        set.off_duty = false;
-        g_db.save_settings(set);
+        auto s = g_db.load_settings();
+        s.off_duty = false;
+        g_db.save_settings(s);
+        save_state_locked();
     }
     return ok ? JNI_TRUE : JNI_FALSE;
 }
 
 JNIEXPORT void JNICALL
-Java_com_lucent_app_LucentCore_nativeStartAdHoc(
-    JNIEnv* env, jclass, jstring jtitle, jstring jtiny, jstring jlaunch, jint bucket, jint dur_min, jboolean tiny_5m) {
+Java_com_lucent_app_LucentCore_nStartAdHoc(JNIEnv* env, jclass, jstring jjson) {
     std::lock_guard<std::mutex> lock(g_mu);
     ensure_sched_locked();
+    const std::string j = from_j(env, jjson);
+    const int64_t now = now_epoch();
+    wall_tick_locked(now);
     auto set = g_db.load_settings();
-    g_sched->start_ad_hoc(
-        from_jstring(env, jtitle), from_jstring(env, jtiny), from_jstring(env, jlaunch),
-        static_cast<lucent::LifeBucket>(bucket), lucent::Strictness::L1_Gentle,
-        dur_min, set.default_pad, tiny_5m == JNI_TRUE, now_epoch());
-}
-
-JNIEXPORT jboolean JNICALL
-Java_com_lucent_app_LucentCore_nativeTickSession(JNIEnv*, jclass, jint dt_sec) {
-    std::lock_guard<std::mutex> lock(g_mu);
-    ensure_sched_locked();
-    auto res = g_sched->tick(dt_sec, now_epoch());
-    return res.soft_block_ended ? JNI_TRUE : JNI_FALSE;
+    const PadConfig pad = jhas(j, "pad") ? read_pad(jobj(j, "pad"), set.default_pad) : set.default_pad;
+    g_sched->start_ad_hoc(jstr(j, "title"), jstr(j, "tiny"), jstr(j, "launch"),
+                          static_cast<LifeBucket>(std::clamp<int64_t>(jnum(j, "bucket", 0), 0, 3)),
+                          static_cast<Strictness>(std::clamp<int64_t>(jnum(j, "strict", 1), 1, 4)),
+                          static_cast<int>(std::clamp<int64_t>(jnum(j, "dur", 25), 1, 480)), pad,
+                          jbool(j, "tiny5", false), now, jstr(j, "source", "ad_hoc"), jstr(j, "anchor"));
+    set.off_duty = false;
+    g_db.save_settings(set);
+    save_state_locked();
 }
 
 JNIEXPORT void JNICALL
-Java_com_lucent_app_LucentCore_nativeExtendSession(JNIEnv*, jclass, jint mins) {
+Java_com_lucent_app_LucentCore_nTogglePause(JNIEnv*, jclass) {
     std::lock_guard<std::mutex> lock(g_mu);
     ensure_sched_locked();
-    g_sched->extend_minutes(mins);
-}
-
-JNIEXPORT void JNICALL
-Java_com_lucent_app_LucentCore_nativeTogglePause(JNIEnv*, jclass) {
-    std::lock_guard<std::mutex> lock(g_mu);
-    ensure_sched_locked();
+    wall_tick_locked(now_epoch());
     if (g_sched->session().running) g_sched->pause();
     else g_sched->resume();
+    save_state_locked();
 }
 
 JNIEXPORT void JNICALL
-Java_com_lucent_app_LucentCore_nativeCompleteActive(JNIEnv*, jclass) {
+Java_com_lucent_app_LucentCore_nPause(JNIEnv*, jclass) {
     std::lock_guard<std::mutex> lock(g_mu);
     ensure_sched_locked();
-    g_sched->complete_active();
-}
-
-JNIEXPORT jstring JNICALL
-Java_com_lucent_app_LucentCore_nativeGetSession(JNIEnv* env, jclass) {
-    std::lock_guard<std::mutex> lock(g_mu);
-    ensure_sched_locked();
-    const auto& s = g_sched->session();
-    std::ostringstream oss;
-    oss << (s.active ? 1 : 0) << "|"
-        << (s.running ? 1 : 0) << "|"
-        << (s.tiny_mode ? 1 : 0) << "|"
-        << (s.soft_ended ? 1 : 0) << "|"
-        << clean_field(s.task_id) << "|"
-        << clean_field(s.title) << "|"
-        << clean_field(s.tiny_action) << "|"
-        << clean_field(s.launch_target) << "|"
-        << static_cast<int>(s.bucket) << "|"
-        << static_cast<int>(s.strictness) << "|"
-        << s.remaining_seconds << "|"
-        << s.total_seconds;
-    return env->NewStringUTF(oss.str().c_str());
-}
-
-JNIEXPORT jstring JNICALL
-Java_com_lucent_app_LucentCore_nativeBuildSightlineCue(JNIEnv* env, jclass) {
-    std::lock_guard<std::mutex> lock(g_mu);
-    ensure_sched_locked();
-    const auto set = g_db.load_settings();
-    return env->NewStringUTF(g_sched->build_sightline_cue(now_epoch(), set.off_duty).c_str());
-}
-
-JNIEXPORT jstring JNICALL
-Java_com_lucent_app_LucentCore_nativeLoadSettings(JNIEnv* env, jclass) {
-    std::lock_guard<std::mutex> lock(g_mu);
-    const auto s = g_db.load_settings();
-    std::ostringstream oss;
-    oss << (s.testing_mode ? 1 : 0) << "|"
-        << (s.sightline_enabled ? 1 : 0) << "|"
-        << (s.off_duty ? 1 : 0) << "|"
-        << clean_field(s.default_pad.seed) << "|"
-        << static_cast<int>(s.default_pad.timbre) << "|"
-        << s.default_pad.min_hz << "|"
-        << s.default_pad.max_hz << "|"
-        << s.default_pad.step_sec << "|"
-        << s.default_pad.note_count << "|"
-        << s.default_pad.attack_sec << "|"
-        << s.default_pad.release_sec << "|"
-        << s.default_pad.warmth_hz;
-    return env->NewStringUTF(oss.str().c_str());
+    wall_tick_locked(now_epoch());
+    g_sched->pause();
+    save_state_locked();
 }
 
 JNIEXPORT void JNICALL
-Java_com_lucent_app_LucentCore_nativeSaveSettings(
-    JNIEnv* env, jclass,
-    jboolean testing_mode, jboolean sightline, jboolean off_duty,
-    jstring jseed, jint timbre, jfloat min_hz, jfloat max_hz, jfloat step_sec,
-    jint notes, jfloat attack, jfloat release, jfloat warmth_hz) {
+Java_com_lucent_app_LucentCore_nExtend(JNIEnv*, jclass, jint mins) {
     std::lock_guard<std::mutex> lock(g_mu);
+    ensure_sched_locked();
+    wall_tick_locked(now_epoch());
+    g_sched->extend_minutes(mins);
+    save_state_locked();
+}
+
+// Adjust Block: the rest of the block becomes a short step; time already spent still counts.
+JNIEXPORT void JNICALL
+Java_com_lucent_app_LucentCore_nShrink(JNIEnv*, jclass, jint secs) {
+    std::lock_guard<std::mutex> lock(g_mu);
+    ensure_sched_locked();
+    wall_tick_locked(now_epoch());
+    auto& s = g_sched->session();
+    if (!s.active) return;
+    s.remaining_seconds = secs;
+    s.total_seconds = secs;
+    s.soft_ended = false;
+    s.running = true;
+    save_state_locked();
+}
+
+// Completes the block and returns the After Block habits it triggers.
+JNIEXPORT jstring JNICALL
+Java_com_lucent_app_LucentCore_nComplete(JNIEnv* env, jclass) {
+    std::lock_guard<std::mutex> lock(g_mu);
+    ensure_sched_locked();
+    const int64_t now = now_epoch();
+    wall_tick_locked(now);
+    g_sched->complete_active(now);
+    save_state_locked();
+    return to_j(env, reminders_json(g_sched->fire_anchor_event(TriggerType::AfterBlock, now)));
+}
+
+JNIEXPORT void JNICALL
+Java_com_lucent_app_LucentCore_nStop(JNIEnv*, jclass, jboolean log_partial) {
+    std::lock_guard<std::mutex> lock(g_mu);
+    ensure_sched_locked();
+    const int64_t now = now_epoch();
+    wall_tick_locked(now);
+    g_sched->stop_active(now, log_partial == JNI_TRUE);
+    save_state_locked();
+}
+
+JNIEXPORT jint JNICALL
+Java_com_lucent_app_LucentCore_nParkCount(JNIEnv*, jclass) {
+    std::lock_guard<std::mutex> lock(g_mu);
+    int n = 0;
+    for (const auto& t : g_db.list_tasks()) if (!t.completed && t.bucket == LifeBucket::Work) ++n;
+    return n;
+}
+
+// Park & Close: unfinished work waits for tomorrow, the block stops, Off-Duty begins.
+JNIEXPORT void JNICALL
+Java_com_lucent_app_LucentCore_nPark(JNIEnv*, jclass) {
+    std::lock_guard<std::mutex> lock(g_mu);
+    ensure_sched_locked();
+    const int64_t now = now_epoch();
+    wall_tick_locked(now);
+    for (const auto& t : g_db.list_tasks()) {
+        if (!t.completed && t.bucket == LifeBucket::Work) g_db.set_task_status(t.id, "parked_tomorrow");
+    }
+    g_sched->stop_active(now, /*log_partial=*/true);
     auto s = g_db.load_settings();
-    s.testing_mode = (testing_mode == JNI_TRUE);
-    s.sightline_enabled = (sightline == JNI_TRUE);
-    s.off_duty = (off_duty == JNI_TRUE);
-    s.default_pad = make_pad_cfg(from_jstring(env, jseed), timbre, min_hz, max_hz, step_sec, notes, attack, release, warmth_hz);
-    g_db.save_settings(s);
-}
-
-JNIEXPORT jstring JNICALL
-Java_com_lucent_app_LucentCore_nativeListServiceGroups(JNIEnv* env, jclass) {
-    std::lock_guard<std::mutex> lock(g_mu);
-    const auto set = g_db.load_settings();
-    const std::string day_b = lucent::SqliteStore::compute_day_bucket(now_epoch(), set.daily_reset_hour);
-    std::ostringstream oss;
-    for (const auto& g : g_db.list_service_groups()) {
-        const int used_min = static_cast<int>(g_db.compute_used_seconds(g.id, day_b) / 60);
-        const int lim_min = std::max(0, g.daily_limit_sec / 60);
-        oss << clean_field(g.id) << "|"
-            << clean_field(g.name) << "|"
-            << clean_field(g.links_summary) << "|"
-            << used_min << "|"
-            << lim_min << "|"
-            << (g.exempt_when_on_task ? 1 : 0) << "\n";
+    if (!s.off_duty) {
+        MilestoneEvent m{};
+        m.day_bucket = day_b(now);
+        m.epoch_s = now;
+        m.kind = "off_duty";
+        m.title = "Off-Duty Mode";
+        g_db.add_milestone_event(m);
     }
-    return env->NewStringUTF(oss.str().c_str());
-}
-
-JNIEXPORT jboolean JNICALL
-Java_com_lucent_app_LucentCore_nativeUpsertServiceGroup(
-    JNIEnv* env, jclass, jstring jid, jstring jname, jstring jlinks, jint limit_min) {
-    std::lock_guard<std::mutex> lock(g_mu);
-    lucent::ServiceGroup g{};
-    g.id = from_jstring(env, jid);
-    if (g.id.empty()) g.id = lucent::SqliteStore::generate_id("svc");
-    g.name = from_jstring(env, jname);
-    g.links_summary = from_jstring(env, jlinks);
-    if (g.links_summary.empty()) g.links_summary = g.name;
-    g.daily_limit_sec = std::max(0, static_cast<int>(limit_min)) * 60;
-    g.reset_hour_local = g_db.load_settings().daily_reset_hour;
-    return g_db.upsert_service_group(g) ? JNI_TRUE : JNI_FALSE;
-}
-
-JNIEXPORT jboolean JNICALL
-Java_com_lucent_app_LucentCore_nativeDeleteServiceGroup(JNIEnv* env, jclass, jstring jid) {
-    std::lock_guard<std::mutex> lock(g_mu);
-    return g_db.delete_service_group(from_jstring(env, jid)) ? JNI_TRUE : JNI_FALSE;
-}
-
-JNIEXPORT jboolean JNICALL
-Java_com_lucent_app_LucentCore_nativeAddUsageMinutes(JNIEnv* env, jclass, jstring jsvc_id, jint mins) {
-    std::lock_guard<std::mutex> lock(g_mu);
-    const std::string sid = from_jstring(env, jsvc_id);
-    if (sid.empty() || mins <= 0) return JNI_FALSE;
-    const auto set = g_db.load_settings();
-    const int64_t now_s = now_epoch();
-    const std::string day_b = lucent::SqliteStore::compute_day_bucket(now_s, set.daily_reset_hour);
-    const int64_t used_s = g_db.compute_used_seconds(sid, day_b);
-    const int64_t base = now_s + used_s + 60;
-    return g_db.add_usage_span({
-        lucent::SqliteStore::generate_id("sp"), sid, "android", day_b, base, base + static_cast<int64_t>(mins) * 60, false
-    }) ? JNI_TRUE : JNI_FALSE;
+    s.off_duty = true;
+    g_db.save_settings(s);
+    save_state_locked();
 }
 
 JNIEXPORT jstring JNICALL
-Java_com_lucent_app_LucentCore_nativeGetTelemetrySummary(JNIEnv* env, jclass) {
-    std::lock_guard<std::mutex> lock(g_mu);
-    const auto set = g_db.load_settings();
-    const std::string day_b = lucent::SqliteStore::compute_day_bucket(now_epoch(), set.daily_reset_hour);
-    const auto t = g_db.load_telemetry(day_b);
-    std::ostringstream oss;
-    oss << t.mouse_meters_today << "|"
-        << t.keystrokes_today << "|"
-        << t.clicks_today << "|"
-        << t.shipped_blocks_total << "|"
-        << t.focus_seconds_today;
-    return env->NewStringUTF(oss.str().c_str());
-}
-
-JNIEXPORT jstring JNICALL
-Java_com_lucent_app_LucentCore_nativeEvaluateGuard(JNIEnv* env, jclass, jstring jtarget) {
+Java_com_lucent_app_LucentCore_nSuggestion(JNIEnv* env, jclass, jboolean prefer_fun, jint index) {
     std::lock_guard<std::mutex> lock(g_mu);
     ensure_sched_locked();
-    const std::string raw = from_jstring(env, jtarget);
-    const lucent::GuardTarget tgt = lucent::GuardEngine::target_from_query(raw);
+    const auto pick = g_sched->pick_free_time_suggestion(prefer_fun == JNI_TRUE, 60, index);
+    if (!pick) return to_j(env, "");
+    JW w;
+    write_shelf(w, *pick);
+    return to_j(env, w.str());
+}
 
-    const auto set = g_db.load_settings();
-    const std::string day_b = lucent::SqliteStore::compute_day_bucket(now_epoch(), set.daily_reset_hour);
-    const auto services = g_db.list_service_groups();
-    std::unordered_map<std::string, int64_t> used_sec;
-    for (const auto& g : services) {
-        used_sec[g.id] = g_db.compute_used_seconds(g.id, day_b);
-    }
-    const auto rules = g_db.list_category_rules();
-    const auto dec = lucent::GuardEngine::evaluate(
-        tgt, g_sched->session(), services, used_sec, rules, g_cache, false);
-    std::ostringstream oss;
-    oss << (dec.verdict == lucent::GuardVerdict::Allow ? "ALLOW" : "BLOCK")
-        << "|" << clean_field(dec.source)
-        << "|" << static_cast<int>(dec.confidence * 100.0f)
-        << "|" << clean_field(dec.reason)
-        << "|" << clean_field(raw);
-    return env->NewStringUTF(oss.str().c_str());
+JNIEXPORT void JNICALL
+Java_com_lucent_app_LucentCore_nUtilityUnlock(JNIEnv*, jclass) {
+    std::lock_guard<std::mutex> lock(g_mu);
+    g_utility_until = now_epoch() + 1800;
+    save_state_locked();
+}
+
+// Full Exit: records the reason, ends the block with partial credit, and hands back the
+// Hydrogen reflection request when this is not the first exit.
+JNIEXPORT jstring JNICALL
+Java_com_lucent_app_LucentCore_nEmergencyExit(JNIEnv* env, jclass, jstring jreason) {
+    std::lock_guard<std::mutex> lock(g_mu);
+    ensure_sched_locked();
+    const int64_t now = now_epoch();
+    wall_tick_locked(now);
+    const std::string reason = from_j(env, jreason);
+    const auto prior = g_db.list_emergency_exits(20);
+    const bool is_repeat = !prior.empty();
+    const std::string title = g_sched->session().active ? g_sched->session().title : "General";
+    EmergencyExitRecord rec{};
+    rec.timestamp = timestamp_short();
+    rec.task_title = title;
+    rec.justification = reason;
+    rec.escalated = is_repeat;
+    const int64_t row = g_db.add_emergency_exit_returning_id(rec);
+    g_sched->stop_active(now, /*log_partial=*/true);
+    save_state_locked();
+    JW w;
+    w.o().kn("id", row).kb("repeat", is_repeat)
+        .ks("body", is_repeat ? GeminiClient::build_hydrogen_exit_request(title, reason, prior) : std::string()).c();
+    return to_j(env, w.str());
 }
 
 JNIEXPORT jstring JNICALL
-Java_com_lucent_app_LucentCore_nativeListCache(JNIEnv* env, jclass) {
+Java_com_lucent_app_LucentCore_nSaveExitReflection(JNIEnv* env, jclass, jlong id, jstring jbody) {
+    const std::string reflection = GeminiClient::parse_hydrogen_text(from_j(env, jbody));
     std::lock_guard<std::mutex> lock(g_mu);
-    std::ostringstream oss;
-    oss << g_cache.hit_rate_percent() << "|" << g_cache.size() << "\n";
-    for (const auto& e : g_cache.list_entries(12)) {
-        oss << e.context_cluster << "|" << e.target << "|"
-            << (e.verdict == lucent::GuardVerdict::Allow ? "allow" : "block")
-            << "|" << e.source << "\n";
-    }
-    return env->NewStringUTF(oss.str().c_str());
+    if (!reflection.empty() && id > 0) g_db.update_emergency_exit_reflection(id, reflection);
+    return to_j(env, reflection);
+}
+
+// ---------------------------------------------------------------------------------------------
+// Reminders
+// ---------------------------------------------------------------------------------------------
+
+JNIEXPORT jstring JNICALL
+Java_com_lucent_app_LucentCore_nNextAlarm(JNIEnv* env, jclass) {
+    std::lock_guard<std::mutex> lock(g_mu);
+    ensure_sched_locked();
+    const auto nxt = g_sched->next_scheduled_reminder(now_epoch());
+    if (!nxt) return to_j(env, "");
+    JW w;
+    write_reminder(w, *nxt);
+    return to_j(env, w.str());
 }
 
 JNIEXPORT jstring JNICALL
-Java_com_lucent_app_LucentCore_nativeExportCoachMarkdown(JNIEnv* env, jclass) {
+Java_com_lucent_app_LucentCore_nFireAnchor(JNIEnv* env, jclass, jint trigger, jboolean ignore_cooldown) {
     std::lock_guard<std::mutex> lock(g_mu);
-    const auto set = g_db.load_settings();
-    const std::string day_b = lucent::SqliteStore::compute_day_bucket(now_epoch(), set.daily_reset_hour);
-    const auto tel = g_db.load_telemetry(day_b);
-    const auto tasks = g_db.list_tasks();
-    const auto exits = g_db.list_emergency_exits(10);
-    std::ostringstream oss;
-    oss << "# Lucent Coach Digest\n\n"
-        << "## Summary\n"
-        << "- Active focus today: " << (tel.focus_seconds_today / 60) << " min\n"
-        << "- Completed blocks: " << tel.shipped_blocks_total << "\n\n"
-        << "## Scheduled Blocks (" << tasks.size() << ")\n";
-    if (tasks.empty()) {
-        oss << "- None scheduled.\n";
-    } else {
-        for (const auto& t : tasks) {
-            oss << "- " << t.start_time << " [" << (t.completed ? "x" : (t.active ? "*" : " ")) << "] "
-                << t.title << " (" << lucent::strictness_label(t.strictness) << ")\n";
+    ensure_sched_locked();
+    return to_j(env, reminders_json(g_sched->fire_anchor_event(
+        static_cast<TriggerType>(trigger), now_epoch(), ignore_cooldown == JNI_TRUE)));
+}
+
+// Reminders due now plus recent ones missed while the phone slept (<= 60 min); older misses
+// are counted as carryover, the same catch-up the desktop runs at startup.
+JNIEXPORT jstring JNICALL
+Java_com_lucent_app_LucentCore_nCollectDue(JNIEnv* env, jclass) {
+    std::lock_guard<std::mutex> lock(g_mu);
+    ensure_sched_locked();
+    const int64_t now = now_epoch();
+    auto r = wall_tick_locked(now);
+    const auto missed = g_sched->collect_missed_reminders(now, 3600);
+    std::vector<ReminderEvent> fire = std::move(r.fired_reminders);
+    fire.insert(fire.end(), missed.fire_now.begin(), missed.fire_now.end());
+    JW w;
+    w.o().kb("soft_ended", r.soft_block_ended).k("reminders").raw(reminders_json(fire))
+        .kn("carryover", static_cast<int64_t>(missed.stale_carryover_titles.size())).c();
+    return to_j(env, w.str());
+}
+
+// Delay 15 min: only today's start moves (a repeating block keeps its other days).
+JNIEXPORT jint JNICALL
+Java_com_lucent_app_LucentCore_nSnoozeTask(JNIEnv* env, jclass, jstring jid) {
+    std::lock_guard<std::mutex> lock(g_mu);
+    ensure_sched_locked();
+    const std::string id = from_j(env, jid);
+    g_db.increment_task_snooze(id);
+    auto t = g_db.get_task(id);
+    if (!t) return 0;
+    const int64_t now = now_epoch();
+    const int64_t at = now + 15 * 60;
+    const std::string at_day = day_key(local_day_of(at));
+    const std::string at_hhmm = hhmm_of(static_cast<int>((at - local_epoch_at(local_day_of(at), 0)) / 60));
+    if (task_is_repeating(*t)) {
+        if (const auto occ = g_sched->occurrence_for_day(*t, now)) {
+            const std::string series = day_key(occ->series_day);
+            std::erase_if(t->exceptions, [&](const TaskException& x) { return x.series_day == series; });
+            TaskException moved{};
+            moved.series_day = series;
+            moved.day = at_day;
+            moved.start_time = at_hhmm;
+            moved.duration_minutes = occ->duration_min;
+            t->exceptions.push_back(moved);
         }
+    } else {
+        t->start_date = at_day;
+        t->start_time = at_hhmm;
+        t->end_time = SchedulerEngine::compute_end_hhmm(at_hhmm, t->duration_minutes);
+        t->scheduled_epoch_s = 0;
+    }
+    g_db.upsert_task(*t);
+    return t->snooze_count;
+}
+
+JNIEXPORT jstring JNICALL
+Java_com_lucent_app_LucentCore_nSightline(JNIEnv* env, jclass) {
+    std::lock_guard<std::mutex> lock(g_mu);
+    ensure_sched_locked();
+    const auto set = g_db.load_settings();
+    return to_j(env, g_sched->build_sightline_cue(now_epoch(), set.off_duty));
+}
+
+JNIEXPORT jstring JNICALL
+Java_com_lucent_app_LucentCore_nNextLabel(JNIEnv* env, jclass) {
+    std::lock_guard<std::mutex> lock(g_mu);
+    ensure_sched_locked();
+    const int64_t now = now_epoch();
+    const auto nxt = g_sched->next_scheduled_reminder(now);
+    if (!nxt) return to_j(env, "");
+    const int64_t today = local_day_of(now);
+    const int64_t day = local_day_of(nxt->fire_epoch_s);
+    const int start = static_cast<int>((nxt->fire_epoch_s - local_epoch_at(day, 0)) / 60);
+    const std::string when = (day == today) ? hhmm_of(start) : date_at(day, start, today);
+    return to_j(env, "Next: " + nxt->title + " at " + when);
+}
+
+// ---------------------------------------------------------------------------------------------
+// Guard: live samples from the accessibility service, the rule tester, Gemini and appeals
+// ---------------------------------------------------------------------------------------------
+
+JNIEXPORT jstring JNICALL
+Java_com_lucent_app_LucentCore_nGuardSample(JNIEnv* env, jclass, jstring jjson) {
+    std::lock_guard<std::mutex> lock(g_mu);
+    ensure_sched_locked();
+    const std::string j = from_j(env, jjson);
+    const int64_t now = now_epoch();
+    wall_tick_locked(now);
+    const std::string day = day_b(now);
+    const auto set = g_db.load_settings();
+    const bool afk = jbool(j, "afk", false);
+    // Lucent itself, the system UI and the home screen are tracked but never judged or blocked
+    const bool system_app = jbool(j, "system", false);
+    const bool browser = jbool(j, "browser", false);
+    const bool ai_enabled = jbool(j, "ai", false);
+    const std::string app = jstr(j, "app");
+    const std::string label = jstr(j, "label");
+    const std::string title = jstr(j, "title");
+    const std::string url = jstr(j, "url");
+    const std::string domain = ActivityTracker::extract_domain_from_url(url);
+
+    // Offline blocks belong to the running focus block only
+    if (!g_sched->session().active && !g_offline_blocked.empty()) g_offline_blocked.clear();
+
+    if (set.activity_tracking_enabled) {
+        ActivitySample sample{};
+        sample.now_epoch_s = now;
+        sample.day_bucket = day;
+        sample.app_exe = app;
+        sample.window_title = title;
+        sample.domain = domain;
+        sample.url = url;
+        sample.is_afk = afk;
+        if (auto fin = g_tracker.on_sample(sample, g_db.list_category_rules())) {
+            ActivityEvent ev = *fin;
+            g_db.upsert_activity_event(ev);
+        }
+    }
+
+    GuardTarget tgt{};
+    tgt.app_exe = browser ? "browser" : app;
+    tgt.window_title = title;
+    tgt.domain = domain;
+    tgt.url = url;
+
+    const auto services = g_db.list_service_groups();
+    const bool judged = !afk && !system_app;
+    const auto matched = judged ? GuardEngine::find_matching_service(services, tgt) : std::nullopt;
+    const auto used = used_map_locked(services, day);
+    const bool util_open = g_utility_until > now;
+    const GuardDecision dec = !judged
+        ? GuardDecision{}
+        : GuardEngine::evaluate(tgt, g_sched->session(), services, used, g_db.list_category_rules(), g_cache,
+                                util_open, &g_offline_blocked);
+
+    const bool exempt_span = (dec.source == "task-whitelist") ||
+                             (matched && matched->exempt_when_on_task && dec.verdict == GuardVerdict::Allow &&
+                              (dec.source == "cache" || dec.source == "hydrogen"));
+    int checkin_mark = 0;
+    if (set.guard_enforcement_enabled && matched && !exempt_span && dec.verdict == GuardVerdict::Allow && dec.source == "quota") {
+        checkin_mark = g_checkins.due(*matched, dec.quota_used_sec, day);
+    }
+    if (auto fin = g_guard.tick_usage_span(now, day, "android", checkin_mark > 0 ? std::nullopt : matched, afk, exempt_span)) {
+        g_db.add_usage_span(*fin);
+    }
+    if (now - g_last_flush >= 30) flush_locked(now, false);
+
+    const std::string target_label = !dec.matched_service_name.empty() ? dec.matched_service_name
+                                   : (!domain.empty() ? domain : (!label.empty() ? label : app));
+    if (judged) { // the Guard page shows the last real app, not Lucent itself
+        g_last_fg.app = app;
+        g_last_fg.label = label;
+        g_last_fg.domain = domain;
+        g_last_fg.source = dec.source;
+        g_last_fg.reason = dec.reason;
+        g_last_fg.blocked = set.guard_enforcement_enabled && dec.verdict == GuardVerdict::Block;
+        g_last_fg.at = now;
+    }
+
+    JW w;
+    w.o();
+    w.k("ai");
+    if (set.guard_enforcement_enabled && ai_enabled && dec.needs_ai_check && judged) {
+        JW aw;
+        if (!ai_request_locked(aw, tgt, now).empty()) w.raw(aw.str());
+        else w.null();
+    } else {
+        w.null();
+    }
+    GuardPrompt prompt{};
+    std::string action = "none";
+    if (checkin_mark > 0) {
+        action = "checkin";
+        prompt = GuardEngine::checkin_prompt(*matched, dec.quota_used_sec);
+        w.ks("service_id", matched->id).kn("mark", checkin_mark);
+    } else if (set.guard_enforcement_enabled && judged && dec.verdict == GuardVerdict::Block) {
+        action = "block";
+        prompt = GuardEngine::block_prompt(dec, target_label, g_sched->session(), matched ? matched->checkin_every_sec : 0, "");
+    }
+    const std::string ctx = GuardEngine::session_context_cluster(g_sched->session());
+    w.ks("action", action).ks("source", dec.source).ks("reason", dec.reason).ks("label", target_label)
+        .ks("context", ctx)
+        .ks("cache_target", !dec.cache_target.empty() ? dec.cache_target
+                                                      : GuardEngine::build_cache_target(GuardEngine::enrich_target(tgt)))
+        .ks("task_id", g_sched->session().task_id).ks("domain", domain);
+    w.k("prompt").o().ks("title", prompt.title).ks("meta", prompt.meta).ks("message", prompt.message)
+        .kn("used", prompt.meter_used_sec).kn("limit", prompt.meter_limit_sec).kn("step", prompt.meter_step_sec).c();
+    w.c();
+    return to_j(env, w.str());
+}
+
+JNIEXPORT void JNICALL
+Java_com_lucent_app_LucentCore_nGuardFlush(JNIEnv*, jclass, jboolean finalize) {
+    std::lock_guard<std::mutex> lock(g_mu);
+    flush_locked(now_epoch(), finalize == JNI_TRUE);
+}
+
+JNIEXPORT void JNICALL
+Java_com_lucent_app_LucentCore_nCheckinAck(JNIEnv* env, jclass, jstring jsvc, jint mark) {
+    std::lock_guard<std::mutex> lock(g_mu);
+    g_checkins.acknowledge(from_j(env, jsvc), mark);
+}
+
+JNIEXPORT void JNICALL
+Java_com_lucent_app_LucentCore_nAllowOnce(JNIEnv* env, jclass, jstring jctx, jstring jtarget) {
+    std::lock_guard<std::mutex> lock(g_mu);
+    const std::string target = from_j(env, jtarget);
+    if (target.empty()) return;
+    GuardEntry pin{};
+    pin.context_cluster = from_j(env, jctx);
+    if (pin.context_cluster.empty()) pin.context_cluster = "general";
+    pin.target = target;
+    pin.verdict = GuardVerdict::Allow;
+    pin.confidence = 1.0f;
+    pin.source = "cache";
+    pin.category = "on_task_override";
+    pin.pinned = true;
+    g_cache.put(pin, &g_db);
+}
+
+// Test Rule Matching: the decision for typed text, plus the Gemini request when it needs one.
+JNIEXPORT jstring JNICALL
+Java_com_lucent_app_LucentCore_nTestRule(JNIEnv* env, jclass, jstring jquery, jboolean ai_enabled) {
+    std::lock_guard<std::mutex> lock(g_mu);
+    ensure_sched_locked();
+    const int64_t now = now_epoch();
+    const GuardTarget tgt = GuardEngine::target_from_query(from_j(env, jquery));
+    const auto services = g_db.list_service_groups();
+    const auto used = used_map_locked(services, day_b(now));
+    const GuardDecision dec = GuardEngine::evaluate(tgt, g_sched->session(), services, used, g_db.list_category_rules(),
+                                                    g_cache, g_utility_until > now, &g_offline_blocked);
+    JW w;
+    w.o().kb("allowed", dec.verdict == GuardVerdict::Allow).ks("reason", dec.reason).ks("source", dec.source);
+    w.k("ai");
+    if (dec.needs_ai_check && ai_enabled == JNI_TRUE) {
+        JW aw;
+        if (!ai_request_locked(aw, tgt, now).empty()) w.raw(aw.str());
+        else w.null();
+    } else {
+        w.null();
+    }
+    w.c();
+    return to_j(env, w.str());
+}
+
+// A finished Tier 3 check. An empty body is a failure: the target blocks (in memory only) until
+// a later check reaches Gemini; the in-flight time stays, so retries wait out the 30 s throttle.
+JNIEXPORT jstring JNICALL
+Java_com_lucent_app_LucentCore_nApplyTier3(JNIEnv* env, jclass, jstring jreq, jstring jbody) {
+    const std::string req = from_j(env, jreq);
+    const std::string body = from_j(env, jbody);
+    std::lock_guard<std::mutex> lock(g_mu);
+    ensure_sched_locked();
+    const std::string ctx = jstr(req, "context");
+    const std::string target_key = jstr(req, "target_key");
+    const std::string norm = jstr(req, "norm");
+    JW w;
+    if (body.empty() || !GeminiClient::is_valid_decision_response(body)) {
+        if (g_sched->session().active) g_offline_blocked.insert(norm);
+        w.o().kb("ok", false).kb("allowed", false).ks("text", "Offline \u2014 blocked until Gemini is reachable").c();
+        return to_j(env, w.str());
+    }
+    const GuardEntry ge = GuardEngine::resolve_tier3_entry(GeminiClient::parse_guard_decision_response(ctx, target_key, body));
+    g_cache.put(ge, &g_db);
+    g_offline_blocked.erase(norm);
+    g_ai_inflight.erase(norm);
+    const bool allowed = ge.verdict == GuardVerdict::Allow;
+    w.o().kb("ok", true).kb("allowed", allowed)
+        .ks("text", std::string(allowed ? "Allowed by " : "Blocked by ") + ge.source + " (" +
+                        std::to_string(static_cast<int>(ge.confidence * 100.0f)) + "%)").c();
+    return to_j(env, w.str());
+}
+
+JNIEXPORT jstring JNICALL
+Java_com_lucent_app_LucentCore_nAppealRequest(JNIEnv* env, jclass, jstring jjson) {
+    std::lock_guard<std::mutex> lock(g_mu);
+    ensure_sched_locked();
+    const std::string j = from_j(env, jjson);
+    const std::string ctx_in = jstr(j, "context");
+    const std::string ctx = ctx_in.empty() ? GuardEngine::session_context_cluster(g_sched->session()) : ctx_in;
+    const std::string url = jstr(j, "url"), title = jstr(j, "title"), domain = jstr(j, "domain"), app = jstr(j, "app");
+    const std::string target_desc = !url.empty()
+        ? (url + (title.empty() ? "" : (" (" + title + ")")))
+        : (!domain.empty() ? (domain + " - " + title) : (app + " - " + title));
+    const std::string rebuttal = "Target: " + target_desc + ". User reason: " + jstr(j, "reason");
+    return to_j(env, GeminiClient::build_hydrogen_appeal_request(ctx, session_dod(), rebuttal, 0.50f));
+}
+
+JNIEXPORT jstring JNICALL
+Java_com_lucent_app_LucentCore_nApplyAppeal(JNIEnv* env, jclass, jstring jjson, jstring jbody) {
+    const std::string j = from_j(env, jjson);
+    const std::string body = from_j(env, jbody);
+    std::lock_guard<std::mutex> lock(g_mu);
+    ensure_sched_locked();
+    JW w;
+    if (body.empty()) {
+        w.o().kb("network", false).kb("approved", false).c();
+        return to_j(env, w.str());
+    }
+    const auto vr = GeminiClient::parse_verification_response(body, true);
+    if (!vr.passed) {
+        w.o().kb("network", true).kb("approved", false).ks("reason", vr.reasoning).c();
+        return to_j(env, w.str());
+    }
+    GuardTarget tgt{};
+    tgt.app_exe = jstr(j, "app");
+    tgt.domain = jstr(j, "domain");
+    tgt.url = jstr(j, "url");
+    tgt.window_title = jstr(j, "title");
+    const std::string task_in = jstr(j, "task_id");
+    const std::string task_id = task_in.empty() ? g_sched->session().task_id : task_in;
+    bool whitelisted = false;
+    if (!GuardEngine::is_web_target(tgt) && !task_id.empty() && !tgt.app_exe.empty() &&
+        g_db.add_task_allowed_app(task_id, tgt.app_exe)) {
+        whitelisted = true;
+        if (auto updated = g_db.get_task(task_id); updated && g_sched->is_session_task(task_id)) {
+            g_sched->session().allowed_apps = updated->allowed_apps;
+            save_state_locked();
+        }
+    }
+    const std::string cache_target = jstr(j, "cache_target");
+    if (!cache_target.empty()) {
+        GuardEntry pin{};
+        pin.context_cluster = jstr(j, "context");
+        if (pin.context_cluster.empty()) pin.context_cluster = "general";
+        pin.target = cache_target;
+        pin.verdict = GuardVerdict::Allow;
+        pin.confidence = 0.94f;
+        pin.source = "hydrogen";
+        pin.category = "on_task_override";
+        pin.pinned = true;
+        g_cache.put(pin, &g_db);
+    }
+    w.o().kb("network", true).kb("approved", true).kb("whitelisted", whitelisted).ks("app", tgt.app_exe).c();
+    return to_j(env, w.str());
+}
+
+JNIEXPORT jstring JNICALL
+Java_com_lucent_app_LucentCore_nGeminiEndpoints(JNIEnv* env, jclass) {
+    JW w;
+    w.o().ks("decisions", GeminiClient::decisions_endpoint()).ks("hydrogen", GeminiClient::hydrogen_endpoint()).c();
+    return to_j(env, w.str());
+}
+
+// ---------------------------------------------------------------------------------------------
+// Statistics
+// ---------------------------------------------------------------------------------------------
+
+JNIEXPORT jstring JNICALL
+Java_com_lucent_app_LucentCore_nProgress(JNIEnv* env, jclass, jint range_days) {
+    std::lock_guard<std::mutex> lock(g_mu);
+    ensure_sched_locked();
+    const auto ps = progress_locked(now_epoch(), range_days);
+    JW w;
+    w.o().kn("focus", ps.focus_seconds).kn("blocks", ps.completed_blocks).kn("partial", ps.partial_sessions)
+        .kn("tiny_starts", ps.tiny_starts).kn("breakthroughs", ps.tiny_breakthroughs)
+        .kn("breakthrough_sec", ps.tiny_breakthrough_seconds).kn("window", ps.consistency_window_days)
+        .kn("target_pct", ps.consistency_target_pct).kn("qualified", ps.qualified_days).kn("light", ps.light_days)
+        .kn("consistency_pct", ps.consistency_pct).kb("goal_met", ps.goal_met).kn("intentional", ps.intentional_pct)
+        .kn("work", ps.work_seconds).kn("hobby", ps.hobby_seconds).kn("fun", ps.fun_seconds)
+        .kn("drift", ps.drift_seconds).kn("prior_drift", ps.prior_drift_seconds)
+        .kn("quota_days", ps.quota_tracked_days).kn("quota_within", ps.quota_within_days)
+        .kn("habits", ps.habits_done).ks("top_anchor", ps.top_habit_anchor).kn("shelf", ps.shelf_advances)
+        .kn("off_duty", ps.off_duty_evenings).ks("best_window", ps.best_focus_window)
+        .kn("best_window_pct", ps.best_focus_window_pct);
+    w.k("rolling").a();
+    for (const auto& p : ps.rolling_days) write_point(w, p);
+    w.ca();
+    w.k("daily").a();
+    for (const auto& p : ps.daily_14d) write_point(w, p);
+    w.ca();
+    w.k("recent").a();
+    for (const auto& s : ps.recent_wins) {
+        w.o().ks("title", s.title).kn("bucket", static_cast<int>(s.bucket)).kn("dur", s.duration_sec)
+            .kb("completed", s.completed).kb("tiny", s.tiny_mode).kb("extended", s.extended_from_tiny)
+            .kn("ended", s.ended_epoch_s).c();
+    }
+    w.ca();
+    w.c();
+    return to_j(env, w.str());
+}
+
+JNIEXPORT jstring JNICALL
+Java_com_lucent_app_LucentCore_nActivity(JNIEnv* env, jclass, jint range_days, jstring jfilter) {
+    const std::string filter = from_j(env, jfilter);
+    std::lock_guard<std::mutex> lock(g_mu);
+    ensure_sched_locked();
+    const int64_t now = now_epoch();
+    const auto as = activity_locked(now, range_days, filter);
+    JW w;
+    w.o().kn("active", as.active_seconds).kn("afk", as.afk_seconds).kn("work", as.work_seconds)
+        .kn("hobby", as.hobby_seconds).kn("fun", as.fun_seconds).kn("drift", as.drift_seconds);
+    w.k("categories").a();
+    for (const auto& c : as.categories) {
+        w.o().ks("category", c.category).kn("bucket", static_cast<int>(c.bucket)).kn("seconds", c.seconds).c();
+    }
+    w.ca();
+    w.k("apps");
+    write_item_totals(w, as.top_apps);
+    w.k("domains");
+    write_item_totals(w, as.top_domains);
+    // The timeline is drawn as a strip; the newest 800 intervals are plenty for it
+    w.k("timeline").a();
+    const size_t from = as.timeline.size() > 800 ? as.timeline.size() - 800 : 0;
+    for (size_t i = from; i < as.timeline.size(); ++i) {
+        const auto& e = as.timeline[i];
+        w.o().kn("start", e.start_epoch_s).kn("end", e.end_epoch_s).kn("bucket", static_cast<int>(e.bucket))
+            .ks("category", e.category).kb("afk", e.is_afk).c();
+    }
+    w.ca();
+    w.kn("now", now);
+    w.c();
+    return to_j(env, w.str());
+}
+
+JNIEXPORT jstring JNICALL
+Java_com_lucent_app_LucentCore_nDigest(JNIEnv* env, jclass, jint range_days) {
+    std::lock_guard<std::mutex> lock(g_mu);
+    ensure_sched_locked();
+    const int64_t now = now_epoch();
+    const auto ps = progress_locked(now, range_days);
+    const auto as = activity_locked(now, range_days, "");
+    const auto tasks = g_db.list_tasks();
+    const auto exits = g_db.list_emergency_exits(20);
+    const char* range_lbl = range_days == 1 ? "Today" : (range_days == 7 ? "7 Days" : (range_days == 30 ? "30 Days" : "All"));
+
+    std::ostringstream oss;
+    oss << "# Lucent AI Coach Digest\n"
+        << "> Review my adherence, app & website activity, quota usage, emergency exits, and focus patterns. Suggest schedule tweaks or flag overwork.\n\n";
+    oss << "## Productivity & Progress (" << range_lbl << ")\n"
+        << "- Consistency: " << ps.qualified_days << " of " << ps.consistency_window_days << " days (" << ps.consistency_pct << "%";
+    if (ps.consistency_target_pct > 0) {
+        oss << ", target " << ps.consistency_target_pct << "%";
+        if (ps.goal_met) oss << ", goal met";
+    }
+    oss << ")\n- Focus time (" << range_lbl << "): " << (ps.focus_seconds / 60) << " min | Completed blocks: " << ps.completed_blocks;
+    if (ps.partial_sessions > 0) oss << " | Partial sessions: " << ps.partial_sessions;
+    if (ps.tiny_starts > 0) {
+        oss << " | 5-min starts: " << ps.tiny_starts;
+        if (ps.tiny_breakthroughs > 0) {
+            oss << " (" << ps.tiny_breakthroughs << " breakthroughs, " << (ps.tiny_breakthrough_seconds / 60) << " min)";
+        }
+    }
+    oss << "\n";
+    if (ps.intentional_pct >= 0) oss << "- Intentional time (Work + Hobby + Fun vs Drift): " << ps.intentional_pct << "%\n";
+    if (ps.quota_tracked_days > 0) {
+        oss << "- Days within service limits: " << ps.quota_within_days << " of " << ps.quota_tracked_days << " days\n";
+    }
+    if (!ps.best_focus_window.empty()) {
+        oss << "- Peak focus window: " << ps.best_focus_window << " (" << ps.best_focus_window_pct << "% of focus/work/hobby)\n";
+    }
+    if (ps.habits_done > 0 || ps.shelf_advances > 0 || ps.off_duty_evenings > 0) {
+        oss << "- Milestones: " << ps.habits_done << " habits";
+        if (!ps.top_habit_anchor.empty()) oss << " (top anchor: " << ps.top_habit_anchor << ")";
+        oss << ", " << ps.shelf_advances << " shelf advances, " << ps.off_duty_evenings << " Off-Duty evenings\n";
+    }
+    oss << "\n## Activity Breakdown (Android)\n"
+        << "- Active time: " << (as.active_seconds / 60) << " min | Work: " << (as.work_seconds / 60)
+        << " min | Hobby: " << (as.hobby_seconds / 60) << " min | Fun: " << (as.fun_seconds / 60)
+        << " min | Mindless Drift: " << (as.drift_seconds / 60) << " min | Away: " << (as.afk_seconds / 60) << " min\n";
+    const auto list_top = [&oss](const char* name, const std::vector<ActivityItemTotal>& items) {
+        if (items.empty()) return;
+        oss << "- " << name << ": ";
+        for (size_t i = 0; i < std::min<size_t>(5, items.size()); ++i) {
+            if (i) oss << ", ";
+            oss << items[i].label << " (" << (items[i].seconds / 60) << "m)";
+        }
+        oss << "\n";
+    };
+    list_top("Top Apps", as.top_apps);
+    list_top("Top Websites", as.top_domains);
+    oss << "\n## Scheduled Blocks (" << tasks.size() << ")\n";
+    for (const auto& t : tasks) {
+        oss << "- " << t.start_time << " [" << (t.completed ? "x" : (t.active ? "*" : " ")) << "] " << t.title
+            << " (" << bucket_label(t.bucket) << ", " << strictness_label(t.strictness) << ")\n";
     }
     oss << "\n## Emergency Exits (" << exits.size() << ")\n";
     if (exits.empty()) {
@@ -558,25 +1929,29 @@ Java_com_lucent_app_LucentCore_nativeExportCoachMarkdown(JNIEnv* env, jclass) {
     } else {
         for (const auto& ex : exits) {
             oss << "- " << ex.timestamp << " " << ex.task_title << ": \"" << ex.justification << "\"\n";
+            if (!ex.reflection.empty()) oss << "  - Reflection: " << ex.reflection << "\n";
         }
     }
-    return env->NewStringUTF(oss.str().c_str());
+    return to_j(env, oss.str());
+}
+
+JNIEXPORT jint JNICALL
+Java_com_lucent_app_LucentCore_nImportActivity(JNIEnv* env, jclass, jstring jtext) {
+    const std::string body = from_j(env, jtext);
+    std::lock_guard<std::mutex> lock(g_mu);
+    const auto set = g_db.load_settings();
+    const auto events = ActivityTracker::import_activitywatch_json(body, set.daily_reset_hour, g_db.list_category_rules());
+    return g_db.insert_activity_events_bulk(events);
 }
 
 JNIEXPORT jstring JNICALL
-Java_com_lucent_app_LucentCore_nativeBuildHydrogenAppealJson(
-    JNIEnv* env, jclass, jstring jtask, jstring jdod, jstring jrebuttal, jfloat prior_conf) {
-    const std::string body = lucent::GeminiClient::build_hydrogen_appeal_request(
-        from_jstring(env, jtask), from_jstring(env, jdod), from_jstring(env, jrebuttal), prior_conf);
-    return env->NewStringUTF(body.c_str());
-}
-
-JNIEXPORT jstring JNICALL
-Java_com_lucent_app_LucentCore_nativeBuildGuardDecisionJson(
-    JNIEnv* env, jclass, jstring jtask, jstring jdod, jstring jurl, jstring jtitle) {
-    const std::string body = lucent::GeminiClient::build_guard_decision_request(
-        from_jstring(env, jtask), from_jstring(env, jdod), from_jstring(env, jurl), from_jstring(env, jtitle));
-    return env->NewStringUTF(body.c_str());
+Java_com_lucent_app_LucentCore_nExportActivity(JNIEnv* env, jclass, jint range_days, jboolean csv) {
+    std::lock_guard<std::mutex> lock(g_mu);
+    ensure_sched_locked();
+    flush_locked(now_epoch(), false);
+    const auto set = g_db.load_settings();
+    const auto events = g_db.list_activity_events(range_buckets(now_epoch(), range_days, set.daily_reset_hour));
+    return to_j(env, csv == JNI_TRUE ? ActivityTracker::export_csv(events) : ActivityTracker::export_json(events));
 }
 
 } // extern "C"

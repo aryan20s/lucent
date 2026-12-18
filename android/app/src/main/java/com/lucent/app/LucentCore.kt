@@ -1,6 +1,8 @@
 package com.lucent.app
 
 import android.content.Context
+import org.json.JSONArray
+import org.json.JSONObject
 import java.io.File
 
 data class PadTuning(
@@ -12,7 +14,7 @@ data class PadTuning(
     var noteCount: Int = 4,
     var attackSec: Float = 0.22f,
     var releaseSec: Float = 1.9f,
-    var warmthHz: Float = 600f // User-chosen default warmth
+    var warmthHz: Float = 600f
 ) {
     /** Copies the shape of the sound (everything but seed and timbre) from [o]. */
     fun copyTuningFrom(o: PadTuning) {
@@ -28,63 +30,143 @@ data class PadTuning(
     /** Restores the default shape; seed and timbre are kept. */
     fun resetTuning() = copyTuningFrom(DEFAULT)
 
+    /** Whether the shape differs from the default pad (seed and timbre aside). */
+    val tuned: Boolean
+        get() = minHz != DEFAULT.minHz || maxHz != DEFAULT.maxHz || stepSec != DEFAULT.stepSec ||
+            noteCount != DEFAULT.noteCount || attackSec != DEFAULT.attackSec ||
+            releaseSec != DEFAULT.releaseSec || warmthHz != DEFAULT.warmthHz
+
+    fun toJson(): JSONObject = JSONObject()
+        .put("seed", seed).put("timbre", timbre).put("min_hz", minHz.toDouble()).put("max_hz", maxHz.toDouble())
+        .put("step_sec", stepSec.toDouble()).put("notes", noteCount).put("attack", attackSec.toDouble())
+        .put("release", releaseSec.toDouble()).put("warmth", warmthHz.toDouble())
+
     companion object {
         val DEFAULT = PadTuning()
+
+        fun from(o: JSONObject?): PadTuning {
+            if (o == null) return PadTuning()
+            return PadTuning(
+                seed = o.optString("seed", DEFAULT.seed).ifEmpty { DEFAULT.seed },
+                timbre = o.optInt("timbre", 0),
+                minHz = o.optDouble("min_hz", 200.0).toFloat(),
+                maxHz = o.optDouble("max_hz", 500.0).toFloat(),
+                stepSec = o.optDouble("step_sec", 0.42).toFloat(),
+                noteCount = o.optInt("notes", 4),
+                attackSec = o.optDouble("attack", 0.22).toFloat(),
+                releaseSec = o.optDouble("release", 1.9).toFloat(),
+                warmthHz = o.optDouble("warmth", 600.0).toFloat()
+            )
+        }
     }
 }
 
+/** How a block repeats (an RRULE subset; see core RepeatRule). weekdays: bit 0 = Sunday. */
+data class RepeatRule(
+    val freq: Int = 0,      // 0 once, 1 daily, 2 weekly, 3 monthly
+    val interval: Int = 1,
+    val weekdays: Int = 0,
+    val monthly: Int = 0,   // 0 day of month, 1 nth weekday, 2 last weekday
+    val end: Int = 0,       // 0 never, 1 until, 2 count
+    val until: String = "",
+    val count: Int = 0
+) {
+    fun toJson(): JSONObject = JSONObject().put("freq", freq).put("interval", interval).put("weekdays", weekdays)
+        .put("monthly", monthly).put("end", end).put("until", until).put("count", count)
+
+    companion object {
+        fun from(o: JSONObject?): RepeatRule = if (o == null) RepeatRule() else RepeatRule(
+            o.optInt("freq"), o.optInt("interval", 1).coerceAtLeast(1), o.optInt("weekdays"), o.optInt("monthly"),
+            o.optInt("end"), o.optString("until"), o.optInt("count")
+        )
+    }
+}
+
+data class Occurrence(val start: Int, val dur: Int, val moved: Boolean, val seriesDay: String, val day: String, val epoch: Long)
+
 data class TaskItem(
     val id: String,
-    val startTime: String,
-    val endTime: String,
-    val durationMinutes: Int,
     val title: String,
-    val tinyAction: String,
-    val launchTarget: String,
-    val strictness: String, // Gentle | Focused | Lockdown | Rest
-    val bucket: String,     // Work | Hobby | Fun | Rest
-    var seed: String,
-    var timbre: Int,
-    var completed: Boolean = false,
-    var active: Boolean = false,
-    var status: String = "scheduled"
+    val startTime: String,
+    val dur: Int,
+    val strict: Int,
+    val bucket: Int,
+    val tiny: String,
+    val launch: String,
+    val allowed: String,
+    val startDate: String,
+    val completed: Boolean,
+    val active: Boolean,
+    val status: String,
+    val doneToday: Boolean,
+    val rule: RepeatRule,
+    val pad: PadTuning,
+    val firstDay: String,
+    val repeatLabel: String,
+    val today: Occurrence?,
+    val nextLabel: String
+) {
+    val repeating: Boolean get() = rule.freq != 0
+
+    companion object {
+        fun from(o: JSONObject): TaskItem {
+            val t = o.optJSONObject("today")
+            return TaskItem(
+                id = o.optString("id"), title = o.optString("title"), startTime = o.optString("start_time"),
+                dur = o.optInt("dur", 30), strict = o.optInt("strict", 2), bucket = o.optInt("bucket"),
+                tiny = o.optString("tiny"), launch = o.optString("launch"), allowed = o.optString("allowed"),
+                startDate = o.optString("start_date"), completed = o.optBoolean("completed"),
+                active = o.optBoolean("active"), status = o.optString("status"), doneToday = o.optBoolean("done_today"),
+                rule = RepeatRule.from(o.optJSONObject("repeat")), pad = PadTuning.from(o.optJSONObject("pad")),
+                firstDay = o.optString("first_day"), repeatLabel = o.optString("repeat_label"),
+                today = t?.let {
+                    Occurrence(it.optInt("start"), it.optInt("dur"), it.optBoolean("moved"), it.optString("series_day"),
+                        it.optString("day"), it.optLong("epoch"))
+                },
+                nextLabel = o.optString("next_label")
+            )
+        }
+    }
+}
+
+/** One block occurrence on a calendar day. */
+data class AgendaItem(
+    val taskId: String, val title: String, val start: Int, val dur: Int, val moved: Boolean,
+    val seriesDay: String, val day: String, val bucket: Int, val strict: Int,
+    val repeating: Boolean, val done: Boolean, val active: Boolean
 )
 
-data class QuotaService(
-    val id: String,
-    val name: String,
-    val links: String,
-    var usedMin: Int,
-    val limitMin: Int,
-    val onTaskExempt: Boolean = false
+data class HabitItem(
+    val id: String, val title: String, val tiny: String, val launch: String,
+    val trigger: Int, val bucket: Int, val enabled: Boolean, val pad: PadTuning
 )
 
 data class ShelfItem(
     val id: String,
-    val kind: Int, // 0=Pending, 1=To-Watch, 2=To-Play, 3=Hobbies
+    val kind: Int, // 0 Pending, 1 To-Watch, 2 To-Play, 3 Hobbies
     val title: String,
     val estMinutes: Int,
     val energy: String,
-    var progress: String,
+    val progress: String,
     val launchTarget: String,
     val tinyAction: String
+) {
+    companion object {
+        fun from(o: JSONObject) = ShelfItem(
+            o.optString("id"), o.optInt("kind"), o.optString("title"), o.optInt("est", 25),
+            o.optString("energy"), o.optString("progress"), o.optString("launch"), o.optString("tiny")
+        )
+    }
+}
+
+data class QuotaService(
+    val id: String, val name: String, val links: String,
+    val limitSec: Int, val checkinSec: Int, val usedSec: Long
 )
 
-data class ReminderData(
-    val id: String,
-    val sourceId: String,
-    val isHabit: Boolean,
-    val title: String,
-    val tinyAction: String,
-    val launchTarget: String,
-    val strictness: String,
-    val bucket: String,
-    val durationMinutes: Int,
-    val seed: String,
-    val timbre: Int,
-    val reason: String,
-    val fireEpochSec: Long
-)
+data class CategoryRuleItem(val id: String, val pattern: String, val field: String, val category: String, val bucket: Int)
+
+data class ExitRecord(val id: Long, val time: String, val title: String, val reason: String, val reflection: String)
 
 data class SessionState(
     val active: Boolean = false,
@@ -92,317 +174,347 @@ data class SessionState(
     val tinyMode: Boolean = false,
     val softEnded: Boolean = false,
     val taskId: String = "",
+    val source: String = "",
     val title: String = "",
+    val context: String = "",
     val tinyAction: String = "",
     val launchTarget: String = "",
-    val bucket: String = "Work",
-    val strictness: String = "Focused",
+    val bucket: Int = 0,
+    val strict: Int = 1,
     val remainingSec: Int = 0,
-    val totalSec: Int = 0
-)
+    val totalSec: Int = 0,
+    val elapsedSec: Int = 0,
+    val pad: PadTuning = PadTuning()
+) {
+    companion object {
+        fun from(o: JSONObject) = SessionState(
+            o.optBoolean("active"), o.optBoolean("running"), o.optBoolean("tiny"), o.optBoolean("soft_ended"),
+            o.optString("task_id"), o.optString("source"), o.optString("title"), o.optString("context"),
+            o.optString("tiny_action"), o.optString("launch"), o.optInt("bucket"), o.optInt("strict", 1),
+            o.optInt("remaining"), o.optInt("total"), o.optInt("elapsed"), PadTuning.from(o.optJSONObject("pad"))
+        )
+    }
+}
 
-data class GuardResult(val allowed: Boolean, val source: String, val confidencePct: Int, val category: String, val target: String)
+/** A reminder as the core produced it; [json] travels in intents unchanged. */
+data class ReminderData(
+    val json: String,
+    val id: String,
+    val sourceId: String,
+    val isHabit: Boolean,
+    val title: String,
+    val tinyAction: String,
+    val launchTarget: String,
+    val strict: Int,
+    val bucket: Int,
+    val durationMinutes: Int,
+    val reason: String,
+    val fireEpochSec: Long,
+    val pad: PadTuning
+) {
+    companion object {
+        fun parse(raw: String?): ReminderData? {
+            if (raw.isNullOrBlank()) return null
+            return runCatching { from(JSONObject(raw)) }.getOrNull()
+        }
+
+        fun from(o: JSONObject) = ReminderData(
+            o.toString(), o.optString("id"), o.optString("source_id"), o.optBoolean("habit"), o.optString("title"),
+            o.optString("tiny"), o.optString("launch"), o.optInt("strict", 1), o.optInt("bucket"),
+            o.optInt("dur", 25), o.optString("reason"), o.optLong("fire"), PadTuning.from(o.optJSONObject("pad"))
+        )
+
+        fun list(raw: String?): List<ReminderData> {
+            if (raw.isNullOrBlank()) return emptyList()
+            val arr = runCatching { JSONArray(raw) }.getOrNull() ?: return emptyList()
+            return (0 until arr.length()).map { from(arr.getJSONObject(it)) }
+        }
+    }
+}
+
+data class Settings(
+    val sightline: Boolean = true,
+    val offDuty: Boolean = false,
+    val tracking: Boolean = true,
+    val enforcement: Boolean = true,
+    val fullscreen: Boolean = true,
+    val resetHour: Int = 4,
+    val goalWindow: Int = 20,
+    val goalTarget: Int = 75,
+    val goalBaseline: Int = 15
+)
 
 object LucentCore {
     init {
         System.loadLibrary("lucent_jni")
     }
 
-    @JvmStatic external fun nativeInitDb(dbPath: String): Boolean
+    // Setup and sound
+    @JvmStatic external fun nInit(dbPath: String, statePath: String): Boolean
     @JvmStatic external fun nativeRandomSeed(): String
     @JvmStatic external fun nativeComputeMotifNorms(
         seed: String, timbre: Int, minHz: Float, maxHz: Float,
         stepSec: Float, notes: Int, attack: Float, release: Float, warmthHz: Float
     ): FloatArray
-
     @JvmStatic external fun nativeSynthesizePadPcm16(
         seed: String, timbre: Int, minHz: Float, maxHz: Float,
         stepSec: Float, notes: Int, attack: Float, release: Float, warmthHz: Float,
         sampleRate: Int
     ): ShortArray
 
-    @JvmStatic external fun nativeListTasks(): String
-    @JvmStatic external fun nativeUpsertTask(
-        id: String, startTime: String, durMin: Int, title: String, tiny: String,
-        launch: String, strictness: Int, bucket: Int, seed: String, timbre: Int
-    ): Boolean
-    @JvmStatic external fun nativeDeleteTask(id: String): Boolean
-    @JvmStatic external fun nativeCompleteTask(id: String, completed: Boolean): Boolean
-    @JvmStatic external fun nativeParkOpenWorkTasks(): Boolean
+    // Settings and lists
+    @JvmStatic external fun nSettings(): String
+    @JvmStatic external fun nSaveSettings(json: String)
+    @JvmStatic external fun nTasks(): String
+    @JvmStatic external fun nTask(id: String): String
+    @JvmStatic external fun nOccurrencesOn(day: String): String
+    @JvmStatic external fun nDayLabel(day: String): String
+    @JvmStatic external fun nComposerHints(json: String): String
+    @JvmStatic external fun nHabits(): String
+    @JvmStatic external fun nShelves(): String
+    @JvmStatic external fun nServices(): String
+    @JvmStatic external fun nCategoryRules(): String
+    @JvmStatic external fun nExits(): String
+    @JvmStatic external fun nGuardStatus(): String
 
-    @JvmStatic external fun nativeListShelves(): String
-    @JvmStatic external fun nativeUpsertShelf(
-        id: String, kind: Int, title: String, estMin: Int, energy: String,
-        progress: String, launch: String, tiny: String
-    ): Boolean
-    @JvmStatic external fun nativeDeleteShelf(id: String): Boolean
-    @JvmStatic external fun nativeAdvanceShelf(id: String): String
-    @JvmStatic external fun nativeListHabits(): String
+    // Saves and deletes (one Undo slot)
+    @JvmStatic external fun nSaveTask(json: String): String
+    @JvmStatic external fun nDeleteTask(id: String)
+    @JvmStatic external fun nSkipTaskDay(id: String, seriesDay: String)
+    @JvmStatic external fun nMoveTaskDay(id: String, seriesDay: String, day: String, start: Int, dur: Int): String
+    @JvmStatic external fun nUndo(): Boolean
+    @JvmStatic external fun nSaveHabit(json: String): String
+    @JvmStatic external fun nDeleteHabit(id: String)
+    @JvmStatic external fun nSetHabitEnabled(id: String, enabled: Boolean)
+    @JvmStatic external fun nSaveShelf(json: String): String
+    @JvmStatic external fun nDeleteShelf(id: String)
+    @JvmStatic external fun nAdvanceShelf(id: String): String
+    @JvmStatic external fun nSaveService(json: String): String
+    @JvmStatic external fun nDeleteService(id: String)
+    @JvmStatic external fun nSaveCategoryRule(json: String): Int
+    @JvmStatic external fun nDeleteCategoryRule(id: String): Int
+    @JvmStatic external fun nClearAllData()
 
-    @JvmStatic external fun nativeNextAlarm(): String
-    @JvmStatic external fun nativeFireAnchor(triggerType: Int, ignoreCooldown: Boolean): String
+    // The focus session
+    @JvmStatic external fun nSession(): String
+    @JvmStatic external fun nTick(): String
+    @JvmStatic external fun nStartTask(id: String, tiny: Boolean): Boolean
+    @JvmStatic external fun nStartAdHoc(json: String)
+    @JvmStatic external fun nTogglePause()
+    @JvmStatic external fun nPause()
+    @JvmStatic external fun nExtend(mins: Int)
+    @JvmStatic external fun nShrink(secs: Int)
+    @JvmStatic external fun nComplete(): String
+    @JvmStatic external fun nStop(logPartial: Boolean)
+    @JvmStatic external fun nParkCount(): Int
+    @JvmStatic external fun nPark()
+    @JvmStatic external fun nSuggestion(preferFun: Boolean, index: Int): String
+    @JvmStatic external fun nUtilityUnlock()
+    @JvmStatic external fun nEmergencyExit(reason: String): String
+    @JvmStatic external fun nSaveExitReflection(id: Long, body: String): String
 
-    @JvmStatic external fun nativeStartTask(id: String, tiny5m: Boolean): Boolean
-    @JvmStatic external fun nativeStartAdHoc(title: String, tiny: String, launch: String, bucket: Int, durMin: Int, tiny5m: Boolean)
-    @JvmStatic external fun nativeTickSession(dtSec: Int): Boolean
-    @JvmStatic external fun nativeExtendSession(mins: Int)
-    @JvmStatic external fun nativeTogglePause()
-    @JvmStatic external fun nativeCompleteActive()
-    @JvmStatic external fun nativeGetSession(): String
-    @JvmStatic external fun nativeBuildSightlineCue(): String
+    // Reminders
+    @JvmStatic external fun nNextAlarm(): String
+    @JvmStatic external fun nFireAnchor(trigger: Int, ignoreCooldown: Boolean): String
+    @JvmStatic external fun nCollectDue(): String
+    @JvmStatic external fun nSnoozeTask(id: String): Int
+    @JvmStatic external fun nSightline(): String
+    @JvmStatic external fun nNextLabel(): String
 
-    @JvmStatic external fun nativeLoadSettings(): String
-    @JvmStatic external fun nativeSaveSettings(
-        testingMode: Boolean, sightline: Boolean, offDuty: Boolean,
-        seed: String, timbre: Int, minHz: Float, maxHz: Float, stepSec: Float,
-        notes: Int, attack: Float, release: Float, warmthHz: Float
-    )
+    // Guard
+    @JvmStatic external fun nGuardSample(json: String): String
+    @JvmStatic external fun nGuardFlush(finalize: Boolean)
+    @JvmStatic external fun nCheckinAck(serviceId: String, mark: Int)
+    @JvmStatic external fun nAllowOnce(context: String, cacheTarget: String)
+    @JvmStatic external fun nTestRule(query: String, aiEnabled: Boolean): String
+    @JvmStatic external fun nApplyTier3(request: String, body: String): String
+    @JvmStatic external fun nAppealRequest(json: String): String
+    @JvmStatic external fun nApplyAppeal(json: String, body: String): String
+    @JvmStatic external fun nGeminiEndpoints(): String
 
-    @JvmStatic external fun nativeListServiceGroups(): String
-    @JvmStatic external fun nativeUpsertServiceGroup(id: String, name: String, links: String, limitMin: Int): Boolean
-    @JvmStatic external fun nativeDeleteServiceGroup(id: String): Boolean
-    @JvmStatic external fun nativeAddUsageMinutes(serviceId: String, mins: Int): Boolean
-    @JvmStatic external fun nativeGetTelemetrySummary(): String
+    // Statistics
+    @JvmStatic external fun nProgress(rangeDays: Int): String
+    @JvmStatic external fun nActivity(rangeDays: Int, filter: String): String
+    @JvmStatic external fun nDigest(rangeDays: Int): String
+    @JvmStatic external fun nImportActivity(text: String): Int
+    @JvmStatic external fun nExportActivity(rangeDays: Int, csv: Boolean): String
 
-    @JvmStatic external fun nativeEvaluateGuard(target: String): String
-    @JvmStatic external fun nativeListCache(): String
-    @JvmStatic external fun nativeExportCoachMarkdown(): String
+    @Volatile var dbInitialized = false
+        private set
 
-    @Volatile
-    private var dbInitialized = false
+    /** True when this process runs on the isolated in-memory QA database. */
+    @Volatile var qaMode = false
+        private set
 
+    /** The default reminder sound (Settings), edited in place by the tune panel. */
     val tuning = PadTuning()
-    var testingMode = false
-    var sightlineEnabled = true
-    var offDutyMode = false
-    var suggestionIndex = 0
-    var suggestionHidden = false
+    var settings = Settings()
+        private set
 
-    val tasks = mutableListOf<TaskItem>()
-    val shelfItems = mutableListOf<ShelfItem>()
-    val quotas = mutableListOf<QuotaService>()
-
-    fun ensureInit(ctx: Context) {
-        if (!dbInitialized) {
-            synchronized(this) {
-                if (!dbInitialized) {
-                    val dbFile = File(ctx.applicationContext.filesDir, "lucent.db")
-                    nativeInitDb(dbFile.absolutePath)
-                    dbInitialized = true
-                    loadSettingsFromDb()
-                    reloadAll()
-                }
+    /**
+     * Opens the database once per process. [qa] uses an in-memory database that is never written
+     * to disk, for screenshots; it only takes effect when it is the process's first open.
+     */
+    fun ensureInit(ctx: Context, qa: Boolean = false) {
+        if (dbInitialized) return
+        synchronized(this) {
+            if (dbInitialized) return
+            if (qa) {
+                nInit(":memory:", "")
+                qaMode = true
+            } else {
+                val dir = ctx.applicationContext.filesDir
+                nInit(File(dir, "lucent.db").absolutePath, File(dir, "session.json").absolutePath)
             }
+            dbInitialized = true
+            loadSettings()
         }
     }
 
-    private fun strictFromInt(v: Int): String = when (v) {
+    fun loadSettings() {
+        val o = JSONObject(nSettings())
+        settings = Settings(
+            sightline = o.optBoolean("sightline", true),
+            offDuty = o.optBoolean("off_duty"),
+            tracking = o.optBoolean("tracking", true),
+            enforcement = o.optBoolean("enforcement", true),
+            fullscreen = o.optBoolean("fullscreen", true),
+            resetHour = o.optInt("reset_hour", 4),
+            goalWindow = o.optInt("goal_window", 20),
+            goalTarget = o.optInt("goal_target", 75),
+            goalBaseline = o.optInt("goal_baseline", 15)
+        )
+        val p = PadTuning.from(o.optJSONObject("pad"))
+        tuning.seed = p.seed
+        tuning.timbre = p.timbre
+        tuning.copyTuningFrom(p)
+    }
+
+    fun saveSettings(change: JSONObject) {
+        nSaveSettings(change.toString())
+        loadSettings()
+    }
+
+    fun saveDefaultPad() = saveSettings(JSONObject().put("pad", tuning.toJson()))
+
+    fun resetTuning() {
+        tuning.resetTuning()
+        saveDefaultPad()
+    }
+
+    // ---- Lists --------------------------------------------------------------------------------
+
+    private fun objects(raw: String): List<JSONObject> {
+        val arr = runCatching { JSONArray(raw) }.getOrNull() ?: return emptyList()
+        return (0 until arr.length()).map { arr.getJSONObject(it) }
+    }
+
+    fun tasks(): List<TaskItem> = objects(nTasks()).map { TaskItem.from(it) }
+
+    fun task(id: String): TaskItem? = nTask(id).takeIf { it.isNotBlank() }?.let { TaskItem.from(JSONObject(it)) }
+
+    fun agenda(day: String): List<AgendaItem> = objects(nOccurrencesOn(day)).map {
+        AgendaItem(
+            it.optString("task_id"), it.optString("title"), it.optInt("start"), it.optInt("dur"),
+            it.optBoolean("moved"), it.optString("series_day"), it.optString("day"), it.optInt("bucket"),
+            it.optInt("strict", 2), it.optBoolean("repeating"), it.optBoolean("done"), it.optBoolean("active")
+        )
+    }
+
+    fun habits(): List<HabitItem> = objects(nHabits()).map {
+        HabitItem(
+            it.optString("id"), it.optString("title"), it.optString("tiny"), it.optString("launch"),
+            it.optInt("trigger"), it.optInt("bucket"), it.optBoolean("enabled", true), PadTuning.from(it.optJSONObject("pad"))
+        )
+    }
+
+    fun shelves(): List<ShelfItem> = objects(nShelves()).map { ShelfItem.from(it) }
+
+    fun services(): List<QuotaService> = objects(nServices()).map {
+        QuotaService(
+            it.optString("id"), it.optString("name"), it.optString("links"), it.optInt("limit_sec"),
+            it.optInt("checkin_sec"), it.optLong("used_sec")
+        )
+    }
+
+    fun categoryRules(): List<CategoryRuleItem> = objects(nCategoryRules()).map {
+        CategoryRuleItem(it.optString("id"), it.optString("pattern"), it.optString("field"), it.optString("category"), it.optInt("bucket"))
+    }
+
+    fun exits(): List<ExitRecord> = objects(nExits()).map {
+        ExitRecord(it.optLong("id"), it.optString("time"), it.optString("title"), it.optString("reason"), it.optString("reflection"))
+    }
+
+    fun session(): SessionState = SessionState.from(JSONObject(nSession()))
+
+    fun suggestion(preferFun: Boolean, index: Int): ShelfItem? =
+        nSuggestion(preferFun, index).takeIf { it.isNotBlank() }?.let { ShelfItem.from(JSONObject(it)) }
+
+    fun nextAlarm(): ReminderData? = ReminderData.parse(nNextAlarm())
+
+    fun utilitySecondsLeft(): Int = JSONObject(nGuardStatus()).optInt("utility_left")
+
+    // ---- Actions ------------------------------------------------------------------------------
+
+    fun startAdHoc(
+        title: String, tiny: String, launch: String, bucket: Int, durMin: Int, tiny5m: Boolean,
+        strict: Int = 1, source: String = "ad_hoc", anchor: String = "", pad: PadTuning? = null
+    ) {
+        val o = JSONObject().put("title", title).put("tiny", tiny).put("launch", launch).put("bucket", bucket)
+            .put("dur", durMin).put("tiny5", tiny5m).put("strict", strict).put("source", source).put("anchor", anchor)
+        if (pad != null) o.put("pad", pad.toJson())
+        nStartAdHoc(o.toString())
+        loadSettings()
+    }
+
+    fun startTask(id: String, tiny: Boolean): Boolean {
+        val ok = nStartTask(id, tiny)
+        loadSettings()
+        return ok
+    }
+
+    /** Starts what a reminder offers: its block, or the habit as a short ad-hoc session. */
+    fun startReminder(r: ReminderData, tiny: Boolean) {
+        if (!r.isHabit && r.sourceId.isNotEmpty() && task(r.sourceId) != null) {
+            startTask(r.sourceId, tiny)
+        } else {
+            startAdHoc(
+                r.title, r.tinyAction, r.launchTarget, r.bucket, r.durationMinutes, tiny, r.strict,
+                if (r.isHabit) "habit" else "ad_hoc", if (r.isHabit) r.reason else "", r.pad
+            )
+        }
+    }
+
+    fun randomSeed(): String = nativeRandomSeed()
+
+    fun computeMotif(cfg: PadTuning = tuning): FloatArray =
+        nativeComputeMotifNorms(cfg.seed, cfg.timbre, cfg.minHz, cfg.maxHz, cfg.stepSec, cfg.noteCount, cfg.attackSec, cfg.releaseSec, cfg.warmthHz)
+
+    // ---- Labels shared by every screen ----------------------------------------------------------
+
+    fun strictLabel(v: Int): String = when (v) {
         1 -> "Gentle"
-        2 -> "Focused"
         3 -> "Lockdown"
         4 -> "Rest"
         else -> "Focused"
     }
 
-    fun strictToInt(s: String): Int = when (s) {
-        "Gentle" -> 1
-        "Lockdown" -> 3
-        "Rest" -> 4
-        else -> 2
-    }
-
-    private fun bucketFromInt(v: Int): String = when (v) {
-        0 -> "Work"
+    fun bucketLabel(v: Int): String = when (v) {
         1 -> "Hobby"
         2 -> "Fun"
-        else -> "Rest"
+        3 -> "Rest"
+        else -> "Work"
     }
 
-    fun bucketToInt(b: String): Int = when (b) {
-        "Hobby" -> 1
-        "Fun" -> 2
-        "Rest" -> 3
-        else -> 0
+    fun triggerLabel(v: Int): String = when (v) {
+        1 -> "System Unlock"
+        2 -> "Idle 15 min"
+        3 -> "After Block"
+        4 -> "Home Wi-Fi"
+        5 -> "Morning Unlock"
+        else -> "Clock"
     }
 
-    fun loadSettingsFromDb() {
-        val parts = nativeLoadSettings().split("|")
-        if (parts.size >= 12) {
-            testingMode = parts[0] == "1"
-            sightlineEnabled = parts[1] == "1"
-            offDutyMode = parts[2] == "1"
-            val d = PadTuning.DEFAULT
-            tuning.seed = parts[3].ifEmpty { d.seed }
-            tuning.timbre = parts[4].toIntOrNull() ?: d.timbre
-            tuning.minHz = parts[5].toFloatOrNull() ?: d.minHz
-            tuning.maxHz = parts[6].toFloatOrNull() ?: d.maxHz
-            tuning.stepSec = parts[7].toFloatOrNull() ?: d.stepSec
-            tuning.noteCount = parts[8].toIntOrNull() ?: d.noteCount
-            tuning.attackSec = parts[9].toFloatOrNull() ?: d.attackSec
-            tuning.releaseSec = parts[10].toFloatOrNull() ?: d.releaseSec
-            tuning.warmthHz = parts[11].toFloatOrNull() ?: d.warmthHz
-        }
-    }
-
-    fun saveSettingsToDb() {
-        nativeSaveSettings(
-            testingMode, sightlineEnabled, offDutyMode,
-            tuning.seed, tuning.timbre, tuning.minHz, tuning.maxHz, tuning.stepSec,
-            tuning.noteCount, tuning.attackSec, tuning.releaseSec, tuning.warmthHz
-        )
-    }
-
-    fun reloadAll() {
-        tasks.clear()
-        nativeListTasks().lines().filter { it.isNotBlank() }.forEach { line ->
-            val p = line.split("|")
-            if (p.size >= 14) {
-                tasks.add(
-                    TaskItem(
-                        id = p[0],
-                        startTime = p[1],
-                        endTime = p[2],
-                        durationMinutes = p[3].toIntOrNull() ?: 30,
-                        title = p[4],
-                        tinyAction = p[5],
-                        launchTarget = p[6],
-                        strictness = strictFromInt(p[7].toIntOrNull() ?: 2),
-                        bucket = bucketFromInt(p[8].toIntOrNull() ?: 0),
-                        seed = p[9],
-                        timbre = p[10].toIntOrNull() ?: 0,
-                        completed = p[11] == "1",
-                        active = p[12] == "1",
-                        status = p[13]
-                    )
-                )
-            }
-        }
-
-        shelfItems.clear()
-        nativeListShelves().lines().filter { it.isNotBlank() }.forEach { line ->
-            val p = line.split("|")
-            if (p.size >= 8) {
-                shelfItems.add(
-                    ShelfItem(
-                        id = p[0],
-                        kind = p[1].toIntOrNull() ?: 0,
-                        title = p[2],
-                        estMinutes = p[3].toIntOrNull() ?: 25,
-                        energy = p[4],
-                        progress = p[5],
-                        launchTarget = p[6],
-                        tinyAction = p[7]
-                    )
-                )
-            }
-        }
-
-        quotas.clear()
-        nativeListServiceGroups().lines().filter { it.isNotBlank() }.forEach { line ->
-            val p = line.split("|")
-            if (p.size >= 6) {
-                quotas.add(
-                    QuotaService(
-                        id = p[0],
-                        name = p[1],
-                        links = p[2],
-                        usedMin = p[3].toIntOrNull() ?: 0,
-                        limitMin = p[4].toIntOrNull() ?: 15,
-                        onTaskExempt = p[5] == "1"
-                    )
-                )
-            }
-        }
-    }
-
-    fun activeTask(): TaskItem =
-        tasks.firstOrNull { it.active } ?: tasks.firstOrNull { !it.completed } ?: TaskItem(
-            "fallback", "16:30", "17:30", 60, "Focus Block", "Start 5m", "", "Focused", "Work", tuning.seed, tuning.timbre
-        )
-
-    fun sessionState(): SessionState {
-        val p = nativeGetSession().split("|")
-        if (p.size < 12) return SessionState()
-        return SessionState(
-            active = p[0] == "1",
-            running = p[1] == "1",
-            tinyMode = p[2] == "1",
-            softEnded = p[3] == "1",
-            taskId = p[4],
-            title = p[5],
-            tinyAction = p[6],
-            launchTarget = p[7],
-            bucket = bucketFromInt(p[8].toIntOrNull() ?: 0),
-            strictness = strictFromInt(p[9].toIntOrNull() ?: 2),
-            remainingSec = p[10].toIntOrNull() ?: 0,
-            totalSec = p[11].toIntOrNull() ?: 0
-        )
-    }
-
-    fun startTask(id: String, tiny5m: Boolean): Boolean {
-        val ok = nativeStartTask(id, tiny5m)
-        if (ok) {
-            offDutyMode = false
-            reloadAll()
-        }
-        return ok
-    }
-
-    fun startAdHoc(title: String, tiny: String, launch: String, bucket: Int, durMin: Int, tiny5m: Boolean) {
-        nativeStartAdHoc(title, tiny, launch, bucket, durMin, tiny5m)
-    }
-
-    fun nextAlarm(): ReminderData? = parseReminder(nativeNextAlarm())
-
-    fun fireAnchor(triggerType: Int, ignoreCooldown: Boolean): ReminderData? =
-        parseReminder(nativeFireAnchor(triggerType, ignoreCooldown))
-
-    private fun parseReminder(raw: String): ReminderData? {
-        if (raw.isBlank()) return null
-        val p = raw.split("|")
-        if (p.size < 13) return null
-        return ReminderData(
-            id = p[0],
-            sourceId = p[1],
-            isHabit = p[2] == "1",
-            title = p[3],
-            tinyAction = p[4],
-            launchTarget = p[5],
-            strictness = strictFromInt(p[6].toIntOrNull() ?: 1),
-            bucket = bucketFromInt(p[7].toIntOrNull() ?: 0),
-            durationMinutes = p[8].toIntOrNull() ?: 25,
-            seed = p[9],
-            timbre = p[10].toIntOrNull() ?: 0,
-            reason = p[11],
-            fireEpochSec = p[12].toLongOrNull() ?: 0L
-        )
-    }
-
-    fun buildSightlineCue(): String = nativeBuildSightlineCue()
-
-    fun resetTuning() {
-        tuning.resetTuning()
-        saveSettingsToDb()
-    }
-
-    fun randomizeActiveSeed(): String {
-        val s = nativeRandomSeed()
-        tuning.seed = s
-        saveSettingsToDb()
-        return s
-    }
-
-    fun computeMotif(cfg: PadTuning = tuning): FloatArray =
-        nativeComputeMotifNorms(cfg.seed, cfg.timbre, cfg.minHz, cfg.maxHz, cfg.stepSec, cfg.noteCount, cfg.attackSec, cfg.releaseSec, cfg.warmthHz)
-
-    fun evaluateGuard(target: String): GuardResult {
-        val parts = nativeEvaluateGuard(target).split("|")
-        return GuardResult(
-            allowed = parts.getOrNull(0) == "ALLOW",
-            source = parts.getOrNull(1) ?: "cache",
-            confidencePct = parts.getOrNull(2)?.toIntOrNull() ?: 95,
-            category = parts.getOrNull(3) ?: "study_research",
-            target = parts.getOrNull(4) ?: target
-        )
-    }
+    val SHELF_KINDS = listOf("Pending", "To-Watch", "To-Play", "Hobbies")
+    val TIMBRES = listOf("Warm", "Glass", "Velvet", "Drift")
 }

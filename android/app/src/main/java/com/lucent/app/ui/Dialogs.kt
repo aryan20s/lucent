@@ -1,0 +1,750 @@
+package com.lucent.app.ui
+
+import android.text.Editable
+import android.text.InputType
+import android.text.TextWatcher
+import android.view.LayoutInflater
+import android.view.View
+import android.view.ViewGroup
+import android.widget.LinearLayout
+import android.widget.TextView
+import com.lucent.app.AgendaItem
+import com.lucent.app.CategoryRuleItem
+import com.lucent.app.HabitItem
+import com.lucent.app.LucentCore
+import com.lucent.app.MainActivity
+import com.lucent.app.PadAudioPlayer
+import com.lucent.app.PadTuning
+import com.lucent.app.QuotaService
+import com.lucent.app.R
+import com.lucent.app.SessionState
+import com.lucent.app.ShelfItem
+import com.lucent.app.alarm.IntentLauncher
+import com.lucent.app.service.Ai
+import com.lucent.app.service.LucentGuardService
+import org.json.JSONObject
+
+/** Every modal the desktop has, as Android dialogs with the same wording and validation. */
+object Dialogs {
+    private fun watch(vararg fields: LabeledField, onChange: () -> Unit) {
+        val w = object : TextWatcher {
+            override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) {}
+            override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {}
+            override fun afterTextChanged(s: Editable?) = onChange()
+        }
+        fields.forEach { it.edit.addTextChangedListener(w) }
+    }
+
+    private fun label(host: MainActivity, s: String): TextView =
+        Ui.text(host, s, TextType.Small, R.color.text_secondary).apply { setPadding(host.px(2), 0, 0, host.px(6)) }
+
+    private fun gap(v: View, host: MainActivity, dp: Int = 12): View {
+        v.layoutParams = ((v.layoutParams as? LinearLayout.LayoutParams) ?: Ui.lp()).apply { bottomMargin = host.px(dp) }
+        return v
+    }
+
+    /** The reminder-sound row of a composer: what it is, ♪ Preview and Tune…. */
+    private fun soundRow(host: MainActivity, pad: PadTuning): View {
+        val row = Ui.hbox(host)
+        val lbl = Ui.text(host, "", TextType.Small, R.color.text_secondary)
+        val sync = { lbl.text = "Reminder sound: " + LucentCore.TIMBRES[pad.timbre.coerceIn(0, 3)] + if (pad.tuned) ", tuned" else "" }
+        sync()
+        row.addView(lbl, Ui.lp(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+        row.addView(Ui.button(host, "♪ Preview") { PadAudioPlayer.play(pad) })
+        row.addView(Ui.gapStart(Ui.button(host, "Tune…") { tune(host, pad, "Reminder Sound") { sync() } }, host, Dims.BTN_GAP))
+        return gap(row, host)
+    }
+
+    // ---- Sound ----------------------------------------------------------------------------------
+
+    /** Warm Pad Tuning for one sound: timbre, seed and shape, with live preview. */
+    fun tune(host: MainActivity, pad: PadTuning, title: String, onChanged: () -> Unit) {
+        val dlg = LucentDialog(host, title)
+        val motif = MotifDotsView(host)
+        val refresh = { motif.setMotif(LucentCore.computeMotif(pad)) }
+        dlg.add(gap(Segmented(host, LucentCore.TIMBRES, pad.timbre.coerceIn(0, 3)) {
+            pad.timbre = it
+            refresh()
+            onChanged()
+            PadAudioPlayer.play(pad)
+        }, host, 10))
+        dlg.add(motif.apply { layoutParams = Ui.lp(ViewGroup.LayoutParams.MATCH_PARENT, host.px(40)) })
+        val panel = LayoutInflater.from(host).inflate(R.layout.view_tune_panel, dlg.body, false)
+        dlg.add(panel)
+        TunePanelController(panel, pad) { refresh(); onChanged() }
+        refresh()
+        dlg.action("♪ Preview") {
+            PadAudioPlayer.play(pad)
+            motif.animatePlayback(pad.stepSec)
+        }
+        dlg.action("Done", Btn.Primary) { dlg.dismiss() }
+        dlg.show()
+    }
+
+    // ---- Session --------------------------------------------------------------------------------
+
+    fun softEnd(host: MainActivity, s: SessionState, onClose: () -> Unit) {
+        val dlg = LucentDialog(host, "Block Complete")
+        dlg.dialog.setCancelable(false)
+        dlg.add(Ui.text(host, s.title.ifEmpty { "Focus Block" }, TextType.Title))
+        dlg.add(Ui.text(host, "Extend this block by 15 minutes, or finish it now.", TextType.Body, R.color.text_secondary)
+            .apply { setPadding(0, host.px(6), 0, 0) })
+        dlg.onDismiss = onClose
+        dlg.action("Extend 15 min") {
+            LucentCore.nExtend(15)
+            dlg.dismiss()
+            host.changed()
+        }
+        dlg.action("Complete Block", Btn.Primary) {
+            dlg.dismiss()
+            TodayPage.completeBlock(host)
+        }
+        dlg.show()
+    }
+
+    fun adjust(host: MainActivity) {
+        val dlg = LucentDialog(host, "Adjust Block")
+        dlg.add(gap(Ui.text(host, "Time already spent still counts.", TextType.Small, R.color.text_secondary), host, 14))
+        val choice = { label: String, style: Btn, f: () -> Unit ->
+            dlg.add(gap(Ui.button(host, label, style, ButtonSize.Regular) { f(); dlg.dismiss(); host.changed() }, host, 8))
+        }
+        choice("Shrink to 10-Minute Step", Btn.Primary) { LucentCore.nShrink(600) }
+        choice("Switch to 20-Minute Sprint", Btn.Neutral) { LucentCore.nShrink(1200) }
+        choice("Pause Block for Now", Btn.Neutral) { LucentCore.nPause() }
+        dlg.cancel()
+        dlg.show()
+    }
+
+    fun parkAndClose(host: MainActivity) {
+        val dlg = LucentDialog(host, "Park & Close")
+        val n = LucentCore.nParkCount()
+        val msg = if (n == 0) "No unfinished work blocks remain. Enter Off-Duty mode for the evening."
+        else Ui.count(n, "unfinished work block", "unfinished work blocks") + " will be parked for tomorrow."
+        dlg.add(TextView(host).apply {
+            text = msg
+            textSize = 14f
+            setTextColor(host.col(R.color.text_secondary))
+            background = Ui.wellBg(host)
+            setPadding(host.px(14), host.px(14), host.px(14), host.px(14))
+        })
+        dlg.action("Enter Off-Duty Mode", Btn.Primary) {
+            LucentCore.nPark()
+            LucentCore.loadSettings()
+            dlg.dismiss()
+            host.changed()
+            PadAudioPlayer.play(LucentCore.tuning)
+            if (LucentCore.suggestion(true, TodayPage.suggestionIndex) != null) optionalActivity(host)
+        }
+        dlg.cancel()
+        dlg.show()
+    }
+
+    private fun optionalActivity(host: MainActivity) {
+        val dlg = LucentDialog(host, "Optional Activity")
+        val box = Ui.vbox(host)
+        dlg.add(box)
+        fun fill() {
+            box.removeAllViews()
+            dlg.clearFooter()
+            val pick = LucentCore.suggestion(true, TodayPage.suggestionIndex)
+            if (pick == null) {
+                dlg.action("Close") { dlg.dismiss() }
+                return
+            }
+            val well = Ui.vbox(host).apply {
+                background = Ui.round(host, 0x2E5CD4FF, 0x665CD4FF, Dims.RADIUS)
+                setPadding(host.px(14), host.px(12), host.px(14), host.px(12))
+            }
+            val head = Ui.hbox(host)
+            head.addView(Ui.text(host, pick.title, TextType.Title), Ui.lp(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+            if (pick.progress.isNotEmpty()) head.addView(Ui.pill(host, pick.progress, host.col(R.color.accent_cyan)))
+            well.addView(head)
+            val meta = "${pick.estMinutes} min" + if (pick.tinyAction.isNotEmpty()) "    ${pick.tinyAction}" else ""
+            well.addView(Ui.text(host, meta, TextType.Small, R.color.text_muted).apply { setPadding(0, host.px(6), 0, 0) })
+            box.addView(well)
+            dlg.leadingAction("↻ Another", Btn.Neutral) { TodayPage.suggestionIndex++; fill() }
+            dlg.action("Open Now", Btn.Primary) {
+                dlg.dismiss()
+                if (pick.launchTarget.isNotEmpty()) IntentLauncher.launch(host, pick.launchTarget)
+            }
+            dlg.action("Close") { dlg.dismiss() }
+        }
+        fill()
+        dlg.show()
+    }
+
+    fun emergencyExit(host: MainActivity) {
+        val dlg = LucentDialog(host, "Emergency Exit")
+        val body = Ui.vbox(host)
+        var tab = 0
+        val reason = LabeledField(host, "Reason (saved to Coach Digest)", "Brief note on why the session ended early")
+        fun fill() {
+            body.removeAllViews()
+            dlg.clearFooter()
+            if (tab == 0) {
+                body.addView(Ui.text(host, "Temporary 30-minute utility access", TextType.H2, R.color.accent_cyan))
+                body.addView(gap(Ui.text(host, "Allows calls, email, maps, transit, and banking while keeping entertainment locked.",
+                    TextType.Small, R.color.text_secondary).apply { setPadding(0, host.px(4), 0, 0) }, host))
+                val left = LucentCore.utilitySecondsLeft()
+                if (left > 0) body.addView(Ui.inlineMessage(host, "Already active (${maxOf(1, (left + 59) / 60)} min remaining)"))
+                dlg.action("Unlock for 30 min", Btn.Primary) {
+                    LucentCore.nUtilityUnlock()
+                    LucentGuardService.instance?.clearShield()
+                    dlg.dismiss()
+                    host.changed()
+                }
+                dlg.cancel()
+            } else {
+                body.addView(reason.view)
+                LucentCore.exits().firstOrNull()?.let { last ->
+                    val well = Ui.hbox(host).apply {
+                        background = Ui.wellBg(host)
+                        setPadding(host.px(12), host.px(10), host.px(12), host.px(10))
+                    }
+                    well.addView(Ui.text(host, last.time, TextType.Small, R.color.text_muted), Ui.lp(ViewGroup.LayoutParams.WRAP_CONTENT).apply { marginEnd = host.px(12) })
+                    well.addView(Ui.text(host, last.reason, TextType.Small, R.color.text_secondary), Ui.lp(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+                    body.addView(gap(well, host))
+                }
+                val end = dlg.action("End Active Block", Btn.Destructive, reason.value.length >= 4) {
+                    val why = reason.value
+                    if (why.length < 4) return@action
+                    val res = JSONObject(LucentCore.nEmergencyExit(why))
+                    dlg.dismiss()
+                    LucentGuardService.instance?.clearShield()
+                    host.changed()
+                    if (res.optBoolean("repeat") && Ai.available(host)) {
+                        Ai.post(host, "hydrogen", res.optString("body")) { resp ->
+                            if (resp == null) return@post
+                            val reflection = LucentCore.nSaveExitReflection(res.optLong("id"), resp)
+                            if (reflection.isNotEmpty()) host.toast(reflection)
+                        }
+                    }
+                }
+                watch(reason) { Ui.setEnabled(end, reason.value.length >= 4) }
+                dlg.cancel()
+            }
+        }
+        dlg.add(gap(Segmented(host, listOf("Utility Access", "Full Exit"), 0) {
+            tab = it
+            fill()
+            if (it == 1) reason.edit.requestFocus()
+        }, host, 14))
+        dlg.add(body)
+        fill()
+        dlg.show()
+    }
+
+    /**
+     * Tier 4 appeal for a blocked app or page. [ev] carries the shield event: app, label, domain,
+     * url, title, context, cache_target, task_id.
+     */
+    fun appeal(host: MainActivity, ev: JSONObject) {
+        val dlg = LucentDialog(host, "Appeal")
+        val isWeb = ev.optString("url").isNotEmpty() || ev.optString("domain").isNotEmpty()
+        val label = ev.optString("label").ifEmpty { ev.optString("domain").ifEmpty { ev.optString("app") } }
+        val scope = when {
+            isWeb -> "Approving allows only this exact page for the task (new pages re-check)."
+            ev.optString("task_id").isNotEmpty() -> "Approving adds $label to this task’s whitelist."
+            else -> "Approving allows this app for the current focus session."
+        }
+        val info = Ui.vbox(host).apply {
+            background = Ui.wellBg(host)
+            setPadding(host.px(12), host.px(10), host.px(12), host.px(10))
+            addView(Ui.text(host, label, TextType.BodyBold))
+            addView(Ui.text(host, scope, TextType.Small, R.color.text_muted).apply { setPadding(0, host.px(2), 0, 0) })
+        }
+        dlg.add(gap(info, host))
+        val reason = LabeledField(host, "Why is this needed for the current block?", "e.g. Watching MIT 8.01 lecture for Problem 2")
+        dlg.add(reason.view)
+        val feedback = Ui.inlineMessage(host, "").apply { visibility = View.GONE }
+        dlg.add(feedback)
+        fun say(msg: String, ok: Boolean) {
+            feedback.text = msg
+            feedback.background = Ui.round(host, if (ok) 0x245CD4FF else 0x24FF9CB0, if (ok) 0x665CD4FF else 0x66FF9CB0)
+            feedback.visibility = View.VISIBLE
+        }
+        var pending = false
+        lateinit var submit: TextView
+        submit = dlg.action("Submit Appeal", Btn.Primary) {
+            if (pending) return@action
+            val why = reason.value
+            if (why.length < 4) {
+                say("Add a short reason this is needed for the block.", false)
+                return@action
+            }
+            if (!Ai.available(host)) {
+                say("AI review is off. Add a Gemini API key in Settings to turn it on.", false)
+                return@action
+            }
+            pending = true
+            submit.text = "Checking…"
+            Ui.setEnabled(submit, false)
+            say("Checking the appeal…", true)
+            val req = JSONObject(ev.toString()).put("reason", why)
+            Ai.post(host, "hydrogen", LucentCore.nAppealRequest(req.toString())) { resp ->
+                pending = false
+                submit.text = "Submit Appeal"
+                Ui.setEnabled(submit, true)
+                val r = JSONObject(LucentCore.nApplyAppeal(ev.toString(), resp ?: ""))
+                when {
+                    !r.optBoolean("network") ->
+                        say("AI review is unreachable. Check the network connection and the key in Settings.", false)
+                    !r.optBoolean("approved") -> say(r.optString("reason").ifEmpty { "Appeal declined." }, false)
+                    else -> {
+                        dlg.dismiss()
+                        LucentGuardService.instance?.clearShield()
+                        host.toast(if (r.optBoolean("whitelisted")) "Approved — added $label to task whitelist" else "Appeal approved for this page")
+                        host.changed()
+                    }
+                }
+            }
+        }
+        dlg.cancel()
+        dlg.show()
+    }
+
+    // ---- Habits, shelves, limits -------------------------------------------------------------------
+
+    private val HABIT_TRIGGERS = intArrayOf(1, 2, 3)
+
+    fun habit(host: MainActivity, h: HabitItem?) {
+        val dlg = LucentDialog(host, if (h != null) "Edit Habit" else "New Habit")
+        val title = LabeledField(host, "Habit title", "Drink water and stretch", h?.title ?: "")
+        dlg.add(title.view)
+        var trigger = h?.trigger?.takeIf { it in HABIT_TRIGGERS } ?: 1
+        dlg.add(label(host, "Trigger event"))
+        dlg.add(gap(Segmented(host, listOf("System Unlock", "Idle 15 min", "After Block"), HABIT_TRIGGERS.indexOf(trigger)) {
+            trigger = HABIT_TRIGGERS[it]
+        }, host))
+        val tiny = LabeledField(host, "First 5-minute step (optional)", "Write Problem 1 variables", h?.tiny ?: "")
+        dlg.add(tiny.view)
+        val launch = LabeledField(host, "Link or app to open (optional)", "https://ocw.mit.edu or an app package", h?.launch ?: "",
+            InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI)
+        dlg.add(launch.view)
+        val pad = h?.pad?.copy() ?: LucentCore.tuning.copy(seed = LucentCore.randomSeed())
+        dlg.add(soundRow(host, pad))
+        if (h != null) {
+            dlg.leadingAction("Delete") {
+                dlg.dismiss()
+                LucentCore.nDeleteHabit(h.id)
+                host.deleted("${h.title} deleted")
+            }
+        }
+        dlg.action(if (h != null) "Save Changes" else "Save Habit", Btn.Primary) {
+            if (title.value.isEmpty()) {
+                title.error("Enter a title for this habit.")
+                title.edit.requestFocus()
+                return@action
+            }
+            LucentCore.nSaveHabit(JSONObject().put("id", h?.id ?: "").put("title", title.value).put("trigger", trigger)
+                .put("tiny", tiny.value).put("launch", launch.value).put("bucket", h?.bucket ?: 0).put("pad", pad.toJson()).toString())
+            dlg.dismiss()
+            host.changed()
+        }
+        dlg.cancel()
+        dlg.show()
+        if (h == null) title.edit.requestFocus()
+    }
+
+    fun shelfItem(host: MainActivity, item: ShelfItem?, kindForNew: Int) {
+        val dlg = LucentDialog(host, if (item != null) "Edit Shelf Item" else "Add Shelf Item")
+        var kind = item?.kind ?: kindForNew
+        val progress = LabeledField(host, "Progress", "Ep 1", item?.progress ?: if (kind == 1) "Ep 1" else "")
+        dlg.add(label(host, "Shelf"))
+        dlg.add(gap(Segmented(host, LucentCore.SHELF_KINDS, kind) { kind = it }, host))
+        val title = LabeledField(host, "Title", "Title of show, game, hobby, or task", item?.title ?: "")
+        val row = Ui.hbox(host).apply { gravity = android.view.Gravity.TOP }
+        row.addView(title.view, Ui.lp(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply { bottomMargin = host.px(12) })
+        row.addView(progress.view, Ui.lp(host.px(104)).apply { marginStart = host.px(8); bottomMargin = host.px(12) })
+        dlg.add(row)
+        val tiny = LabeledField(host, "First 5-minute step (optional)", "Start for 5 minutes", item?.tinyAction?.takeIf { it != "Start for 5 minutes" } ?: "")
+        dlg.add(tiny.view)
+        val launch = LabeledField(host, "Link or app to open (optional)", "Web link or app package", item?.launchTarget ?: "",
+            InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI)
+        dlg.add(launch.view)
+        if (item != null) {
+            dlg.leadingAction("Delete") {
+                dlg.dismiss()
+                LucentCore.nDeleteShelf(item.id)
+                host.deleted("Item removed from shelf")
+            }
+        }
+        dlg.action(if (item != null) "Save Changes" else "Add Item", Btn.Primary) {
+            if (title.value.isEmpty()) {
+                title.error("Enter a title for this item.")
+                title.edit.requestFocus()
+                return@action
+            }
+            LucentCore.nSaveShelf(JSONObject().put("id", item?.id ?: "").put("kind", kind).put("title", title.value)
+                .put("progress", progress.value).put("tiny", tiny.value).put("launch", launch.value).toString())
+            dlg.dismiss()
+            host.changed()
+        }
+        dlg.cancel()
+        dlg.show()
+        if (item == null) title.edit.requestFocus()
+    }
+
+    private val QUOTA_MINUTES = intArrayOf(0, 15, 30, 60)
+    private val CHECKIN_MINUTES = intArrayOf(0, 5, 10, 15, 30)
+
+    fun limit(host: MainActivity, svc: QuotaService?) {
+        val dlg = LucentDialog(host, if (svc != null) "Edit Limit" else "Add Limit")
+        val name = LabeledField(host, "Service name", "Short-Form Video", svc?.name ?: "")
+        val links = LabeledField(host, "Domains or apps", "x.com, tiktok.com, com.zhiliaoapp.musically", svc?.links ?: "",
+            InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI)
+        dlg.add(name.view)
+        dlg.add(links.view)
+        val mins = LabeledField(host, null, "0", ((svc?.limitSec ?: 900) / 60).toString(), InputType.TYPE_CLASS_NUMBER)
+        dlg.add(label(host, "Daily limit"))
+        lateinit var presets: Segmented
+        presets = Segmented(host, listOf("Block Always", "15 min", "30 min", "60 min"), QUOTA_MINUTES.indexOf(mins.value.toIntOrNull() ?: -1)) {
+            mins.edit.setText(QUOTA_MINUTES[it].toString())
+        }
+        dlg.add(gap(presets, host))
+        val minsRow = Ui.hbox(host)
+        minsRow.addView(mins.view, Ui.lp(host.px(88)).apply { bottomMargin = 0 })
+        minsRow.addView(Ui.text(host, "minutes per day (0 blocks always; resets at 0${LucentCore.settings.resetHour}:00)", TextType.Small, R.color.text_muted),
+            Ui.lp(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply { marginStart = host.px(10) })
+        dlg.add(gap(minsRow, host))
+        watch(mins) {
+            val i = QUOTA_MINUTES.indexOf(mins.value.toIntOrNull() ?: -1)
+            if (i != presets.selected) presets.select(i, false)
+        }
+        var checkin = (svc?.checkinSec ?: 0) / 60
+        dlg.add(label(host, "Check in every"))
+        dlg.add(gap(Segmented(host, listOf("Off", "5 min", "10 min", "15 min", "30 min"), CHECKIN_MINUTES.indexOf(checkin)) {
+            checkin = CHECKIN_MINUTES[it]
+        }, host))
+        if (svc != null) {
+            dlg.leadingAction("Delete") {
+                dlg.dismiss()
+                LucentCore.nDeleteService(svc.id)
+                host.deleted("Service limit deleted")
+            }
+        }
+        dlg.action(if (svc != null) "Save Changes" else "Save Limit", Btn.Primary) {
+            name.error(null)
+            mins.error(null)
+            if (name.value.isEmpty()) {
+                name.error("Enter a service name.")
+                name.edit.requestFocus()
+                return@action
+            }
+            val m = mins.value.toIntOrNull()
+            if (m == null || m !in 0..600) {
+                mins.error("Enter a daily limit in minutes (0–600; 0 blocks always).")
+                mins.edit.requestFocus()
+                return@action
+            }
+            LucentCore.nSaveService(JSONObject().put("id", svc?.id ?: "").put("name", name.value).put("links", links.value)
+                .put("limit_min", m).put("checkin_min", checkin).toString())
+            dlg.dismiss()
+            host.changed()
+        }
+        dlg.cancel()
+        dlg.show()
+        if (svc == null) name.edit.requestFocus()
+    }
+
+    // ---- Statistics --------------------------------------------------------------------------------
+
+    private val RULE_BUCKETS = listOf("Work", "Hobby", "Fun", "Mindless Drift")
+    private val DEFAULT_CATEGORY_NAMES = setOf("", "Work", "Hobby", "Fun", "Mindless Drift", "Communication", "System", "Uncategorized")
+
+    fun categories(host: MainActivity) {
+        val dlg = LucentDialog(host, "Activity Categories")
+        val list = Ui.vbox(host)
+        dlg.add(list)
+        fun fill() {
+            list.removeAllViews()
+            val rules = LucentCore.categoryRules()
+            if (rules.isEmpty()) {
+                list.addView(Ui.placeholder(host, "No custom category rules",
+                    "Override default categories or tap any category in Top Apps and Top Websites.", "Add Rule…") {
+                    dlg.dismiss(); categoryRule(host, null, null)
+                })
+                return
+            }
+            for (r in rules) {
+                val field = when (r.field) { "exe" -> "App"; "domain" -> "Website"; "title" -> "Title"; else -> "Any" }
+                val drift = r.category == "Mindless Drift"
+                val color = Ui.BUCKET_COLORS[if (drift) 3 else r.bucket.coerceIn(0, 2)]
+                list.addView(Ui.row(host, r.pattern, field, listOf(
+                    Ui.pill(host, r.category, color),
+                    Ui.button(host, "×", Btn.Neutral, ButtonSize.Icon) {
+                        LucentCore.nDeleteCategoryRule(r.id)
+                        fill()
+                        host.refresh()
+                        host.toast("Category rule removed") { if (LucentCore.nUndo()) { fill(); host.refresh() } }
+                    }.apply { contentDescription = "Remove ${r.pattern}" }
+                )) { dlg.dismiss(); categoryRule(host, r, null) })
+            }
+        }
+        fill()
+        dlg.action("Add Rule…", Btn.Primary) { dlg.dismiss(); categoryRule(host, null, null) }
+        dlg.cancel("Close")
+        dlg.show()
+    }
+
+    /** Categorize Activity / Edit Category Rule. [preset] fills the pattern from a tapped app or site. */
+    fun categoryRule(host: MainActivity, rule: CategoryRuleItem?, preset: Pair<String, Int>?) {
+        val dlg = LucentDialog(host, if (rule != null) "Edit Category Rule" else "Categorize Activity")
+        val pattern = LabeledField(host, "Match app, website, or keyword", "com.discord, youtube.com, or Blender",
+            rule?.pattern ?: preset?.first ?: "", InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI)
+        dlg.add(pattern.view)
+        var field = when (rule?.field) { "exe" -> 1; "domain" -> 2; "title" -> 3; null -> preset?.second ?: 0; else -> 0 }
+        dlg.add(label(host, "Match against"))
+        dlg.add(gap(Segmented(host, listOf("Any", "App", "Website", "Title"), field) { field = it }, host))
+        var bucket = when {
+            rule == null -> 0
+            rule.category == "Mindless Drift" -> 3
+            else -> rule.bucket.coerceIn(0, 2)
+        }
+        val name = LabeledField(host, "Category label (shown in charts & breakdowns)", "Work, Study, 3D Art, Gaming, or Mindless Drift",
+            rule?.category ?: "Work")
+        dlg.add(label(host, "Life bucket"))
+        dlg.add(gap(Segmented(host, RULE_BUCKETS, bucket) {
+            // Keep a custom label; replace one that is still a built-in default
+            if (name.value in DEFAULT_CATEGORY_NAMES) name.edit.setText(RULE_BUCKETS[it])
+            bucket = it
+        }, host))
+        dlg.add(name.view)
+        dlg.action(if (rule != null) "Save Changes" else "Save Rule", Btn.Primary) {
+            pattern.error(null)
+            name.error(null)
+            if (pattern.value.isEmpty()) {
+                pattern.error("Enter an app name, domain, or title keyword to match.")
+                pattern.edit.requestFocus()
+                return@action
+            }
+            if (name.value.isEmpty()) {
+                name.error("Enter a category name.")
+                name.edit.requestFocus()
+                return@action
+            }
+            val n = LucentCore.nSaveCategoryRule(JSONObject().put("id", rule?.id ?: "").put("pattern", pattern.value)
+                .put("field", field).put("bucket", bucket).put("category", name.value).toString())
+            dlg.dismiss()
+            host.refresh()
+            if (n > 0) host.toast("Recategorized " + Ui.count(n, "activity event", "activity events"))
+        }
+        dlg.cancel()
+        dlg.show()
+    }
+
+    private val GOAL_WINDOWS = intArrayOf(14, 20, 30)
+    private val GOAL_TARGETS = intArrayOf(0, 60, 75, 85)
+    private val GOAL_BASELINES = intArrayOf(5, 15, 30, 45)
+
+    fun goals(host: MainActivity) {
+        val s = LucentCore.settings
+        var window = s.goalWindow
+        var target = s.goalTarget
+        var baseline = s.goalBaseline
+        val dlg = LucentDialog(host, "Progress Goals")
+        val goalText = Ui.text(host, "", TextType.Small, R.color.text_muted)
+        val baseText = Ui.text(host, "", TextType.Small, R.color.text_muted)
+        fun sync() {
+            goalText.text = if (target <= 0) "Counts active days across the rolling window without a percentage target."
+            else {
+                val req = ((window * target + 50) / 100).coerceIn(1, window)
+                val rest = maxOf(0, window - req)
+                "$req of $window days meets the goal, leaving $rest " + if (rest == 1) "open rest day." else "open rest days."
+            }
+            baseText.text = "A day qualifies with any completed block, habit, or at least $baseline min of Work or Hobby."
+        }
+        dlg.add(label(host, "Rolling window"))
+        dlg.add(gap(Segmented(host, listOf("14 days", "20 days", "30 days"), GOAL_WINDOWS.indexOf(window)) { window = GOAL_WINDOWS[it]; sync() }, host))
+        dlg.add(label(host, "Consistency goal"))
+        dlg.add(gap(Segmented(host, listOf("Off", "60%", "75%", "85%"), GOAL_TARGETS.indexOf(target)) { target = GOAL_TARGETS[it]; sync() }, host, 6))
+        dlg.add(gap(goalText, host))
+        dlg.add(label(host, "Daily active baseline"))
+        dlg.add(gap(Segmented(host, listOf("5 min", "15 min", "30 min", "45 min"), GOAL_BASELINES.indexOf(baseline)) { baseline = GOAL_BASELINES[it]; sync() }, host, 6))
+        dlg.add(baseText)
+        sync()
+        dlg.action("Save Goals", Btn.Primary) {
+            LucentCore.saveSettings(JSONObject().put("goal_window", window).put("goal_target", target).put("goal_baseline", baseline))
+            dlg.dismiss()
+            host.refresh()
+        }
+        dlg.cancel()
+        dlg.show()
+    }
+
+    // ---- Settings ----------------------------------------------------------------------------------
+
+    fun deleteAll(host: MainActivity) {
+        val dlg = LucentDialog(host, "Delete All Local Data")
+        dlg.add(Ui.inlineMessage(host, "Permanently delete all blocks, habits, shelf items, quotas, and statistics?", R.color.accent_pink))
+        dlg.add(Ui.text(host, "This action cannot be undone.", TextType.Small, R.color.text_secondary))
+        dlg.action("Delete All Data", Btn.Destructive) {
+            LucentCore.nClearAllData()
+            LucentCore.loadSettings()
+            dlg.dismiss()
+            host.changed()
+            host.toast("All local data deleted")
+        }
+        dlg.cancel()
+        dlg.show()
+    }
+
+    fun geminiKey(host: MainActivity) {
+        val dlg = LucentDialog(host, "Gemini API Key")
+        val has = Ai.key(host).isNotBlank()
+        val key = LabeledField(host, "API key", if (has) "Saved — enter a new key to replace it" else "Paste your key", "",
+            InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD)
+        dlg.add(key.view)
+        dlg.add(Ui.text(host, "Used for AI checks of unknown apps and sites during Focused and Lockdown blocks, appeals, and exit reflections. Stored only on this device.",
+            TextType.Small, R.color.text_muted))
+        if (has) {
+            dlg.leadingAction("Remove") {
+                Ai.setKey(host, "")
+                dlg.dismiss()
+                host.refresh()
+                host.toast("AI review turned off")
+            }
+        }
+        dlg.action("Save Key", Btn.Primary) {
+            if (key.value.isEmpty()) {
+                key.error("Paste a Gemini API key.")
+                key.edit.requestFocus()
+                return@action
+            }
+            Ai.setKey(host, key.value)
+            dlg.dismiss()
+            host.refresh()
+        }
+        dlg.cancel()
+        dlg.show()
+        key.edit.requestFocus()
+    }
+
+    // ---- Schedule ----------------------------------------------------------------------------------
+
+    /** The desktop calendar's details card for one occurrence: what, when, and what to do with it. */
+    fun occurrence(host: MainActivity, a: AgendaItem) {
+        val t = LucentCore.task(a.taskId) ?: return
+        val today = Days.today()
+        val s = LucentCore.session()
+        val active = s.active && s.taskId == t.id && a.day == today
+        val dlg = LucentDialog(host, t.title)
+        if (active) dlg.add(gap(Ui.pill(host, "Active", host.col(R.color.accent_cyan)).apply {
+            layoutParams = Ui.lp(ViewGroup.LayoutParams.WRAP_CONTENT)
+        }, host))
+        dlg.add(Ui.keyValue(host, "When", LucentCore.nDayLabel(a.day) + ", " + Ui.span(a.start, a.dur)))
+        if (a.moved) {
+            val usual = Ui.parseHhmm(t.startTime).coerceAtLeast(0)
+            val (k, v) = if (a.seriesDay == a.day) "Usually" to Ui.span(usual, t.dur)
+            else "Moved from" to (LucentCore.nDayLabel(a.seriesDay).substringAfter(", ") + ", " + Ui.hhmm(usual))
+            dlg.add(Ui.keyValue(host, k, v))
+            dlg.add(gap(Ui.buttonRow(host, listOf(Ui.button(host, "Restore") {
+                val msg = LucentCore.nMoveTaskDay(t.id, a.seriesDay, a.seriesDay, usual, t.dur)
+                dlg.dismiss()
+                host.changed()
+                host.toast(msg) { if (LucentCore.nUndo()) host.changed() }
+            })).apply { setPadding(host.px(96), 0, 0, 0) }, host, 8))
+        }
+        dlg.add(Ui.keyValue(host, "Repeats", t.repeatLabel))
+        dlg.add(Ui.keyValue(host, "Life bucket", LucentCore.bucketLabel(t.bucket)))
+        dlg.add(Ui.keyValue(host, "Strictness", LucentCore.strictLabel(t.strict)))
+        if (t.tiny.isNotEmpty()) dlg.add(Ui.keyValue(host, "First step", t.tiny))
+        if (t.launch.isNotEmpty()) dlg.add(Ui.keyValue(host, "Opens", t.launch))
+        if (t.allowed.isNotEmpty() && t.strict != 1) dlg.add(Ui.keyValue(host, "Allowed apps", t.allowed))
+        val sound = Ui.hbox(host)
+        sound.addView(Ui.keyValue(host, "Sound", LucentCore.TIMBRES[t.pad.timbre.coerceIn(0, 3)] + " pad" + if (t.pad.tuned) ", tuned" else "")
+            .apply { layoutParams = Ui.lp(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f) })
+        sound.addView(Ui.button(host, "♪", Btn.Neutral, ButtonSize.Icon) { PadAudioPlayer.play(t.pad) }.apply { contentDescription = "Play sound" })
+        dlg.add(sound)
+        if (a.done) dlg.add(Ui.text(host, "Completed ✓", TextType.SmallBold, R.color.accent_mint).apply { setPadding(0, host.px(8), 0, 0) })
+
+        val actions = mutableListOf<View>()
+        if (!a.done && !active && a.day == today) {
+            actions.add(Ui.button(host, "Start") {
+                dlg.dismiss()
+                LucentCore.startTask(t.id, false)
+                if (t.launch.isNotEmpty()) IntentLauncher.launch(host, t.launch)
+                host.selectTab(MainActivity.TAB_TODAY)
+                host.changed()
+            })
+            actions.add(Ui.button(host, "5 min") {
+                dlg.dismiss()
+                LucentCore.startTask(t.id, true)
+                host.selectTab(MainActivity.TAB_TODAY)
+                host.changed()
+            })
+        }
+        actions.add(Ui.button(host, "Change This Day…") {
+            dlg.dismiss()
+            changeDay(host, t.title, a, t.repeating)
+        })
+        dlg.add(Ui.gapTop(Ui.buttonRow(host, actions), host, 12))
+
+        dlg.leadingAction("Delete") {
+            dlg.dismiss()
+            if (!t.repeating) {
+                LucentCore.nDeleteTask(t.id)
+                host.deleted("${t.title} deleted")
+            } else {
+                scope(host, t.title, "Delete it only on ${LucentCore.nDayLabel(a.seriesDay).substringAfter(", ")}, or delete the whole repeating block?",
+                    destructive = true, one = {
+                        LucentCore.nSkipTaskDay(t.id, a.seriesDay)
+                        host.deleted("${t.title} removed from ${LucentCore.nDayLabel(a.seriesDay).substringAfter(", ")}")
+                    }, all = {
+                        LucentCore.nDeleteTask(t.id)
+                        host.deleted("${t.title} deleted")
+                    })
+            }
+        }
+        dlg.action("Edit…") { dlg.dismiss(); BlockComposer.open(host, t) }
+        dlg.action("Close") { dlg.dismiss() }
+        dlg.show()
+    }
+
+    /** "Only this day, or every day?" — asked before a change to a repeating block. */
+    fun scope(host: MainActivity, title: String, question: String, destructive: Boolean, one: () -> Unit, all: () -> Unit) {
+        val dlg = LucentDialog(host, title)
+        dlg.add(Ui.text(host, question, TextType.Body, R.color.text_secondary))
+        dlg.action("Only This Day", if (destructive) Btn.Neutral else Btn.Primary) { dlg.dismiss(); one() }
+        dlg.action(if (destructive) "Whole Block" else "All Days", if (destructive) Btn.Destructive else Btn.Neutral) { dlg.dismiss(); all() }
+        dlg.cancel()
+        dlg.show()
+    }
+
+    /** Moves or resizes one day of a block: the phone's form of dragging it on the desktop calendar. */
+    private fun changeDay(host: MainActivity, title: String, a: AgendaItem, repeating: Boolean) {
+        val dlg = LucentDialog(host, if (repeating) "Change This Day" else "Move Block")
+        var day = a.day
+        var start = a.start
+        val dateBtn = Ui.button(host, LucentCore.nDayLabel(day), Btn.Neutral, ButtonSize.Regular) {}
+        val timeBtn = Ui.button(host, Ui.hhmm(start), Btn.Neutral, ButtonSize.Regular) {}
+        dateBtn.setOnClickListener {
+            val (y, m, d) = Days.ymd(day)
+            android.app.DatePickerDialog(host, { _, yy, mm, dd -> day = Days.of(yy, mm, dd); dateBtn.text = LucentCore.nDayLabel(day) }, y, m, d).show()
+        }
+        timeBtn.setOnClickListener {
+            android.app.TimePickerDialog(host, { _, hh, mi -> start = hh * 60 + mi; timeBtn.text = Ui.hhmm(start) }, start / 60, start % 60, true).show()
+        }
+        val dur = LabeledField(host, "Duration (min)", "25", a.dur.toString(), InputType.TYPE_CLASS_NUMBER)
+        dlg.add(label(host, "Date"))
+        dlg.add(gap(dateBtn.apply { layoutParams = Ui.lp() }, host))
+        dlg.add(label(host, "Start"))
+        dlg.add(gap(timeBtn.apply { layoutParams = Ui.lp() }, host))
+        dlg.add(dur.view)
+        if (repeating) dlg.add(Ui.text(host, "Other days of $title stay as they are.", TextType.Small, R.color.text_muted))
+        dlg.action("Save", Btn.Primary) {
+            val m = dur.value.toIntOrNull()
+            if (m == null || m !in 5..480) {
+                dur.error("Set a duration from 5 to 480 min.")
+                dur.edit.requestFocus()
+                return@action
+            }
+            val msg = LucentCore.nMoveTaskDay(a.taskId, a.seriesDay, day, start, m)
+            dlg.dismiss()
+            host.changed()
+            if (msg.isNotEmpty()) host.toast(msg) { if (LucentCore.nUndo()) host.changed() }
+        }
+        dlg.cancel()
+        dlg.show()
+    }
+}

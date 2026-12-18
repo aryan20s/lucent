@@ -11,15 +11,13 @@ import java.util.Locale
 import kotlin.math.roundToInt
 
 /**
- * Reusable controller for the by-default-closed collapsible Tune ▾ dropdown
- * shared by both TodayFragment and CalendarFragment.
+ * Drives one Warm Pad Tuning panel (view_tune_panel.xml). It edits only [config]: a block's own
+ * sound in the composer, or the default sound in Settings — never both at once.
  */
 class TunePanelController(
     root: View,
-    private val toggleButton: TextView,
-    private val getActiveConfig: () -> PadTuning,
-    private val onRandomize: () -> Unit,
-    private val onConfigChanged: () -> Unit
+    private val config: PadTuning,
+    private val onChanged: () -> Unit
 ) {
     /**
      * One stepped slider: its range, step, label and the PadTuning field it edits. The seek bar's
@@ -42,7 +40,6 @@ class TunePanelController(
 
     private class BoundParam(val param: TuneParam, val bar: SeekBar, val label: TextView)
 
-    private val panel: View = root.findViewById(R.id.tune_panel_root)
     private val pitchSlider: DualRangeSliderView = root.findViewById(R.id.slider_pitch_range)
     private val valPitch: TextView = root.findViewById(R.id.val_pitch_range)
     private val params: List<BoundParam> = PARAMS.map {
@@ -50,34 +47,26 @@ class TunePanelController(
     }
 
     init {
-        toggleButton.setOnClickListener {
-            val show = panel.visibility != View.VISIBLE
-            panel.visibility = if (show) View.VISIBLE else View.GONE
-            toggleButton.text = if (show) "Tune ▴" else "Tune ▾"
-            if (show) syncFromConfig()
-        }
-
+        root.findViewById<View>(R.id.tune_panel_root).visibility = View.VISIBLE
         root.findViewById<View>(R.id.tune_randomize_btn).setOnClickListener {
-            onRandomize()
+            config.seed = LucentCore.randomSeed()
+            onChanged()
+            PadAudioPlayer.play(config)
         }
-
         root.findViewById<View>(R.id.tune_reset_btn).setOnClickListener {
-            LucentCore.resetTuning()
-            val c = getActiveConfig()
-            c.copyTuningFrom(LucentCore.tuning)
+            config.resetTuning()
             syncFromConfig()
-            onConfigChanged()
-            PadAudioPlayer.play(c)
+            onChanged()
+            PadAudioPlayer.play(config)
         }
 
         pitchSlider.onChanged = { lo, hi ->
-            applyShared { minHz = lo; maxHz = hi }
+            config.minHz = lo
+            config.maxHz = hi
             valPitch.text = pitchLabel(lo, hi)
-            onConfigChanged()
+            onChanged()
         }
-        pitchSlider.onReleased = { _, _ ->
-            PadAudioPlayer.play(getActiveConfig())
-        }
+        pitchSlider.onReleased = { _, _ -> PadAudioPlayer.play(config) }
 
         params.forEach { b ->
             b.bar.max = b.param.steps
@@ -85,13 +74,13 @@ class TunePanelController(
                 override fun onProgressChanged(sb: SeekBar?, progress: Int, fromUser: Boolean) {
                     if (!fromUser) return
                     val v = b.param.valueAt(progress)
-                    applyShared { b.param.set(this, v) }
+                    b.param.set(config, v)
                     b.label.text = b.param.format(v)
-                    onConfigChanged()
+                    onChanged()
                 }
                 override fun onStartTrackingTouch(sb: SeekBar?) {}
                 override fun onStopTrackingTouch(sb: SeekBar?) {
-                    PadAudioPlayer.play(getActiveConfig())
+                    PadAudioPlayer.play(config)
                 }
             })
         }
@@ -99,18 +88,11 @@ class TunePanelController(
         syncFromConfig()
     }
 
-    private fun applyShared(block: PadTuning.() -> Unit) {
-        LucentCore.tuning.apply(block)
-        val c = getActiveConfig()
-        if (c !== LucentCore.tuning) c.apply(block)
-    }
-
     fun syncFromConfig() {
-        val c = getActiveConfig()
-        pitchSlider.setRange(c.minHz, c.maxHz)
-        valPitch.text = pitchLabel(c.minHz, c.maxHz)
+        pitchSlider.setRange(config.minHz, config.maxHz)
+        valPitch.text = pitchLabel(config.minHz, config.maxHz)
         params.forEach { b ->
-            val v = b.param.get(c)
+            val v = b.param.get(config)
             b.bar.progress = b.param.progressOf(v)
             b.label.text = b.param.format(v)
         }
