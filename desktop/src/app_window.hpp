@@ -21,6 +21,7 @@
 #include <shellapi.h>
 #include <wrl/client.h>
 
+#include <array>
 #include <atomic>
 #include <cstdint>
 #include <deque>
@@ -215,6 +216,16 @@ private:
     float draw_stats_progress(D2D1_RECT_F view, float y);
     float draw_stats_activity(D2D1_RECT_F view, float y);
     float draw_stats_input(D2D1_RECT_F view, float y);
+    // Progress statistics, one function per card (each returns the y below it)
+    float draw_progress_kpis(D2D1_RECT_F view, float y);
+    float draw_momentum_card(D2D1_RECT_F view, float y);
+    std::wstring momentum_readout(bool& highlighted) const;
+    void draw_consistency_strip(D2D1_RECT_F strip);
+    void draw_momentum_chart(D2D1_RECT_F chart, float label_top, float label_bottom);
+    void draw_bar_segments(D2D1_RECT_F full_bar, float total_h, const std::array<int64_t, 3>& seg_v);
+    float draw_balance_card(D2D1_RECT_F view, float y);
+    float draw_highlights_card(D2D1_RECT_F view, float y);
+    float draw_recent_sessions_card(D2D1_RECT_F view, float y);
     void draw_tune_panel(D2D1_RECT_F rect, PadConfig& target_cfg, bool is_composer);
     void draw_scrollbar(D2D1_RECT_F view);
     void draw_toast(float w, float h);
