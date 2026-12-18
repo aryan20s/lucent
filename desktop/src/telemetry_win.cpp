@@ -187,7 +187,21 @@ void WindowsTelemetry::handle_raw_input(HRAWINPUT hraw) {
         }
     } else if (raw.header.dwType == RIM_TYPEKEYBOARD) {
         const RAWKEYBOARD& k = raw.data.keyboard;
-        if ((k.Flags & RI_KEY_BREAK) == 0 && !sensitive_fg_.load(std::memory_order_relaxed)) {
+        // A held key auto-repeats as more key-downs with no key-up between them: count a key only
+        // when it goes down from up. Keys are told apart by scan code (E0 marks the extended
+        // twins, such as the right Ctrl). A key-up can go missing (it was released on the secure
+        // desktop), so a key-down after a longer gap than any auto-repeat counts again.
+        const size_t key = (k.MakeCode & 0xFFu) | ((k.Flags & RI_KEY_E0) ? 0x100u : 0u);
+        const ULONGLONG now_ms = GetTickCount64();
+        bool fresh = true;
+        if (k.Flags & RI_KEY_BREAK) {
+            key_down_ms_[key] = 0;
+            fresh = false;
+        } else {
+            fresh = key_down_ms_[key] == 0 || now_ms - key_down_ms_[key] > kRepeatGapMs;
+            key_down_ms_[key] = now_ms;
+        }
+        if (fresh && !sensitive_fg_.load(std::memory_order_relaxed)) {
             total_keys_.fetch_add(1, std::memory_order_relaxed);
             const int b = vk_to_bucket(k.VKey);
             if (b >= 0 && b < 30) {

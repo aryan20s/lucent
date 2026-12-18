@@ -72,6 +72,10 @@ private:
     std::atomic<bool> dirty_move_{false};
     std::atomic<bool> dirty_click_{false};
     std::array<std::atomic<uint32_t>, 30> key_buckets_{};
+    // Last key-down tick per scan code while held, 0 when up; only the input thread uses it.
+    // Windows repeats a held key at least every 400 ms after a first delay of at most 1 s.
+    static constexpr ULONGLONG kRepeatGapMs = 1500;
+    std::array<ULONGLONG, 512> key_down_ms_{};
     std::array<std::atomic<uint32_t>, TelemetryDelta::kGridCells> move_cells_{};
     std::array<std::atomic<uint32_t>, TelemetryDelta::kGridCells> click_cells_{};
 };
