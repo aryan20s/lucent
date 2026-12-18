@@ -41,6 +41,18 @@ bool AppWindow::create_d2d_resources() {
     if (!make_fmt(fmt_mono_, kPrimaryFont, DWRITE_FONT_WEIGHT_SEMI_BOLD, 12.0f)) return false;
     if (!make_fmt(fmt_mono_big_, kPrimaryFont, DWRITE_FONT_WEIGHT_SEMI_BOLD, 32.0f, DWRITE_TEXT_ALIGNMENT_TRAILING)) return false;
     if (!make_fmt(fmt_mono_right_, kPrimaryFont, DWRITE_FONT_WEIGHT_NORMAL, 12.0f, DWRITE_TEXT_ALIGNMENT_TRAILING)) return false;
+    if (!make_fmt(fmt_h2_center_, kPrimaryFont, DWRITE_FONT_WEIGHT_SEMI_BOLD, 14.5f, DWRITE_TEXT_ALIGNMENT_CENTER)) return false;
+    if (!make_fmt(fmt_small_mid_, kPrimaryFont, DWRITE_FONT_WEIGHT_NORMAL, 12.0f, DWRITE_TEXT_ALIGNMENT_CENTER)) return false;
+    // Wrapping text for the block details and longer hints: top-aligned, measured with a text layout
+    auto make_wrap = [&](ComPtr<IDWriteTextFormat>& out, DWRITE_FONT_WEIGHT w, float sz) -> bool {
+        if (FAILED(dwrite_->CreateTextFormat(kPrimaryFont, nullptr, w, DWRITE_FONT_STYLE_NORMAL,
+                                             DWRITE_FONT_STRETCH_NORMAL, sz, L"en-US", out.GetAddressOf()))) return false;
+        out->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_NEAR);
+        out->SetWordWrapping(DWRITE_WORD_WRAPPING_EMERGENCY_BREAK);
+        return true;
+    };
+    if (!make_wrap(fmt_wrap_small_, DWRITE_FONT_WEIGHT_NORMAL, 12.0f)) return false;
+    if (!make_wrap(fmt_wrap_h2_, DWRITE_FONT_WEIGHT_SEMI_BOLD, 14.5f)) return false;
     return true;
 }
 

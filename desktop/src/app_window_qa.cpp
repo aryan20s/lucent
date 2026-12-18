@@ -48,6 +48,26 @@ bool AppWindow::run_gpu_benchmark(const std::wstring& out_file) {
     auto r_today = bench_scene("Today", NavPage::Today, ModalKind::None, 500);
     auto r_stats = bench_scene("Stats (30-key heatmap)", NavPage::Stats, ModalKind::None, 500);
     auto r_modal = bench_scene("New Block Modal", NavPage::Schedule, ModalKind::NewBlock, 500);
+    // A busy week in the calendar (benchmark :memory: DB only): repeating, one-off and overlapping blocks
+    {
+        const int64_t today = local_day_of(now_epoch());
+        const char* titles[6] = {"Morning Review", "Deep Work", "Study Session", "Office Hours", "Practice", "Reading"};
+        for (int i = 0; i < 6; ++i) {
+            TaskBlock t{};
+            t.id = "bench_" + std::to_string(i);
+            t.title = titles[i];
+            t.start_time = hhmm_of(8 * 60 + i * 110);
+            t.duration_minutes = 25 + 15 * i;
+            t.end_time = SchedulerEngine::compute_end_hhmm(t.start_time, t.duration_minutes);
+            t.bucket = static_cast<LifeBucket>(i % 3);
+            t.repeat = (i % 2 == 0) ? RepeatRule::weekly(0x3Eu) : RepeatRule{};
+            t.start_date = day_key(today - (i % 2 == 0 ? 14 : -(i % 4)));
+            t.pad = settings_.default_pad;
+            db_.upsert_task(t);
+        }
+        reload_cache();
+    }
+    auto r_sched = bench_scene("Schedule Week", NavPage::Schedule, ModalKind::None, 500);
 
     // Maximized window benchmark (full monitor resolution!)
     ShowWindow(hwnd_, SW_SHOWMAXIMIZED);
@@ -60,6 +80,7 @@ bool AppWindow::run_gpu_benchmark(const std::wstring& out_file) {
     auto r_max_today = bench_scene("Maximized Today", NavPage::Today, ModalKind::None, 500);
     auto r_max_stats = bench_scene("Maximized Stats", NavPage::Stats, ModalKind::None, 500);
     auto r_max_modal = bench_scene("Maximized Modal", NavPage::Schedule, ModalKind::NewBlock, 500);
+    auto r_max_sched = bench_scene("Maximized Schedule", NavPage::Schedule, ModalKind::None, 500);
 
     // Also verify tray hide releases GPU swapchain cleanly
     hide_to_tray();
@@ -73,10 +94,12 @@ bool AppWindow::run_gpu_benchmark(const std::wstring& out_file) {
             << "normal_1060x700_today_fps=" << r_today.first << " (" << r_today.second << " ms/frame)\n"
             << "normal_1060x700_stats_fps=" << r_stats.first << " (" << r_stats.second << " ms/frame)\n"
             << "normal_1060x700_modal_fps=" << r_modal.first << " (" << r_modal.second << " ms/frame)\n"
+            << "normal_1060x700_schedule_week_fps=" << r_sched.first << " (" << r_sched.second << " ms/frame)\n"
             << "maximized_res=" << mw_px << "x" << mh_px << "\n"
             << "maximized_today_fps=" << r_max_today.first << " (" << r_max_today.second << " ms/frame)\n"
             << "maximized_stats_fps=" << r_max_stats.first << " (" << r_max_stats.second << " ms/frame)\n"
             << "maximized_modal_fps=" << r_max_modal.first << " (" << r_max_modal.second << " ms/frame)\n"
+            << "maximized_schedule_week_fps=" << r_max_sched.first << " (" << r_max_sched.second << " ms/frame)\n"
             << "tray_gpu_released=" << (tray_released_gpu ? "true" : "false") << "\n"
             << "tray_restored_ok=" << (restored_ok ? "true" : "false") << "\n";
     }
@@ -162,16 +185,43 @@ bool AppWindow::run_visual_qa(const std::wstring& out_dir) {
     strict_help_pinned_ = true;
     settle_and_snap(L"07b_modal_strict_hover");
     strict_help_pinned_ = false;
+    comp_more_open_ = true;
     tune_open_modal_ = true;
     tune_modal_anim_ = 1.0f;
+    render(true);
     render(true);
     modal_scroll_y_ = std::max(0.0f, modal_content_h_ - modal_viewport_h_);
     modal_scroll_target_ = modal_scroll_y_;
     settle_and_snap(L"07c_modal_tune_scrolled");
     tune_open_modal_ = false;
     tune_modal_anim_ = 0.0f;
+    comp_more_open_ = false;
     modal_scroll_y_ = 0.0f;
     modal_scroll_target_ = 0.0f;
+    // Repeats: every month on the Nth weekday until a date (with its picker), then weekly with a count
+    in_block_title_ = L"Budget check";
+    set_composer_repeat_kind(3);
+    comp_rep_unit_ = 2;
+    comp_rep_monthly_ = MonthlyBy::NthWeekday;
+    comp_rep_end_ = 1;
+    comp_until_ = comp_date_ + 28;
+    render(true);
+    open_mini_month(MiniMonthTarget::UntilDay, comp_until_, D2D1::RectF(0, 0, 0, 0));
+    settle_and_snap(L"07d_modal_repeat_monthly");
+    mm_.open = false;
+    comp_rep_unit_ = 1;
+    comp_rep_days_ = 0x2Au; // Mon, Wed, Fri
+    in_rep_every_ = L"2";
+    comp_rep_end_ = 2;
+    in_rep_count_ = L"12";
+    settle_and_snap(L"07e_modal_repeat_weekly");
+    // Problems are told where they are
+    in_block_time_ = L"25:00";
+    comp_rep_days_ = 0;
+    settle_and_snap(L"07f_modal_problems");
+    in_block_time_ = L"19:00";
+    set_composer_repeat_kind(0);
+    in_block_title_.clear();
     resize_win(740, 540);
     settle_and_snap(L"08_modal_small");
     resize_win(1060, 700);
@@ -191,7 +241,7 @@ bool AppWindow::run_visual_qa(const std::wstring& out_dir) {
         qa_t1.id = "qa_t1"; qa_t1.start_time = "14:00"; qa_t1.end_time = "14:45"; qa_t1.duration_minutes = 45;
         qa_t1.title = "Study Physics, Ch.4 Dynamics"; qa_t1.tiny_action = "Write Problem 1 variables";
         qa_t1.launch_target = "https://ocw.mit.edu"; qa_t1.bucket = LifeBucket::Work; qa_t1.strictness = Strictness::L2_Focused;
-        qa_t1.repeat_days_mask = 0x3Eu; // Weekdays
+        qa_t1.repeat = RepeatRule::weekly(0x3Eu); // Weekdays
         qa_t1.allowed_apps = "code.exe, obsidian.exe";
         qa_t1.pad = settings_.default_pad;
         db_.upsert_task(qa_t1);
@@ -200,7 +250,43 @@ bool AppWindow::run_visual_qa(const std::wstring& out_dir) {
         qa_t2.id = "qa_t2"; qa_t2.start_time = "18:00"; qa_t2.end_time = "18:30"; qa_t2.duration_minutes = 30;
         qa_t2.title = "Sketch Practice"; qa_t2.tiny_action = "Draw 1 cube";
         qa_t2.bucket = LifeBucket::Hobby; qa_t2.strictness = Strictness::L1_Gentle; qa_t2.pad = settings_.default_pad;
+        const int64_t qa_today = local_day_of(now_epoch());
+        qa_t2.start_date = day_key(qa_today);
         db_.upsert_task(qa_t2);
+
+        // Calendar layouts: a short daily block, a long one-off, an overlap that cascades, a monthly rule
+        // and a day moved on its own (isolated :memory: QA DB only)
+        TaskBlock qa_t3{};
+        qa_t3.id = "qa_t3"; qa_t3.title = "Morning Review"; qa_t3.start_time = "09:00"; qa_t3.duration_minutes = 20;
+        qa_t3.end_time = "09:20"; qa_t3.bucket = LifeBucket::Work; qa_t3.strictness = Strictness::L1_Gentle;
+        qa_t3.repeat = RepeatRule::weekly(0x3Eu); qa_t3.start_date = day_key(qa_today - 21); qa_t3.pad = settings_.default_pad;
+        qa_t3.exceptions.push_back(TaskException{day_key(monday_of(qa_today)), false, day_key(monday_of(qa_today)), "10:00", 20});
+        db_.upsert_task(qa_t3);
+
+        TaskBlock qa_t4{};
+        qa_t4.id = "qa_t4"; qa_t4.title = "Lab Report Draft"; qa_t4.start_time = "15:00"; qa_t4.duration_minutes = 90;
+        qa_t4.end_time = "16:30"; qa_t4.bucket = LifeBucket::Work; qa_t4.strictness = Strictness::L2_Focused;
+        qa_t4.start_date = day_key(monday_of(qa_today) + 2); qa_t4.pad = settings_.default_pad;
+        db_.upsert_task(qa_t4);
+
+        TaskBlock qa_t5{};
+        qa_t5.id = "qa_t5"; qa_t5.title = "Office Hours"; qa_t5.start_time = "14:30"; qa_t5.duration_minutes = 30;
+        qa_t5.end_time = "15:00"; qa_t5.bucket = LifeBucket::Work; qa_t5.strictness = Strictness::L1_Gentle;
+        qa_t5.start_date = day_key(qa_today); qa_t5.pad = settings_.default_pad;
+        db_.upsert_task(qa_t5);
+
+        TaskBlock qa_t6{};
+        qa_t6.id = "qa_t6"; qa_t6.title = "Read: The Overstory"; qa_t6.start_time = "16:00"; qa_t6.duration_minutes = 60;
+        qa_t6.end_time = "17:00"; qa_t6.bucket = LifeBucket::Fun; qa_t6.strictness = Strictness::L1_Gentle;
+        qa_t6.repeat = RepeatRule::weekly(0x01u); qa_t6.start_date = day_key(qa_today - 14); qa_t6.pad = settings_.default_pad;
+        db_.upsert_task(qa_t6);
+
+        TaskBlock qa_t7{};
+        qa_t7.id = "qa_t7"; qa_t7.title = "Budget Review"; qa_t7.start_time = "17:00"; qa_t7.duration_minutes = 25;
+        qa_t7.end_time = "17:25"; qa_t7.bucket = LifeBucket::Work; qa_t7.strictness = Strictness::L2_Focused;
+        qa_t7.repeat = RepeatRule::monthly_by(MonthlyBy::NthWeekday); qa_t7.start_date = day_key(qa_today - 28);
+        qa_t7.pad = settings_.default_pad;
+        db_.upsert_task(qa_t7);
 
         HabitTrigger qa_h{};
         qa_h.id = "qa_h1"; qa_h.title = "Desk Stretch & Water"; qa_h.tiny_action = "Stand up for 2 minutes";
@@ -287,6 +373,154 @@ bool AppWindow::run_visual_qa(const std::wstring& out_dir) {
     }
     page_ = NavPage::Today; settle_and_snap(L"11_today_active");
     page_ = NavPage::Schedule; settle_and_snap(L"12_schedule_populated");
+    {
+        // Calendar states: the side panel, a selected block, Day and Month views, quick add, the
+        // "this day or all days" question and the mini month
+        const int64_t qday = local_day_of(now_epoch());
+        cal_overview_open_ = true;
+        settle_and_snap(L"12d_schedule_overview");
+        cal_overview_open_ = false;
+        cal_select("qa_t3", monday_of(qday), monday_of(qday));
+        settle_and_snap(L"12e_schedule_selected_moved");
+        cal_select("qa_t1", qday, qday);
+        settle_and_snap(L"12e2_schedule_selected");
+        cal_clear_selection();
+        cal_set_view(0);
+        settle_and_snap(L"12f_schedule_day");
+        cal_set_view(2);
+        settle_and_snap(L"12g_schedule_month");
+        cal_set_view(1);
+        render(true);
+        cal_qa_ = CalQuickAdd{true, qday, 19 * 60 + 30, 20 * 60 + 15, 1, {}};
+        in_quick_title_ = L"Guitar Chord Changes";
+        focused_field_ = TextFieldId::QuickTitle;
+        settle_and_snap(L"12h_schedule_quick_add");
+        cal_close_popovers();
+        render(true);
+        for (const auto& hit : cal_event_hits_) {
+            const CalItem& it = cal_items_[static_cast<size_t>(hit.day_idx)][static_cast<size_t>(hit.item_idx)];
+            if (tasks_[it.task].id != "qa_t1") continue;
+            cal_ask_scope(CalScopeKind::Move, tasks_[it.task], it.o, hit.rect, []() {}, []() {});
+            break;
+        }
+        settle_and_snap(L"12i_schedule_scope");
+        cal_close_popovers();
+        render(true);
+        open_mini_month(MiniMonthTarget::CalendarRange, qday, D2D1::RectF(content_clip_.left + 128.0f, content_clip_.top + 42.0f,
+                                                                           content_clip_.left + 330.0f, content_clip_.top + 74.0f));
+        settle_and_snap(L"12j_schedule_mini_month");
+        mm_.open = false;
+        cal_step(1);
+        settle_and_snap(L"12k_schedule_next_week");
+        cal_go_today();
+    }
+    {
+        // The calendar's gestures through the real pointer handlers (DIP coordinates), checked in the QA DB
+        std::ofstream rep{std::filesystem::path(out_dir + L"\\qa_calendar_check.txt")};
+        const int64_t qday = local_day_of(now_epoch());
+        const int64_t mon = monday_of(qday);
+        cal_set_view(1);
+        render(true);
+        render(true);
+        const auto col_x = [&](int64_t day) {
+            for (const auto& [r, di] : cal_col_hits_) if (cal_first_ + di == day) return (r.left + r.right) * 0.5f;
+            return -1.0f;
+        };
+        const auto min_y = [&](int minute) { return cal_body_top_ + static_cast<float>(minute) / 60.0f * cal_hour_h_; };
+        const auto click_button = [&](const char* id) {
+            render(true);
+            const uint64_t hk = hash_id(id, std::strlen(id));
+            for (auto it = buttons_.rbegin(); it != buttons_.rend(); ++it) {
+                if (it->hash == hk && it->on_click) { auto cb = it->on_click; cb(); return true; }
+            }
+            return false;
+        };
+        const auto find_task = [&](const std::string& title) -> const TaskBlock* {
+            for (const auto& t : tasks_) if (t.title == title) return &t;
+            return nullptr;
+        };
+        const auto hit_of = [&](const std::string& id, int64_t day) -> const CalEventHit* {
+            for (const auto& h : cal_event_hits_) {
+                const CalItem& it = cal_items_[static_cast<size_t>(h.day_idx)][static_cast<size_t>(h.item_idx)];
+                if (tasks_[it.task].id == id && it.o.day == day) return &h;
+            }
+            return nullptr;
+        };
+        // Saturday 11:00 to 12:00 is empty in the QA week and in view
+        const int64_t sat = mon + 5, sun = mon + 6;
+        cal_scroll_y_ = cal_scroll_target_ = std::clamp(10.0f * cal_hour_h_, 0.0f, std::max(0.0f, cal_content_h_ - cal_viewport_h_));
+        render(true);
+        const float sx = col_x(sat);
+        on_mouse_move(sx, min_y(11 * 60 + 2));
+        on_mouse_down(sx, min_y(11 * 60 + 2));
+        on_mouse_move(sx, min_y(11 * 60 + 20));
+        on_mouse_move(sx, min_y(11 * 60 + 58));
+        on_mouse_up(sx, min_y(11 * 60 + 58));
+        const bool qa_open = cal_qa_.open && cal_qa_.day == sat && cal_qa_.start == 11 * 60 && cal_qa_.end == 12 * 60;
+        in_quick_title_ = L"QA Created";
+        cal_quick_add_commit();
+        const TaskBlock* created = find_task("QA Created");
+        const bool create_ok = qa_open && created && created->start_date == day_key(sat) && created->start_time == "11:00" &&
+                               created->duration_minutes == 60;
+        rep << "drag_create_quick_add=" << (create_ok ? "true" : "false") << "\n";
+        settle_and_snap(L"12l_schedule_selected_weekend");
+
+        // Move it to Sunday, 30 min later, then undo
+        render(true);
+        bool move_ok = false, undo_ok = false;
+        if (created) {
+            const std::string cid = created->id;
+            if (const CalEventHit* h = hit_of(cid, sat)) {
+                const float x0 = (h->rect.left + h->rect.right) * 0.5f, y0 = h->rect.top + 8.0f;
+                on_mouse_move(x0, y0);
+                on_mouse_down(x0, y0);
+                on_mouse_move(x0 + 3.0f, y0 + 6.0f);
+                on_mouse_move(col_x(sun), y0 + cal_hour_h_ * 0.5f);
+                on_mouse_up(col_x(sun), y0 + cal_hour_h_ * 0.5f);
+                const auto moved = db_.get_task(cid);
+                move_ok = moved && moved->start_date == day_key(sun) && moved->start_time == "11:30";
+                perform_undo();
+                const auto back = db_.get_task(cid);
+                undo_ok = back && back->start_date == day_key(sat) && back->start_time == "11:00";
+            }
+        }
+        rep << "drag_move_one_off=" << (move_ok ? "true" : "false") << "\n";
+        rep << "undo_move=" << (undo_ok ? "true" : "false") << "\n";
+
+        // Lengthen Tuesday's Morning Review by 30 min, on that day only
+        cal_scroll_y_ = cal_scroll_target_ = std::clamp(8.0f * cal_hour_h_, 0.0f, std::max(0.0f, cal_content_h_ - cal_viewport_h_));
+        render(true);
+        bool resize_ok = false;
+        if (const CalEventHit* h = hit_of("qa_t3", mon + 1)) {
+            const float x0 = (h->rect.left + h->rect.right) * 0.5f, y0 = h->full.bottom - 2.0f;
+            on_mouse_move(x0, y0);
+            on_mouse_down(x0, y0);
+            on_mouse_move(x0, y0 + 6.0f);
+            on_mouse_move(x0, y0 + cal_hour_h_ * 0.5f);
+            on_mouse_up(x0, y0 + cal_hour_h_ * 0.5f);
+            const bool asked = cal_scope_.open && cal_scope_.kind == CalScopeKind::Resize;
+            click_button("sc_one");
+            const auto t3 = db_.get_task("qa_t3");
+            const TaskException* ex = t3 ? find_exception(*t3, mon + 1) : nullptr;
+            resize_ok = asked && ex && !ex->skipped && ex->duration_minutes == 50 && ex->day == day_key(mon + 1) &&
+                        t3->duration_minutes == 20;
+        }
+        rep << "resize_this_day_only=" << (resize_ok ? "true" : "false") << "\n";
+
+        // Delete Wednesday's Morning Review only
+        cal_select("qa_t3", mon + 2, mon + 2);
+        render(true);
+        cal_delete_selected(D2D1::RectF(400.0f, 300.0f, 500.0f, 320.0f));
+        const bool del_asked = cal_scope_.open && cal_scope_.kind == CalScopeKind::Delete;
+        click_button("sc_one");
+        const auto t3 = db_.get_task("qa_t3");
+        const TaskException* skipped = t3 ? find_exception(*t3, mon + 2) : nullptr;
+        rep << "delete_this_day_only=" << ((del_asked && skipped && skipped->skipped) ? "true" : "false") << "\n";
+        render(true);
+        rep << "wednesday_gone_from_grid=" << (hit_of("qa_t3", mon + 2) == nullptr ? "true" : "false") << "\n";
+        cal_clear_selection();
+        cal_go_today();
+    }
     page_ = NavPage::Shelves; shelf_tab_ = 1; settle_and_snap(L"13_shelves_populated"); shelf_tab_ = 0;
     page_ = NavPage::Guard;
     in_guard_test_ = L"x.com";
@@ -423,6 +657,13 @@ bool AppWindow::run_visual_qa(const std::wstring& out_dir) {
                      static_cast<UINT>(std::max<LONG>(1, mrc.bottom - mrc.top)));
     page_ = NavPage::Today; modal_ = ModalKind::None;
     settle_and_snap(L"15_today_maximized");
+    page_ = NavPage::Schedule;
+    settle_and_snap(L"15b_schedule_maximized");
+    cal_select("qa_t1", local_day_of(now_epoch()), local_day_of(now_epoch()));
+    settle_and_snap(L"15c_schedule_maximized_selected");
+    cal_clear_selection();
+    resize_win(740, 540);
+    settle_and_snap(L"15d_schedule_small");
 
     // Capture Thermal Heatmaps (synthetic in isolated :memory: QA DB!) & Sightline Pill
     resize_win(1060, 700);

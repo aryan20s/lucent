@@ -30,6 +30,7 @@ add_library(lucent_jni SHARED
     "${LUCENT_CORE_DIR}/src/state_store.cpp"
     "${LUCENT_CORE_DIR}/src/sqlite_store.cpp"
     "${LUCENT_CORE_DIR}/src/scheduler.cpp"
+    "${LUCENT_CORE_DIR}/src/recurrence.cpp"
     "${LUCENT_CORE_DIR}/src/text_util.cpp"
 )
 

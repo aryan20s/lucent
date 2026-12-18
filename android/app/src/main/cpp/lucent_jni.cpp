@@ -166,10 +166,17 @@ Java_com_lucent_app_LucentCore_nativeUpsertTask(
     jstring jid, jstring jstart, jint dur_min, jstring jtitle, jstring jtiny,
     jstring jlaunch, jint strictness, jint bucket, jstring jseed, jint timbre) {
     std::lock_guard<std::mutex> lock(g_mu);
-    lucent::TaskBlock t{};
-    t.id = from_jstring(env, jid);
-    if (t.id.empty()) t.id = lucent::SqliteStore::generate_id("t");
+    const std::string id = from_jstring(env, jid);
+    // Editing keeps what this screen does not show (repeat rule, date, one-day changes, allowed apps)
+    const auto existing = id.empty() ? std::nullopt : g_db.get_task(id);
+    lucent::TaskBlock t = existing.value_or(lucent::TaskBlock{});
+    t.id = id.empty() ? lucent::SqliteStore::generate_id("t") : id;
     t.start_time = from_jstring(env, jstart);
+    if (!existing.has_value()) {
+        // A new block runs the next time its start comes round
+        const int64_t at = lucent::SchedulerEngine::next_epoch_for_hhmm(t.start_time, static_cast<int64_t>(std::time(nullptr)));
+        if (at > 0) t.start_date = lucent::day_key(lucent::local_day_of(at));
+    }
     t.end_time = lucent::SchedulerEngine::compute_end_hhmm(t.start_time, dur_min);
     t.duration_minutes = dur_min;
     t.title = from_jstring(env, jtitle);
@@ -177,7 +184,7 @@ Java_com_lucent_app_LucentCore_nativeUpsertTask(
     t.launch_target = from_jstring(env, jlaunch);
     t.strictness = static_cast<lucent::Strictness>(strictness);
     t.bucket = static_cast<lucent::LifeBucket>(bucket);
-    t.pad = g_db.load_settings().default_pad;
+    if (!existing.has_value()) t.pad = g_db.load_settings().default_pad;
     t.pad.seed = from_jstring(env, jseed);
     t.pad.timbre = static_cast<lucent::PadTimbre>(timbre % 4);
     return g_db.upsert_task(t) ? JNI_TRUE : JNI_FALSE;

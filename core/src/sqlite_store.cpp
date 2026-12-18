@@ -1,6 +1,7 @@
 #include "lucent/sqlite_store.hpp"
 #include "lucent/activity.hpp"
 #include "lucent/pad_synth.hpp"
+#include "lucent/recurrence.hpp"
 
 #include "sqlite3.h"
 
@@ -12,6 +13,7 @@
 #include <ctime>
 #include <random>
 #include <sstream>
+#include <unordered_map>
 
 namespace lucent {
 
@@ -195,7 +197,25 @@ bool SqliteStore::init_schema_locked() {
             repeat_days_mask INTEGER NOT NULL DEFAULT 0,
             last_completed_day TEXT NOT NULL DEFAULT '',
             allowed_apps TEXT NOT NULL DEFAULT '',
-            active_tiny INTEGER NOT NULL DEFAULT 0
+            active_tiny INTEGER NOT NULL DEFAULT 0,
+            start_date TEXT NOT NULL DEFAULT '',
+            repeat_rule TEXT NOT NULL DEFAULT ''
+        );
+
+        CREATE TABLE IF NOT EXISTS task_exceptions (
+            task_id TEXT NOT NULL,
+            series_day TEXT NOT NULL,
+            skipped INTEGER NOT NULL DEFAULT 0,
+            day TEXT NOT NULL DEFAULT '',
+            start_time TEXT NOT NULL DEFAULT '',
+            duration_minutes INTEGER NOT NULL DEFAULT 0,
+            PRIMARY KEY (task_id, series_day)
+        );
+
+        CREATE TABLE IF NOT EXISTS task_completions (
+            task_id TEXT NOT NULL,
+            day_bucket TEXT NOT NULL,
+            PRIMARY KEY (task_id, day_bucket)
         );
 
         CREATE TABLE IF NOT EXISTS habit_triggers (
@@ -395,7 +415,67 @@ bool SqliteStore::init_schema_locked() {
     exec_sql_locked("ALTER TABLE session_logs ADD COLUMN extended_from_tiny INTEGER NOT NULL DEFAULT 0;");
     exec_sql_locked("ALTER TABLE telemetry_state ADD COLUMN move_grid_blob BLOB;");
     exec_sql_locked("ALTER TABLE telemetry_state ADD COLUMN click_grid_blob BLOB;");
+    exec_sql_locked("ALTER TABLE tasks ADD COLUMN start_date TEXT NOT NULL DEFAULT '';");
+    // Added together with start_date: only a database from before repeat rules gets this column now
+    if (exec_sql_locked("ALTER TABLE tasks ADD COLUMN repeat_rule TEXT NOT NULL DEFAULT '';")) {
+        migrate_task_schedules_locked(static_cast<int64_t>(std::time(nullptr)));
+    }
     return true;
+}
+
+// Weekday masks become weekly RRULEs, and every one-off block gets the date it would next run:
+// its scheduled instant, the day it was completed, or the next time its start comes round.
+void SqliteStore::migrate_task_schedules_locked(int64_t now_epoch_s) {
+    struct Row { std::string id, start_time, last_done; int64_t sched = 0; int mask = 0; bool completed = false; };
+    std::vector<Row> rows;
+    sqlite3_stmt* st = nullptr;
+    if (sqlite3_prepare_v2(db_, "SELECT id, start_time, scheduled_epoch_s, repeat_days_mask, completed, last_completed_day FROM tasks;",
+                           -1, &st, nullptr) != SQLITE_OK) return;
+    while (sqlite3_step(st) == SQLITE_ROW) {
+        Row r;
+        r.id = col_text(st, 0);
+        r.start_time = col_text(st, 1);
+        r.sched = sqlite3_column_int64(st, 2);
+        r.mask = sqlite3_column_int(st, 3) & 0x7F;
+        r.completed = sqlite3_column_int(st, 4) != 0;
+        r.last_done = col_text(st, 5);
+        rows.push_back(std::move(r));
+    }
+    sqlite3_finalize(st);
+    if (rows.empty()) return;
+
+    const int64_t today = local_day_of(now_epoch_s);
+    exec_sql_locked("BEGIN IMMEDIATE;");
+    if (sqlite3_prepare_v2(db_, "UPDATE tasks SET repeat_rule=?, start_date=?, start_time=?, scheduled_epoch_s=0 WHERE id=?;",
+                           -1, &st, nullptr) != SQLITE_OK) {
+        exec_sql_locked("ROLLBACK;");
+        return;
+    }
+    for (const Row& r : rows) {
+        std::string rule, date, start = r.start_time;
+        if (r.mask == 0x7F) {
+            rule = format_rrule(RepeatRule::daily(), kNoDay);
+        } else if (r.mask != 0) {
+            rule = format_rrule(RepeatRule::weekly(static_cast<uint8_t>(r.mask)), kNoDay);
+        } else if (r.sched > 0) {
+            const std::tm tm = local_tm(r.sched);
+            date = day_key(local_day_of(r.sched));
+            start = hhmm_of(tm.tm_hour * 60 + tm.tm_min);
+        } else {
+            int64_t done_day = 0;
+            const int m = std::max(0, minute_of_day(r.start_time));
+            if (r.completed) date = parse_day_key(r.last_done, done_day) ? r.last_done : day_key(today);
+            else date = day_key(local_epoch_at(today, m) > now_epoch_s - 60 ? today : today + 1);
+        }
+        sqlite3_reset(st);
+        bind_text(st, 1, rule);
+        bind_text(st, 2, date);
+        bind_text(st, 3, start);
+        bind_text(st, 4, r.id);
+        sqlite3_step(st);
+    }
+    sqlite3_finalize(st);
+    exec_sql_locked("COMMIT;");
 }
 
 void SqliteStore::seed_defaults_locked() {
@@ -463,10 +543,26 @@ std::vector<TaskBlock> SqliteStore::list_tasks() const {
         "local_presence_check, in_todays_three, snooze_count, completed, active, status, "
         "scheduled_epoch_s, pad_seed, pad_timbre, pad_min_hz, pad_max_hz, pad_step_sec, "
         "pad_notes, pad_attack, pad_release, pad_warmth_hz, "
-        "repeat_days_mask, last_completed_day, allowed_apps, active_tiny "
+        "repeat_days_mask, last_completed_day, allowed_apps, active_tiny, start_date, repeat_rule "
         "FROM tasks ORDER BY start_time ASC, id ASC;";
 
+    std::unordered_map<std::string, std::vector<TaskException>> exceptions;
     sqlite3_stmt* st = nullptr;
+    if (sqlite3_prepare_v2(db_, "SELECT task_id, series_day, skipped, day, start_time, duration_minutes "
+                                "FROM task_exceptions ORDER BY series_day;", -1, &st, nullptr) == SQLITE_OK) {
+        while (sqlite3_step(st) == SQLITE_ROW) {
+            TaskException e{};
+            e.series_day = col_text(st, 1);
+            e.skipped = sqlite3_column_int(st, 2) != 0;
+            e.day = col_text(st, 3);
+            e.start_time = col_text(st, 4);
+            e.duration_minutes = sqlite3_column_int(st, 5);
+            exceptions[col_text(st, 0)].push_back(std::move(e));
+        }
+        sqlite3_finalize(st);
+    }
+
+    st = nullptr;
     if (sqlite3_prepare_v2(db_, sql, -1, &st, nullptr) != SQLITE_OK) return out;
 
     while (sqlite3_step(st) == SQLITE_ROW) {
@@ -491,10 +587,12 @@ std::vector<TaskBlock> SqliteStore::list_tasks() const {
         t.status = col_text(st, 17);
         t.scheduled_epoch_s = sqlite3_column_int64(st, 18);
         t.pad = pad_from_cols(st, 19);
-        t.repeat_days_mask = static_cast<uint8_t>(sqlite3_column_int(st, 28) & 0x7F);
         t.last_completed_day = col_text(st, 29);
         t.allowed_apps = col_text(st, 30);
         t.active_tiny = sqlite3_column_int(st, 31) != 0;
+        t.start_date = col_text(st, 32);
+        if (!parse_rrule(col_text(st, 33), t.repeat)) t.repeat = RepeatRule{};
+        if (auto it = exceptions.find(t.id); it != exceptions.end()) t.exceptions = std::move(it->second);
         out.push_back(std::move(t));
     }
     sqlite3_finalize(st);
@@ -522,8 +620,8 @@ bool SqliteStore::upsert_task(const TaskBlock& task) {
         "local_presence_check, in_todays_three, snooze_count, completed, active, status, "
         "scheduled_epoch_s, pad_seed, pad_timbre, pad_min_hz, pad_max_hz, pad_step_sec, "
         "pad_notes, pad_attack, pad_release, pad_warmth_hz, "
-        "repeat_days_mask, last_completed_day, allowed_apps"
-        ") VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) "
+        "repeat_days_mask, last_completed_day, allowed_apps, start_date, repeat_rule"
+        ") VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) "
         "ON CONFLICT(id) DO UPDATE SET "
         "start_time=excluded.start_time, end_time=excluded.end_time, duration_minutes=excluded.duration_minutes, "
         "title=excluded.title, definition_of_done=excluded.definition_of_done, context_cluster=excluded.context_cluster, "
@@ -536,13 +634,14 @@ bool SqliteStore::upsert_task(const TaskBlock& task) {
         "pad_max_hz=excluded.pad_max_hz, pad_step_sec=excluded.pad_step_sec, pad_notes=excluded.pad_notes, "
         "pad_attack=excluded.pad_attack, pad_release=excluded.pad_release, pad_warmth_hz=excluded.pad_warmth_hz, "
         "repeat_days_mask=excluded.repeat_days_mask, last_completed_day=excluded.last_completed_day, "
-        "allowed_apps=excluded.allowed_apps;";
+        "allowed_apps=excluded.allowed_apps, start_date=excluded.start_date, repeat_rule=excluded.repeat_rule;";
 
     sqlite3_stmt* st = nullptr;
     if (sqlite3_prepare_v2(db_, sql, -1, &st, nullptr) != SQLITE_OK) {
         last_error_ = sqlite3_errmsg(db_);
         return false;
     }
+    exec_sql_locked("BEGIN IMMEDIATE;");
 
     bind_text(st, 1, id);
     bind_text(st, 2, task.start_time);
@@ -572,13 +671,38 @@ bool SqliteStore::upsert_task(const TaskBlock& task) {
     sqlite3_bind_double(st, 26, p.attack_sec);
     sqlite3_bind_double(st, 27, p.release_sec);
     sqlite3_bind_double(st, 28, p.warmth_hz);
-    sqlite3_bind_int(st, 29, static_cast<int>(task.repeat_days_mask & 0x7Fu));
+    sqlite3_bind_int(st, 29, 0); // repeat_days_mask: superseded by repeat_rule
     bind_text(st, 30, task.last_completed_day);
     bind_text(st, 31, task.allowed_apps);
+    bind_text(st, 32, task.start_date);
+    bind_text(st, 33, format_rrule(task.repeat, task_first_day(task)));
 
-    const bool ok = sqlite3_step(st) == SQLITE_DONE;
+    bool ok = sqlite3_step(st) == SQLITE_DONE;
     if (!ok) last_error_ = sqlite3_errmsg(db_);
     sqlite3_finalize(st);
+
+    // The block's one-day changes are saved with it, replacing what was stored
+    if (ok && sqlite3_prepare_v2(db_, "DELETE FROM task_exceptions WHERE task_id=?;", -1, &st, nullptr) == SQLITE_OK) {
+        bind_text(st, 1, id);
+        ok = sqlite3_step(st) == SQLITE_DONE;
+        sqlite3_finalize(st);
+    }
+    if (ok && task_is_repeating(task) && !task.exceptions.empty() &&
+        sqlite3_prepare_v2(db_, "INSERT OR REPLACE INTO task_exceptions (task_id, series_day, skipped, day, start_time, "
+                                "duration_minutes) VALUES (?,?,?,?,?,?);", -1, &st, nullptr) == SQLITE_OK) {
+        for (const auto& e : task.exceptions) {
+            sqlite3_reset(st);
+            bind_text(st, 1, id);
+            bind_text(st, 2, e.series_day);
+            sqlite3_bind_int(st, 3, e.skipped ? 1 : 0);
+            bind_text(st, 4, e.day);
+            bind_text(st, 5, e.start_time);
+            sqlite3_bind_int(st, 6, std::max(0, e.duration_minutes));
+            if (sqlite3_step(st) != SQLITE_DONE) { ok = false; break; }
+        }
+        sqlite3_finalize(st);
+    }
+    exec_sql_locked(ok ? "COMMIT;" : "ROLLBACK;");
     return ok;
 }
 
@@ -586,11 +710,32 @@ bool SqliteStore::delete_task(const std::string& id) {
     std::lock_guard<std::mutex> lock(mu_);
     if (!db_) return false;
     sqlite3_stmt* st = nullptr;
+    // Completion history stays, so an undone delete keeps its ticks
+    if (sqlite3_prepare_v2(db_, "DELETE FROM task_exceptions WHERE task_id=?;", -1, &st, nullptr) == SQLITE_OK) {
+        bind_text(st, 1, id);
+        sqlite3_step(st);
+        sqlite3_finalize(st);
+    }
     if (sqlite3_prepare_v2(db_, "DELETE FROM tasks WHERE id=?;", -1, &st, nullptr) != SQLITE_OK) return false;
     bind_text(st, 1, id);
     const bool ok = sqlite3_step(st) == SQLITE_DONE;
     sqlite3_finalize(st);
     return ok;
+}
+
+std::unordered_set<std::string> SqliteStore::list_task_completions(const std::string& from_bucket,
+                                                                   const std::string& to_bucket) const {
+    std::lock_guard<std::mutex> lock(mu_);
+    std::unordered_set<std::string> out;
+    if (!db_) return out;
+    sqlite3_stmt* st = nullptr;
+    if (sqlite3_prepare_v2(db_, "SELECT task_id, day_bucket FROM task_completions WHERE day_bucket >= ? AND day_bucket <= ?;",
+                           -1, &st, nullptr) != SQLITE_OK) return out;
+    bind_text(st, 1, from_bucket);
+    bind_text(st, 2, to_bucket);
+    while (sqlite3_step(st) == SQLITE_ROW) out.insert(col_text(st, 0) + "|" + col_text(st, 1));
+    sqlite3_finalize(st);
+    return out;
 }
 
 bool SqliteStore::set_task_completed(const std::string& id, bool completed) {
@@ -612,12 +757,12 @@ bool SqliteStore::mark_task_completed_for_day(const std::string& id, const std::
     std::lock_guard<std::mutex> lock(mu_);
     if (!db_) return false;
     sqlite3_stmt* st = nullptr;
-    // Repeating blocks (repeat_days_mask != 0) record last_completed_day without retiring forever
+    // Repeating blocks record last_completed_day without retiring forever
     const char* sql =
         "UPDATE tasks SET "
-        "completed = CASE WHEN (repeat_days_mask & 127) != 0 THEN 0 ELSE 1 END, "
+        "completed = CASE WHEN repeat_rule != '' THEN 0 ELSE 1 END, "
         "active = 0, "
-        "status = CASE WHEN (repeat_days_mask & 127) != 0 THEN 'scheduled' ELSE 'completed' END, "
+        "status = CASE WHEN repeat_rule != '' THEN 'scheduled' ELSE 'completed' END, "
         "last_completed_day = ? "
         "WHERE id = ?;";
     if (sqlite3_prepare_v2(db_, sql, -1, &st, nullptr) != SQLITE_OK) return false;
@@ -625,6 +770,14 @@ bool SqliteStore::mark_task_completed_for_day(const std::string& id, const std::
     bind_text(st, 2, id);
     const bool ok = sqlite3_step(st) == SQLITE_DONE;
     sqlite3_finalize(st);
+    // Every completed day is kept, so the calendar can tick past days
+    if (ok && sqlite3_prepare_v2(db_, "INSERT OR IGNORE INTO task_completions (task_id, day_bucket) VALUES (?,?);",
+                                 -1, &st, nullptr) == SQLITE_OK) {
+        bind_text(st, 1, id);
+        bind_text(st, 2, day_bucket);
+        sqlite3_step(st);
+        sqlite3_finalize(st);
+    }
     return ok;
 }
 
@@ -1787,7 +1940,8 @@ bool SqliteStore::clear_all_user_data() {
     std::lock_guard<std::mutex> lock(mu_);
     if (!db_) return false;
     return exec_sql_locked(
-        "DELETE FROM tasks; DELETE FROM habit_triggers; DELETE FROM shelf_items; "
+        "DELETE FROM tasks; DELETE FROM task_exceptions; DELETE FROM task_completions; "
+        "DELETE FROM habit_triggers; DELETE FROM shelf_items; "
         "DELETE FROM service_groups; DELETE FROM usage_spans; DELETE FROM decision_cache; "
         "DELETE FROM activity_events; DELETE FROM category_rules; DELETE FROM session_logs; "
         "DELETE FROM milestone_events; DELETE FROM emergency_exits; DELETE FROM fired_reminders; "

@@ -125,12 +125,11 @@ float AppWindow::draw_page_today(D2D1_RECT_F view, float y) {
     const bool two_col = (w >= 780.0f && show_sugg_card);
 
     const int64_t now_s = now_epoch();
-    const int today_wday = SchedulerEngine::local_wday(now_s);
     const std::string today_bucket = sched_.day_bucket(now_s);
     std::vector<TaskBlock> todays_tasks;
     todays_tasks.reserve(tasks_.size());
     for (const auto& t : tasks_) {
-        if (t.active || task_scheduled_on_wday(t, today_wday)) {
+        if (t.active || sched_.occurrence_for_day(t, now_s).has_value()) {
             todays_tasks.push_back(t);
         }
     }
@@ -266,142 +265,6 @@ float AppWindow::draw_page_today(D2D1_RECT_F view, float y) {
     }
 
     return max_y + 8.0f;
-}
-
-float AppWindow::draw_page_schedule(D2D1_RECT_F view, float y) {
-    draw_text(L"Schedule & Habits", D2D1::RectF(view.left, y, view.right - 236.0f, y + kPageHeaderH), fmt_h1_.Get(), kTextPrimary);
-    draw_button(header_button(view.right - 110.0f - kMediumSpacing, y, 110.0f), L"New Habit…", "sc_nh", 0, [this]() { open_modal(ModalKind::NewHabit); });
-    draw_button(header_button(view.right, y, 110.0f), L"New Block…", "sc_nb", 1, [this]() { open_modal(ModalKind::NewBlock); });
-    y = below_page_header(y);
-
-    // Row trailing controls, right to left: [×][♪][Edit][Start | Active]
-    struct RowCtl { D2D1_RECT_F del, play, edit, start; float text_r; };
-    auto row_controls = [](D2D1_RECT_F r, bool with_start) {
-        RowCtl c{};
-        c.del = centered_in_row(r, r.right - kRowPadX, kRowButtonH, kRowButtonH);
-        c.play = centered_in_row(r, c.del.left - kRowBtnGap, 34.0f, kRowButtonH);
-        c.edit = centered_in_row(r, c.play.left - kRowBtnGap, 48.0f, kRowButtonH);
-        c.start = centered_in_row(r, c.edit.left - kRowBtnGap, 56.0f, kRowButtonH);
-        c.text_r = (with_start ? c.start.left : c.edit.left) - kLargeSpacing;
-        return c;
-    };
-
-    const float blocks_h = tasks_.empty() ? 156.0f : list_card_height(tasks_.size(), kRowTallH);
-    D2D1_RECT_F bc = D2D1::RectF(view.left, y, view.right, y + blocks_h);
-    draw_glass_card(bc);
-    draw_text(L"Time Blocks", card_title_band(bc, bc.left + kCardPadding, bc.right - kCardPadding), fmt_h2_.Get(), kTextSecondary);
-
-    if (tasks_.empty()) {
-        draw_placeholder_message(
-            D2D1::RectF(bc.left, bc.top + 40.0f, bc.right, bc.bottom - 8.0f),
-            L"No scheduled blocks",
-            L"Add a time block with an optional first step and target link.",
-            L"New Block…", "sc_emp_b", [this]() { open_modal(ModalKind::NewBlock); });
-    } else {
-        float ty = bc.top + kCardHeaderH;
-        int row_idx = 0;
-        const std::string today_bucket = sched_.day_bucket(now_epoch());
-        for (const auto& t : tasks_) {
-            const bool done_today = task_completed_for_day(t, today_bucket);
-            D2D1_RECT_F r = D2D1::RectF(bc.left + kCardPadding, ty, bc.right - kCardPadding, ty + kRowTallH);
-            const RowCtl ctl = row_controls(r, true);
-            if (t.active) {
-                draw_glass_well(r, true, kCornerRadius);
-            } else if (row_idx % 2 == 1) {
-                brush_->SetColor(kRowAltBg);
-                dc_->FillRoundedRectangle(D2D1::RoundedRect(r, kCornerRadius, kCornerRadius), brush_.Get());
-            } else {
-                draw_glass_well(r, false, kCornerRadius);
-            }
-            draw_text(to_wide(t.start_time), D2D1::RectF(r.left + kRowPadX, r.top + 7.0f, r.left + 64.0f, r.top + 27.0f), fmt_mono_.Get(), kTextSecondary);
-            draw_text(to_wide(std::to_string(t.duration_minutes) + " min"), D2D1::RectF(r.left + kRowPadX, r.top + 27.0f, r.left + 64.0f, r.bottom - 6.0f), fmt_small_.Get(), kTextMuted);
-            draw_text(to_wide(t.title + (done_today ? " ✓" : "")), D2D1::RectF(r.left + 72.0f, r.top + 7.0f, ctl.text_r, r.top + 27.0f),
-                      t.active ? fmt_body_bold_.Get() : fmt_body_.Get(), done_today ? kTextMuted : kTextPrimary);
-            std::string sub_meta = std::string(bucket_label(t.bucket)) + "   " + strictness_label(t.strictness);
-            if (task_is_repeating(t)) {
-                sub_meta += "   " + repeat_mask_label(t.repeat_days_mask);
-            }
-            if (!t.allowed_apps.empty()) {
-                const size_t n_wl = GuardEngine::parse_token_list(t.allowed_apps).size();
-                if (n_wl > 0) {
-                    sub_meta += "   " + std::to_string(n_wl) + (n_wl == 1 ? " allowed app" : " allowed apps");
-                }
-            }
-            draw_text(to_wide(sub_meta),
-                      D2D1::RectF(r.left + 72.0f, r.top + 27.0f, ctl.text_r, r.bottom - 6.0f), fmt_small_.Get(), kTextMuted);
-
-            if (t.active && !done_today) {
-                draw_pill(centered_in_row(r, ctl.start.right, ctl.start.right - ctl.start.left, kPillH),
-                          L"Active", rgba(84, 174, 255, 0.20f), kAccentCyan);
-            } else {
-                draw_button_dyn(ctl.start, L"Start", "sb_go_" + t.id, 0, [this, tid = t.id, target = t.launch_target]() {
-                    sched_.start_task(tid, false, now_epoch());
-                    settings_.off_duty = false;
-                    if (!target.empty()) PlatformWin::launch_target(target);
-                    reload_cache();
-                    switch_page(NavPage::Today);
-                });
-            }
-            draw_button_dyn(ctl.edit, L"Edit", "sb_ed_" + t.id, 0, [this, copy = t]() {
-                open_edit_task(copy);
-            });
-            draw_button_dyn(ctl.play, L"♪", "sb_pl_" + t.id, 0, [this, p = t.pad]() { play_pad_preview(p); });
-            draw_button_dyn(ctl.del, L"×", "sb_dl_" + t.id, 6, [this, copy = t]() {
-                delete_with_undo(L"Block deleted",
-                    [this, id = copy.id]() { db_.delete_task(id); reload_cache(); },
-                    [this, copy]() { db_.upsert_task(copy); reload_cache(); });
-            });
-            ty += kRowTallH + kRowGap;
-            ++row_idx;
-        }
-    }
-    y = bc.bottom + kSectionSpacing;
-
-    const float hab_h = habits_.empty() ? 156.0f : list_card_height(habits_.size(), kRowTallH);
-    D2D1_RECT_F hc = D2D1::RectF(view.left, y, view.right, y + hab_h);
-    draw_glass_card(hc);
-    draw_text(L"Event-Anchored Habits", card_title_band(hc, hc.left + kCardPadding, hc.right - kCardPadding), fmt_h2_.Get(), kTextSecondary);
-
-    if (habits_.empty()) {
-        draw_placeholder_message(
-            D2D1::RectF(hc.left, hc.top + 40.0f, hc.right, hc.bottom - 8.0f),
-            L"No event-anchored habits",
-            L"Trigger brief reminders on system unlock, idle return, or after a focus block.",
-            L"New Habit…", "sc_emp_h", [this]() { open_modal(ModalKind::NewHabit); });
-    } else {
-        float hy = hc.top + kCardHeaderH;
-        int row_idx = 0;
-        for (const auto& h : habits_) {
-            D2D1_RECT_F r = D2D1::RectF(hc.left + kCardPadding, hy, hc.right - kCardPadding, hy + kRowTallH);
-            const RowCtl ctl = row_controls(r, false);
-            if (row_idx % 2 == 1) {
-                brush_->SetColor(kRowAltBg);
-                dc_->FillRoundedRectangle(D2D1::RoundedRect(r, kCornerRadius, kCornerRadius), brush_.Get());
-            } else {
-                draw_glass_well(r, false, kCornerRadius);
-            }
-            draw_text(to_wide(trigger_type_label(h.trigger_type)), D2D1::RectF(r.left + kRowPadX, r.top, r.left + 114.0f, r.bottom), fmt_mono_.Get(), kAccentMint);
-            if (h.tiny_action.empty()) {
-                draw_text(to_wide(h.title), D2D1::RectF(r.left + 122.0f, r.top, ctl.text_r, r.bottom), fmt_body_.Get(), kTextPrimary);
-            } else {
-                draw_text(to_wide(h.title), D2D1::RectF(r.left + 122.0f, r.top + 7.0f, ctl.text_r, r.top + 27.0f), fmt_body_.Get(), kTextPrimary);
-                draw_text(to_wide(h.tiny_action), D2D1::RectF(r.left + 122.0f, r.top + 27.0f, ctl.text_r, r.bottom - 6.0f), fmt_small_.Get(), kTextMuted);
-            }
-
-            draw_button_dyn(ctl.edit, L"Edit", "sh_ed_" + h.id, 0, [this, copy = h]() {
-                open_edit_habit(copy);
-            });
-            draw_button_dyn(ctl.play, L"♪", "sh_pl_" + h.id, 0, [this, p = h.pad]() { play_pad_preview(p); });
-            draw_button_dyn(ctl.del, L"×", "sh_dl_" + h.id, 6, [this, copy = h]() {
-                delete_with_undo(L"Habit deleted",
-                    [this, id = copy.id]() { db_.delete_habit(id); reload_cache(); },
-                    [this, copy]() { db_.upsert_habit(copy); reload_cache(); });
-            });
-            hy += kRowTallH + kRowGap;
-            ++row_idx;
-        }
-    }
-    return hc.bottom + 8.0f;
 }
 
 float AppWindow::draw_page_shelves(D2D1_RECT_F view, float y) {
@@ -833,7 +696,7 @@ void AppWindow::draw_momentum_chart(D2D1_RECT_F chart, float label_top, float la
 
 // Work, Hobby, Fun stacked bottom-up with 2px gaps; the top segment takes the rounding remainder.
 void AppWindow::draw_bar_segments(D2D1_RECT_F full_bar, float total_h, const std::array<int64_t, 3>& seg_v) {
-    const D2D1_COLOR_F seg_c[3] = {kAccentSapphire, kAccentCyan, kAccentMint};
+    const D2D1_COLOR_F seg_c[3] = {kBucketWork, kBucketHobby, kBucketFun};
     const int64_t val = seg_v[0] + seg_v[1] + seg_v[2];
     int seg_cnt = 0;
     for (int64_t v : seg_v) if (v > 0) ++seg_cnt;
@@ -876,7 +739,7 @@ float AppWindow::draw_balance_card(D2D1_RECT_F view, float y) {
     const D2D1_RECT_F bbar = D2D1::RectF(l, bc.top + kCardHeaderH, r, bc.top + kCardHeaderH + 18.0f);
     draw_glass_well(bbar, false, 6.0f);
     const int64_t bvals[4] = {ps.work_seconds, ps.hobby_seconds, ps.fun_seconds, ps.drift_seconds};
-    const D2D1_COLOR_F bcols[4] = {kAccentSapphire, kAccentCyan, kAccentMint, kAccentPink};
+    const D2D1_COLOR_F bcols[4] = {kBucketWork, kBucketHobby, kBucketFun, kBucketDrift};
     const wchar_t* blbls[4] = {L"Work", L"Hobby", L"Fun", L"Drift"};
 
     if (bal_total > 0) {
@@ -962,8 +825,7 @@ float AppWindow::draw_recent_sessions_card(D2D1_RECT_F view, float y) {
         } else {
             draw_glass_well(row, false, kCornerRadius);
         }
-        const D2D1_COLOR_F bcol = (win.bucket == LifeBucket::Hobby) ? kAccentCyan
-            : (win.bucket == LifeBucket::Fun ? kAccentMint : kAccentSapphire);
+        const D2D1_COLOR_F bcol = bucket_color(win.bucket);
         // Leading bucket pill, title, then trailing state pill and duration
         const D2D1_RECT_F bucket_pill = centered_in_row(row, row.left + kRowPadX + 58.0f, 58.0f, kPillH);
         const D2D1_RECT_F dur_r = D2D1::RectF(row.right - kRowPadX - 58.0f, row.top, row.right - kRowPadX, row.bottom);
@@ -1008,13 +870,12 @@ float AppWindow::draw_stats_activity(D2D1_RECT_F view, float y) {
     y = draw_kpi_grid(view, y, kpis, 560.0f);
     auto cat_color = [](const std::string& cat, LifeBucket b, bool afk) -> D2D1_COLOR_F {
         if (afk) return rgba(120, 144, 174, 0.35f);
-        if (cat == "Mindless Drift") return kAccentPink;
-        if (cat == "Work") return kAccentSapphire;
-        if (cat == "Hobby") return kAccentCyan;
-        if (cat == "Fun") return kAccentMint;
+        if (cat == "Mindless Drift") return kBucketDrift;
+        if (cat == "Work") return kBucketWork;
+        if (cat == "Hobby") return kBucketHobby;
+        if (cat == "Fun") return kBucketFun;
         if (cat == "Communication") return kAccentAmber;
-        if (b == LifeBucket::Hobby) return kAccentCyan;
-        if (b == LifeBucket::Fun) return kAccentMint;
+        if (b == LifeBucket::Hobby || b == LifeBucket::Fun) return bucket_color(b);
         return rgba(154, 186, 224, 0.72f);
     };
 
@@ -1066,8 +927,8 @@ float AppWindow::draw_stats_activity(D2D1_RECT_F view, float y) {
 
     // Compact legend under timeline
     const std::pair<const wchar_t*, D2D1_COLOR_F> legend[5] = {
-        {L"Work", kAccentSapphire}, {L"Hobby", kAccentCyan}, {L"Fun", kAccentMint},
-        {L"Drift", kAccentPink}, {L"Away", rgba(120, 144, 174, 0.55f)}
+        {L"Work", kBucketWork}, {L"Hobby", kBucketHobby}, {L"Fun", kBucketFun},
+        {L"Drift", kBucketDrift}, {L"Away", rgba(120, 144, 174, 0.55f)}
     };
     float lx = tl_l;
     const float ly = bar_well.bottom + kLargeSpacing;

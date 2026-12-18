@@ -22,6 +22,7 @@ add_library(lucent_core STATIC
     src/state_store.cpp
     src/sqlite_store.cpp
     src/scheduler.cpp
+    src/recurrence.cpp
     src/activity.cpp
     src/guard_engine.cpp
     src/text_util.cpp

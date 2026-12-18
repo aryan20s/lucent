@@ -1,5 +1,6 @@
 #pragma once
 
+#include "lucent/recurrence.hpp"
 #include "lucent/sqlite_store.hpp"
 #include "lucent/types.hpp"
 
@@ -138,12 +139,12 @@ public:
     // Allow re-triggering a clock reminder in testing mode
     void clear_fired_today_cache() { fired_clock_keys_.clear(); store_.clear_fired_reminders(); }
 
+    // The occurrence of `t` on the logical day of now: the next one later today, else the last one
+    // earlier today (a legacy one-off block's only start), or none.
+    std::optional<Occurrence> occurrence_for_day(const TaskBlock& t, int64_t now_epoch_s) const;
+
 private:
-    // The start of `t` on the logical day of now (later today, else earlier today; a one-off
-    // block's scheduled start), or 0 if it has none that day.
-    int64_t occurrence_for_day(const TaskBlock& t, int64_t now_epoch_s) const;
-    void consume_occurrence(const TaskBlock& t, int64_t now_epoch_s);
-    bool occurrence_consumed(const TaskBlock& t, int64_t at_epoch_s) const;
+    bool occurrence_consumed(const TaskBlock& t, const Occurrence& o) const;
     SessionLog log_active_session(int64_t ended_s, int64_t dur_s, bool completed);
     void end_session() noexcept;
 

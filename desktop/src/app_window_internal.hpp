@@ -33,6 +33,16 @@ inline bool pt_in_rect(float x, float y, D2D1_RECT_F r) noexcept {
     return x >= r.left && x <= r.right && y >= r.top && y <= r.bottom;
 }
 
+// The shared colour of a life bucket (Rest has none of its own and draws as Work).
+inline D2D1_COLOR_F bucket_color(LifeBucket b) noexcept {
+    using namespace lucent::ui::theme;
+    switch (b) {
+    case LifeBucket::Hobby: return kBucketHobby;
+    case LifeBucket::Fun:   return kBucketFun;
+    default:                return kBucketWork;
+    }
+}
+
 // Card title band from `left` to `right`, at the shared title offset of card `c`.
 inline D2D1_RECT_F card_title_band(D2D1_RECT_F c, float left, float right) noexcept {
     using namespace lucent::ui::theme;
@@ -86,6 +96,45 @@ inline std::string now_timestamp_short() {
     std::snprintf(buf, sizeof(buf), "%02d-%02d %02d:%02d",
                   tm_val.tm_mon + 1, tm_val.tm_mday, tm_val.tm_hour, tm_val.tm_min);
     return std::string(buf);
+}
+
+// "45 min", "1 h", "1 h 30 min"
+inline std::string dur_text(int m) {
+    if (m < 60) return std::to_string(m) + " min";
+    if (m % 60 == 0) return std::to_string(m / 60) + " h";
+    return std::to_string(m / 60) + " h " + std::to_string(m % 60) + " min";
+}
+
+// "14:00 – 14:45"; a block that runs to midnight ends at 00:00
+inline std::string span_text(int start_min, int dur_min) {
+    return hhmm_of(start_min) + " – " + hhmm_of(std::min(start_min + dur_min, 24 * 60));
+}
+
+// "Today, Fri 18 Dec", "Tomorrow, …", "Yesterday, …", else the short date (with a year when not this one)
+inline std::string date_word(int64_t day, int64_t today) {
+    const int64_t d = day - today;
+    const char* rel = d == 0 ? "Today, " : (d == 1 ? "Tomorrow, " : (d == -1 ? "Yesterday, " : ""));
+    return rel + short_date(day, today);
+}
+
+// Whether a reminder sound differs from the default pad (its seed and timbre aside).
+inline bool pad_tuned(const PadConfig& p) noexcept {
+    const PadConfig d{};
+    return p.min_hz != d.min_hz || p.max_hz != d.max_hz || p.step_sec != d.step_sec || p.note_count != d.note_count ||
+           p.attack_sec != d.attack_sec || p.release_sec != d.release_sec || p.warmth_hz != d.warmth_hz;
+}
+
+// Why an Allowed apps list cannot be saved (a whole browser), or empty.
+inline std::wstring allowed_apps_problem(const std::string& list) {
+    for (const auto& tok : GuardEngine::parse_token_list(list)) {
+        const bool has_exe = tok.size() > 4 && tok.compare(tok.size() - 4, 4, ".exe") == 0;
+        const std::string stem = has_exe ? tok.substr(0, tok.size() - 4) : tok;
+        if (stem.find_first_of("./") != std::string::npos) continue; // sites and paths are fine
+        if (ActivityTracker::is_browser_exe(stem + ".exe")) {
+            return L"Browsers can't be allowed as a whole. Add sites instead, like wikipedia.org.";
+        }
+    }
+    return {};
 }
 
 inline std::wstring format_duration_hm(int64_t secs) {

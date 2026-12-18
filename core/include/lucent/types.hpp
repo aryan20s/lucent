@@ -61,6 +61,46 @@ struct MotifNote {
     float norm = 0.5f; // 0..1 position inside [min_hz, max_hz]
 };
 
+// How a block repeats: an iCalendar RRULE subset (FREQ, INTERVAL, BYDAY, BYMONTHDAY, BYSETPOS,
+// UNTIL, COUNT), anchored on the block's first day. Monthly rules take their day or weekday from it.
+enum class RepeatFreq : int { None = 0, Daily = 1, Weekly = 2, Monthly = 3 };
+enum class MonthlyBy : int { DayOfMonth = 0, NthWeekday = 1, LastWeekday = 2 };
+enum class RepeatEnd : int { Never = 0, Until = 1, Count = 2 };
+
+struct RepeatRule {
+    RepeatFreq freq = RepeatFreq::None;
+    int interval = 1;              // every N days / weeks / months
+    uint8_t weekdays = 0;          // Weekly: bit 0 = Sun .. bit 6 = Sat
+    MonthlyBy monthly = MonthlyBy::DayOfMonth;
+    RepeatEnd end = RepeatEnd::Never;
+    std::string until;             // YYYY-MM-DD, inclusive (RepeatEnd::Until)
+    int count = 0;                 // number of days (RepeatEnd::Count)
+
+    static RepeatRule daily(int every = 1) {
+        RepeatRule r; r.freq = RepeatFreq::Daily; r.interval = every; return r;
+    }
+    static RepeatRule weekly(uint8_t days, int every = 1) {
+        RepeatRule r; r.freq = RepeatFreq::Weekly; r.interval = every; r.weekdays = days; return r;
+    }
+    static RepeatRule monthly_by(MonthlyBy by, int every = 1) {
+        RepeatRule r; r.freq = RepeatFreq::Monthly; r.interval = every; r.monthly = by; return r;
+    }
+    bool operator==(const RepeatRule& o) const noexcept {
+        return freq == o.freq && interval == o.interval && weekdays == o.weekdays && monthly == o.monthly &&
+               end == o.end && until == o.until && count == o.count;
+    }
+    bool operator!=(const RepeatRule& o) const noexcept { return !(*this == o); }
+};
+
+// One day of a repeating block changed on its own: skipped, or moved to another day, time or length.
+struct TaskException {
+    std::string series_day;   // YYYY-MM-DD: the day of the series it replaces
+    bool skipped = false;
+    std::string day;          // YYYY-MM-DD it runs on instead
+    std::string start_time;   // HH:MM
+    int duration_minutes = 0;
+};
+
 struct TaskBlock {
     std::string id;
     std::string start_time = "16:30";
@@ -84,20 +124,16 @@ struct TaskBlock {
     bool in_todays_three = false;
     int snooze_count = 0;
     std::string status = "scheduled"; // scheduled | active | completed | parked_tomorrow | carried_over
-    int64_t scheduled_epoch_s = 0;    // Optional explicit epoch override (0 => derive from start_time HH:MM)
-    uint8_t repeat_days_mask = 0;     // 7-bit weekday bitmask: bit 0=Sun..bit 6=Sat (0=Once, 0x7F=Daily, 0x3E=Weekdays)
+    int64_t scheduled_epoch_s = 0;    // Legacy one-off start instant, used only while start_date is empty
+    std::string start_date;           // YYYY-MM-DD: a one-off block's date, or a repeating block's first day
+    RepeatRule repeat{};              // RepeatFreq::None = once
+    std::vector<TaskException> exceptions; // days of a repeating block changed on their own
     std::string last_completed_day;   // YYYY-MM-DD logical day bucket when repeating block was last completed
     std::string allowed_apps;         // Comma-separated per-block whitelist (e.g. "code.exe, blender.exe")
 };
 
 inline bool task_is_repeating(const TaskBlock& t) noexcept {
-    return (t.repeat_days_mask & 0x7Fu) != 0;
-}
-
-inline bool task_scheduled_on_wday(const TaskBlock& t, int tm_wday) noexcept {
-    if (!task_is_repeating(t)) return true;
-    if (tm_wday < 0 || tm_wday > 6) return false;
-    return (t.repeat_days_mask & static_cast<uint8_t>(1u << tm_wday)) != 0;
+    return t.repeat.freq != RepeatFreq::None;
 }
 
 inline bool task_completed_for_day(const TaskBlock& t, const std::string& day_bucket) noexcept {
@@ -107,6 +143,7 @@ inline bool task_completed_for_day(const TaskBlock& t, const std::string& day_bu
     return t.completed;
 }
 
+// Weekday names of a weekly mask, Monday first ("Mon, Wed, Fri"), or its usual name.
 inline std::string repeat_mask_label(uint8_t mask) {
     const uint8_t m = static_cast<uint8_t>(mask & 0x7Fu);
     if (m == 0) return "Once";

@@ -68,7 +68,13 @@ constexpr D2D1_COLOR_F kAccentCyan      = rgba(92,  212, 255, 0.96f);
 constexpr D2D1_COLOR_F kAccentMint      = rgba(110, 240, 207, 0.96f);
 constexpr D2D1_COLOR_F kAccentAmber     = rgba(255, 210, 122, 0.96f);
 constexpr D2D1_COLOR_F kAccentPink      = rgba(255, 146, 168, 0.96f);
-constexpr D2D1_COLOR_F kAccentViolet    = rgba(176, 142, 255, 0.90f);
+constexpr D2D1_COLOR_F kAccentViolet    = rgba(176, 142, 255, 0.96f);
+
+// Life buckets: one colour each in every chart, legend and pill. Hobby is violet so it never reads as Work's blue.
+constexpr D2D1_COLOR_F kBucketWork      = kAccentSapphire;
+constexpr D2D1_COLOR_F kBucketHobby     = kAccentViolet;
+constexpr D2D1_COLOR_F kBucketFun       = kAccentMint;
+constexpr D2D1_COLOR_F kBucketDrift     = kAccentPink;
 
 // KDE HIG consistent spacing units (smallSpacing / mediumSpacing / largeSpacing / cornerRadius)
 constexpr float kSmallSpacing           = 4.0f;

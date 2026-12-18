@@ -83,16 +83,52 @@ std::string late_reason(const std::string& spec, int64_t missed_sec) {
     return (mins_late <= 0) ? spec : ("Missed " + std::to_string(mins_late) + " min ago (" + spec + ")");
 }
 
-// One-shot tasks fire once per scheduled instant; repeating ones once per calendar day + time.
-std::string task_fire_key(const TaskBlock& t, bool repeating, const std::string& day_key, const std::string& hhmm) {
-    return (!repeating && t.scheduled_epoch_s > 0)
-        ? ("task::" + t.id + "::" + std::to_string(t.scheduled_epoch_s))
-        : ("task::" + t.id + "::" + day_key + "::" + hhmm);
+// A one-off block saved before dates had only its start instant.
+bool legacy_instant(const TaskBlock& t) noexcept {
+    return !task_is_repeating(t) && t.start_date.empty() && t.scheduled_epoch_s > 0;
 }
 
-// The fire key of the occurrence of `t` that starts at `at_epoch_s`.
-std::string occurrence_key(const TaskBlock& t, int64_t at_epoch_s) {
-    return task_fire_key(t, task_is_repeating(t), SqliteStore::compute_day_bucket(at_epoch_s, 0), t.start_time);
+// A legacy instant fires once; every other start fires once per calendar day and start time.
+std::string occurrence_key(const TaskBlock& t, const Occurrence& o) {
+    return legacy_instant(t)
+        ? ("task::" + t.id + "::" + std::to_string(t.scheduled_epoch_s))
+        : ("task::" + t.id + "::" + day_key(o.day) + "::" + hhmm_of(o.start_min));
+}
+
+// The block as it runs on one occurrence (a day changed on its own may have its own length).
+TaskBlock as_occurrence(const TaskBlock& t, const Occurrence& o) {
+    TaskBlock out = t;
+    out.duration_minutes = o.duration_min;
+    out.start_time = hhmm_of(o.start_min);
+    return out;
+}
+
+// The next start of `t` after `after_s`, passing over the rest of a logical day already completed.
+Occurrence next_task_occurrence(const TaskBlock& t, int64_t after_s, int reset_hour_local) {
+    if (!task_is_repeating(t)) {
+        if (t.completed) return {};
+        if (t.start_date.empty() && t.scheduled_epoch_s <= 0) {
+            // Undated: the next time its start comes round, as before dates existed
+            const int64_t at = SchedulerEngine::next_epoch_for_hhmm(t.start_time, after_s);
+            if (at <= 0) return {};
+            const int m = std::max(0, minute_of_day(t.start_time));
+            return {local_day_of(at), local_day_of(at), m, std::max(1, t.duration_minutes), false, at};
+        }
+        return next_occurrence_after(t, after_s, after_s);
+    }
+    const std::string today_logical = SqliteStore::compute_day_bucket(after_s, reset_hour_local);
+    const bool done_today = task_completed_for_day(t, today_logical);
+    int64_t after = after_s;
+    for (int guard = 0; guard < 64; ++guard) {
+        const Occurrence o = next_occurrence_after(t, after, after_s);
+        if (o.start_epoch_s <= 0) return {};
+        if (done_today && SqliteStore::compute_day_bucket(o.start_epoch_s, reset_hour_local) == today_logical) {
+            after = o.start_epoch_s;
+            continue;
+        }
+        return o;
+    }
+    return {};
 }
 
 std::string habit_fire_key(const HabitTrigger& h, const std::string& day_key) {
@@ -127,35 +163,38 @@ bool SchedulerEngine::start_task(const std::string& task_id, bool tiny_5min, int
     if (is_session_task(task_id)) return true;
     const auto task_opt = store_.get_task(task_id);
     if (!task_opt.has_value()) return false;
-    consume_occurrence(*task_opt, now_epoch_s);
+    const auto occ = occurrence_for_day(*task_opt, now_epoch_s);
+    if (occ.has_value()) {
+        const std::string key = occurrence_key(*task_opt, *occ);
+        store_.mark_reminder_fired(key, now_epoch_s);
+        fired_clock_keys_.insert(key);
+    }
     store_.set_active_task(task_opt->id, tiny_5min);
-    session_ = session_for_task(*task_opt, tiny_5min, now_epoch_s);
+    // A day changed on its own runs for its own length
+    session_ = session_for_task(occ.has_value() ? as_occurrence(*task_opt, *occ) : *task_opt, tiny_5min, now_epoch_s);
     return true;
 }
 
-int64_t SchedulerEngine::occurrence_for_day(const TaskBlock& t, int64_t now_epoch_s) const {
-    if (!task_is_repeating(t) && t.scheduled_epoch_s > 0) return t.scheduled_epoch_s; // its only start
-    const std::string today = day_bucket(now_epoch_s);
-    const int64_t next = next_epoch_for_task(t, now_epoch_s, reset_hour_);
-    if (next > 0 && day_bucket(next) == today) return next;
-    const int64_t earlier = today_epoch_for_hhmm(t.start_time, now_epoch_s);
-    if (earlier > 0 && earlier <= now_epoch_s && day_bucket(earlier) == today &&
-        task_scheduled_on_wday(t, to_local_tm(earlier).tm_wday)) {
-        return earlier;
+std::optional<Occurrence> SchedulerEngine::occurrence_for_day(const TaskBlock& t, int64_t now_epoch_s) const {
+    if (legacy_instant(t)) {
+        const std::tm at = to_local_tm(t.scheduled_epoch_s);
+        return Occurrence{local_day_of(t.scheduled_epoch_s), local_day_of(t.scheduled_epoch_s), at.tm_hour * 60 + at.tm_min,
+                          std::max(1, t.duration_minutes), false, t.scheduled_epoch_s}; // its only start
     }
-    return 0;
+    int64_t logical = 0;
+    if (!parse_day_key(day_bucket(now_epoch_s), logical)) return std::nullopt;
+    const int64_t from = local_epoch_at(logical, reset_hour_ * 60);
+    const int64_t to = local_epoch_at(logical + 1, reset_hour_ * 60);
+    const auto occs = occurrences_starting(t, from, to, now_epoch_s);
+    for (const auto& o : occs) {
+        if (o.start_epoch_s > now_epoch_s) return o; // later today first
+    }
+    if (!occs.empty()) return occs.back();
+    return std::nullopt;
 }
 
-void SchedulerEngine::consume_occurrence(const TaskBlock& t, int64_t now_epoch_s) {
-    const int64_t at = occurrence_for_day(t, now_epoch_s);
-    if (at <= 0) return;
-    const std::string key = occurrence_key(t, at);
-    store_.mark_reminder_fired(key, now_epoch_s);
-    fired_clock_keys_.insert(key);
-}
-
-bool SchedulerEngine::occurrence_consumed(const TaskBlock& t, int64_t at_epoch_s) const {
-    const std::string key = occurrence_key(t, at_epoch_s);
+bool SchedulerEngine::occurrence_consumed(const TaskBlock& t, const Occurrence& o) const {
+    const std::string key = occurrence_key(t, o);
     return fired_clock_keys_.count(key) > 0 || store_.has_reminder_fired(key);
 }
 
@@ -283,17 +322,14 @@ SchedulerTickResult SchedulerEngine::tick(int dt_sec, int64_t now_epoch_s) {
     for (const auto& t : store_.list_tasks()) {
         if (t.status == "parked_tomorrow") continue;
         if (task_completed_for_day(t, logical_day)) continue;
-        if (!task_scheduled_on_wday(t, now_tm.tm_wday)) continue;
-        const bool repeating = task_is_repeating(t);
-        const bool due = (!repeating && t.scheduled_epoch_s > 0)
-            ? (now_epoch_s >= t.scheduled_epoch_s && now_epoch_s < t.scheduled_epoch_s + 60)
-            : (t.start_time == now_hhmm);
-        if (!due) continue;
-        const std::string key = task_fire_key(t, repeating, day_key, now_hhmm);
-        if (store_.has_reminder_fired(key) || !fired_clock_keys_.insert(key).second) continue;
-        store_.mark_reminder_fired(key, now_epoch_s);
-        if (is_session_task(t.id)) continue;
-        res.fired_reminders.push_back(make_reminder(SqliteStore::generate_id("rem"), t, t.start_time, now_epoch_s));
+        for (const auto& o : occurrences_starting(t, now_epoch_s - 59, now_epoch_s + 1, now_epoch_s)) {
+            const std::string key = occurrence_key(t, o);
+            if (store_.has_reminder_fired(key) || !fired_clock_keys_.insert(key).second) continue;
+            store_.mark_reminder_fired(key, now_epoch_s);
+            if (is_session_task(t.id)) continue;
+            res.fired_reminders.push_back(make_reminder(SqliteStore::generate_id("rem"), as_occurrence(t, o),
+                                                        hhmm_of(o.start_min), now_epoch_s));
+        }
     }
 
     for (const auto& h : store_.list_habits()) {
@@ -314,32 +350,32 @@ MissedRemindersResult SchedulerEngine::collect_missed_reminders(int64_t now_epoc
     MissedRemindersResult out{};
     const std::string day_key = SqliteStore::compute_day_bucket(now_epoch_s, 0);
     const std::string logical_day = day_bucket(now_epoch_s);
+    const int64_t midnight = local_epoch_at(local_day_of(now_epoch_s), 0);
 
-    const std::tm now_tm = to_local_tm(now_epoch_s);
     for (const auto& t : store_.list_tasks()) {
         if (t.status == "parked_tomorrow") continue;
         if (task_completed_for_day(t, logical_day)) continue;
-        if (!task_scheduled_on_wday(t, now_tm.tm_wday)) continue;
-        const bool repeating = task_is_repeating(t);
-        int64_t sched_s = repeating ? 0 : t.scheduled_epoch_s;
-        if (sched_s <= 0) {
-            sched_s = today_epoch_for_hhmm(t.start_time, now_epoch_s);
+        // Starts earlier today; a legacy one-off instant from an earlier day is reported once
+        std::vector<Occurrence> starts = occurrences_starting(t, midnight, now_epoch_s + 1, now_epoch_s);
+        if (legacy_instant(t) && t.scheduled_epoch_s < midnight) {
+            starts.push_back(*occurrence_for_day(t, now_epoch_s));
         }
-        if (sched_s <= 0 || sched_s > now_epoch_s) continue;
+        for (const auto& o : starts) {
+            const std::string key = occurrence_key(t, o);
+            if (store_.has_reminder_fired(key) || fired_clock_keys_.count(key) > 0) continue;
 
-        const int64_t missed_sec = now_epoch_s - sched_s;
-        const std::string key = task_fire_key(t, repeating, day_key, t.start_time);
-        if (store_.has_reminder_fired(key) || fired_clock_keys_.count(key) > 0) continue;
+            store_.mark_reminder_fired(key, now_epoch_s);
+            fired_clock_keys_.insert(key);
+            if (is_session_task(t.id)) continue;
 
-        store_.mark_reminder_fired(key, now_epoch_s);
-        fired_clock_keys_.insert(key);
-        if (is_session_task(t.id)) continue;
-
-        if (day_bucket(sched_s) == logical_day && missed_sec <= recent_window_sec) {
-            out.fire_now.push_back(make_reminder(SqliteStore::generate_id("rem"), t,
-                                                 late_reason(t.start_time, missed_sec), now_epoch_s));
-        } else {
-            out.stale_carryover_titles.push_back(t.title);
+            const int64_t missed_sec = now_epoch_s - o.start_epoch_s;
+            if (day_bucket(o.start_epoch_s) == logical_day && missed_sec <= recent_window_sec) {
+                const TaskBlock run = as_occurrence(t, o);
+                out.fire_now.push_back(make_reminder(SqliteStore::generate_id("rem"), run,
+                                                     late_reason(run.start_time, missed_sec), now_epoch_s));
+            } else {
+                out.stale_carryover_titles.push_back(t.title);
+            }
         }
     }
 
@@ -458,33 +494,7 @@ int SchedulerEngine::local_wday(int64_t now_epoch_s) {
 }
 
 int64_t SchedulerEngine::next_epoch_for_task(const TaskBlock& task, int64_t now_epoch_s, int reset_hour_local) {
-    if (!task_is_repeating(task)) {
-        if (task.completed) return 0;
-        return task.scheduled_epoch_s > now_epoch_s
-            ? task.scheduled_epoch_s
-            : next_epoch_for_hhmm(task.start_time, now_epoch_s);
-    }
-    int h = 0, m = 0;
-    if (!parse_hhmm(task.start_time, h, m)) return 0;
-    const std::string today_logical = SqliteStore::compute_day_bucket(now_epoch_s, reset_hour_local);
-
-    for (int offset = 0; offset <= 7; ++offset) {
-        std::tm tm_val = to_local_tm(now_epoch_s);
-        tm_val.tm_mday += offset;
-        tm_val.tm_hour = h;
-        tm_val.tm_min = m;
-        tm_val.tm_sec = 0;
-        tm_val.tm_isdst = -1;
-        const std::time_t cand = std::mktime(&tm_val);
-        if (cand == static_cast<std::time_t>(-1)) continue;
-        const int64_t cand_s = static_cast<int64_t>(cand);
-        if (cand_s <= now_epoch_s) continue;
-        if (!task_scheduled_on_wday(task, tm_val.tm_wday)) continue;
-        const std::string cand_day = SqliteStore::compute_day_bucket(cand_s, reset_hour_local);
-        if (cand_day == today_logical && task_completed_for_day(task, today_logical)) continue;
-        return cand_s;
-    }
-    return 0;
+    return next_task_occurrence(task, now_epoch_s, reset_hour_local).start_epoch_s;
 }
 
 std::vector<ReminderEvent> SchedulerEngine::upcoming_clock_reminders(int64_t now_epoch_s) const {
@@ -494,12 +504,13 @@ std::vector<ReminderEvent> SchedulerEngine::upcoming_clock_reminders(int64_t now
         if (t.status == "parked_tomorrow") continue;
         if (!task_is_repeating(t) && t.completed) continue;
         // Skip starts already used up: fired, or begun early (then stopped or still running)
-        int64_t fire_at = next_epoch_for_task(t, now_epoch_s, reset_hour_);
-        for (int hops = 0; fire_at > now_epoch_s && occurrence_consumed(t, fire_at); ++hops) {
-            fire_at = (hops < 8) ? next_epoch_for_task(t, fire_at, reset_hour_) : 0;
+        Occurrence o = next_task_occurrence(t, now_epoch_s, reset_hour_);
+        for (int hops = 0; o.start_epoch_s > now_epoch_s && occurrence_consumed(t, o); ++hops) {
+            o = (hops < 8) ? next_task_occurrence(t, o.start_epoch_s, reset_hour_) : Occurrence{};
         }
-        if (fire_at <= now_epoch_s) continue;
-        out.push_back(make_reminder("sched_task_" + t.id, t, "Scheduled " + t.start_time, fire_at));
+        if (o.start_epoch_s <= now_epoch_s) continue;
+        const TaskBlock run = as_occurrence(t, o);
+        out.push_back(make_reminder("sched_task_" + t.id, run, "Scheduled " + run.start_time, o.start_epoch_s));
     }
 
     for (const auto& h : store_.list_habits()) {

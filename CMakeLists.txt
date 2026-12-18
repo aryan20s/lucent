@@ -27,6 +27,7 @@ if(WIN32)
         desktop/src/app_window_input.cpp
         desktop/src/app_window_widgets.cpp
         desktop/src/app_window_pages.cpp
+        desktop/src/app_window_calendar.cpp
         desktop/src/app_window_modals.cpp
         desktop/assets/app.manifest
     )
@@ -79,7 +80,8 @@ enable_testing()
 add_executable(lucent_tests
     tests/core_tests.cpp
 )
-target_link_libraries(lucent_tests PRIVATE lucent_core)
+# lucent_sqlite: the migration test builds a pre-repeat-rule database in memory
+target_link_libraries(lucent_tests PRIVATE lucent_core lucent_sqlite)
 if(MSVC)
     target_compile_options(lucent_tests PRIVATE /W4 /permissive- /utf-8)
 endif()

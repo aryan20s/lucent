@@ -3,10 +3,13 @@
 #include "lucent/gemini_client.hpp"
 #include "lucent/guard_engine.hpp"
 #include "lucent/pad_synth.hpp"
+#include "lucent/recurrence.hpp"
 #include "lucent/scheduler.hpp"
 #include "lucent/sqlite_store.hpp"
 #include "lucent/state_store.hpp"
 #include "lucent/text_util.hpp"
+
+#include "sqlite3.h"
 
 #include <cmath>
 #include <cstdlib>
@@ -17,6 +20,54 @@
 
 int main() {
     using namespace lucent;
+
+    // 0. A database from before repeat rules: weekday masks become RRULEs and one-off blocks get dates.
+    //    Built in a shared in-memory database, so no file is ever touched.
+    {
+        CHECK(sqlite3_config(SQLITE_CONFIG_URI, 1) == SQLITE_OK);
+        const char* uri = "file:lucent_migrate?mode=memory&cache=shared";
+        sqlite3* raw = nullptr;
+        CHECK(sqlite3_open_v2(uri, &raw, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE | SQLITE_OPEN_URI, nullptr) == SQLITE_OK);
+        const int64_t mig_now = static_cast<int64_t>(std::time(nullptr));
+        const int64_t mig_today = local_day_of(mig_now);
+        const int64_t inst = local_epoch_at(mig_today - 3, 9 * 60 + 30);
+        const std::string old_sql =
+            "CREATE TABLE tasks (id TEXT PRIMARY KEY, start_time TEXT NOT NULL DEFAULT '16:30', end_time TEXT NOT NULL DEFAULT '17:30', "
+            "duration_minutes INTEGER NOT NULL DEFAULT 60, title TEXT NOT NULL, definition_of_done TEXT NOT NULL DEFAULT '', "
+            "context_cluster TEXT NOT NULL DEFAULT 'general', strictness INTEGER NOT NULL DEFAULT 2, bucket INTEGER NOT NULL DEFAULT 0, "
+            "tiny_action TEXT NOT NULL DEFAULT '', launch_target TEXT NOT NULL DEFAULT '', opt_in_verify INTEGER NOT NULL DEFAULT 0, "
+            "local_presence_check INTEGER NOT NULL DEFAULT 0, in_todays_three INTEGER NOT NULL DEFAULT 0, snooze_count INTEGER NOT NULL DEFAULT 0, "
+            "completed INTEGER NOT NULL DEFAULT 0, active INTEGER NOT NULL DEFAULT 0, status TEXT NOT NULL DEFAULT 'scheduled', "
+            "scheduled_epoch_s INTEGER NOT NULL DEFAULT 0, pad_seed TEXT NOT NULL DEFAULT 'PAD-4F9A', pad_timbre INTEGER NOT NULL DEFAULT 0, "
+            "pad_min_hz REAL NOT NULL DEFAULT 200.0, pad_max_hz REAL NOT NULL DEFAULT 500.0, pad_step_sec REAL NOT NULL DEFAULT 0.42, "
+            "pad_notes INTEGER NOT NULL DEFAULT 4, pad_attack REAL NOT NULL DEFAULT 0.22, pad_release REAL NOT NULL DEFAULT 1.9, "
+            "pad_warmth_hz REAL NOT NULL DEFAULT 600.0, repeat_days_mask INTEGER NOT NULL DEFAULT 0, "
+            "last_completed_day TEXT NOT NULL DEFAULT '', allowed_apps TEXT NOT NULL DEFAULT '', active_tiny INTEGER NOT NULL DEFAULT 0);"
+            "INSERT INTO tasks (id, title, start_time, repeat_days_mask) VALUES ('m_wd', 'Weekdays', '09:00', 62), ('m_all', 'Daily', '07:00', 127);"
+            "INSERT INTO tasks (id, title, start_time, scheduled_epoch_s) VALUES ('m_inst', 'Instant', '11:11', " + std::to_string(inst) + ");"
+            "INSERT INTO tasks (id, title, start_time) VALUES ('m_late', 'Floating, passed', '00:00'), ('m_soon', 'Floating, later', '23:59');";
+        CHECK(sqlite3_exec(raw, old_sql.c_str(), nullptr, nullptr, nullptr) == SQLITE_OK);
+
+        SqliteStore mig;
+        CHECK(mig.open(uri, /*seed_if_empty=*/false));
+        auto find = [&](const std::string& id) { return mig.get_task(id).value_or(TaskBlock{}); };
+        CHECK(find("m_wd").repeat == RepeatRule::weekly(0x3E));
+        CHECK(find("m_wd").start_date.empty());
+        CHECK(find("m_all").repeat == RepeatRule::daily());
+        CHECK(!task_is_repeating(find("m_inst")));
+        CHECK(find("m_inst").start_date == day_key(mig_today - 3));
+        CHECK(find("m_inst").start_time == "09:30");
+        CHECK(find("m_inst").scheduled_epoch_s == 0);
+        CHECK(find("m_late").start_date == day_key(mig_today + 1)); // 00:00 has passed: next is tomorrow
+        if (local_epoch_at(mig_today, 23 * 60 + 59) > mig_now) CHECK(find("m_soon").start_date == day_key(mig_today));
+        // Reopening never migrates twice
+        mig.close();
+        SqliteStore again;
+        CHECK(again.open(uri, false));
+        CHECK(again.get_task("m_wd")->repeat == RepeatRule::weekly(0x3E));
+        again.close();
+        sqlite3_close(raw);
+    }
 
     // 1. Default warm pad config check (user requested 600 Hz warmth & 200-500 Hz pitch range)
     PadConfig cfg{};
@@ -381,7 +432,7 @@ int main() {
         daily.id = "t_early_rep";
         daily.title = "Early Daily Block";
         daily.scheduled_epoch_s = 0;
-        daily.repeat_days_mask = 0x7F;
+        daily.repeat = RepeatRule::daily();
         CHECK(task_is_repeating(daily));
 
         for (const TaskBlock& blk : {once, daily}) {
@@ -712,7 +763,7 @@ int main() {
         rep.duration_minutes = 60;
         rep.bucket = LifeBucket::Work;
         rep.strictness = Strictness::L2_Focused;
-        rep.repeat_days_mask = static_cast<uint8_t>((1u << today_wday) | (1u << tomorrow_wday));
+        rep.repeat = RepeatRule::weekly(static_cast<uint8_t>((1u << today_wday) | (1u << tomorrow_wday)));
         rep.allowed_apps = "code.exe";
         CHECK(rdb.upsert_task(rep));
 
@@ -721,7 +772,7 @@ int main() {
         CHECK(rdb.add_task_allowed_app("t_rep", "blender.exe"));
         auto loaded = rdb.get_task("t_rep");
         CHECK(loaded.has_value());
-        CHECK(loaded->repeat_days_mask == rep.repeat_days_mask);
+        CHECK(loaded->repeat == rep.repeat);
         CHECK(loaded->allowed_apps == "code.exe, blender.exe");
 
         // Starting and completing a repeating task marks last_completed_day without permanently retiring it
@@ -983,6 +1034,169 @@ int main() {
     CHECK(GuardEngine::target_from_query("Steam.exe").domain.empty());
     CHECK(GuardEngine::target_from_query("https://www.youtube.com/x").domain == "youtube.com");
     CHECK(GuardEngine::target_from_query("reddit.com").domain == "reddit.com");
+    // 12. Repeat rules: calendar math, RRULE text, plain words, series days, COUNT/UNTIL and one-day changes
+    {
+        CHECK(days_from_civil(1970, 1, 1) == 0);
+        CHECK(weekday_of(0) == 4); // Thursday
+        const int64_t d18 = days_from_civil(2026, 12, 18);
+        CHECK(weekday_of(d18) == 5); // Friday
+        int y = 0, m = 0, d = 0;
+        civil_from_days(days_from_civil(2028, 2, 29), y, m, d);
+        CHECK(y == 2028 && m == 2 && d == 29);
+        int64_t parsed = 0;
+        CHECK(parse_day_key("2026-12-18", parsed) && parsed == d18);
+        CHECK(!parse_day_key("2026-02-30", parsed));
+        CHECK(!parse_day_key("26-12-18", parsed));
+        CHECK(day_key(d18) == "2026-12-18");
+        CHECK(monday_of(d18) == days_from_civil(2026, 12, 14));
+        CHECK(minute_of_day("9:05") == 545 && minute_of_day("19:30") == 1170);
+        CHECK(minute_of_day("24:00") == -1 && minute_of_day("7") == -1 && minute_of_day("") == -1);
+        CHECK(short_date(d18, d18) == "Fri 18 Dec");
+        CHECK(short_date(days_from_civil(2027, 1, 1), d18) == "Fri 1 Jan 2027");
+        CHECK(long_date(d18) == "Friday, 18 December 2026");
+        CHECK(weekday_list(0x2A) == "Mon, Wed and Fri");
+
+        // RRULE round trips
+        RepeatRule every2 = RepeatRule::weekly(static_cast<uint8_t>((1u << 4) | (1u << 5)), 2);
+        every2.end = RepeatEnd::Until;
+        every2.until = "2027-01-15";
+        CHECK(format_rrule(every2, d18) == "FREQ=WEEKLY;INTERVAL=2;BYDAY=TH,FR;UNTIL=20270115");
+        RepeatRule back{};
+        CHECK(parse_rrule(format_rrule(every2, d18), back) && back == every2);
+        RepeatRule third = RepeatRule::monthly_by(MonthlyBy::NthWeekday);
+        CHECK(format_rrule(third, d18) == "FREQ=MONTHLY;BYDAY=FR;BYSETPOS=3");
+        CHECK(parse_rrule("FREQ=MONTHLY;BYDAY=FR;BYSETPOS=3", back) && back == third);
+        CHECK(parse_rrule("FREQ=MONTHLY;BYDAY=-1FR", back) && back.monthly == MonthlyBy::LastWeekday);
+        CHECK(parse_rrule("FREQ=MONTHLY;BYMONTHDAY=18;COUNT=8", back) && back.monthly == MonthlyBy::DayOfMonth &&
+              back.end == RepeatEnd::Count && back.count == 8);
+        CHECK(parse_rrule("", back) && back.freq == RepeatFreq::None);
+        CHECK(!parse_rrule("FREQ=YEARLY", back));
+
+        // Plain words, as the composer and side panel show them
+        CHECK(repeat_rule_label(RepeatRule::weekly(0x3E), d18, d18) == "Every weekday");
+        CHECK(repeat_rule_label(RepeatRule::daily(), d18, d18) == "Every day");
+        CHECK(repeat_rule_label(RepeatRule::daily(2), d18, d18) == "Every 2 days");
+        CHECK(repeat_rule_label(every2, d18, d18) == "Every 2 weeks on Thu and Fri, until 15 Jan 2027");
+        CHECK(repeat_rule_label(third, d18, d18) == "Monthly on the third Friday");
+        CHECK(repeat_rule_label(RepeatRule::weekly(0x02), d18, d18) == "Weekly on Mon");
+        CHECK(monthly_by_label(MonthlyBy::NthWeekday, d18) == "Third Friday");
+        CHECK(monthly_by_available(MonthlyBy::NthWeekday, d18) && !monthly_by_available(MonthlyBy::LastWeekday, d18));
+        CHECK(monthly_by_available(MonthlyBy::LastWeekday, days_from_civil(2026, 12, 25)));
+        CHECK(!monthly_by_available(MonthlyBy::NthWeekday, days_from_civil(2026, 12, 29))); // the 5th Tuesday
+        CHECK(repeat_rule_problem(RepeatRule::weekly(0), d18) == "Pick at least one day.");
+        CHECK(repeat_rule_problem(RepeatRule::daily(100), d18) == "Repeat every 1 to 99 days.");
+        RepeatRule early = RepeatRule::daily();
+        early.end = RepeatEnd::Until;
+        early.until = "2026-12-01";
+        CHECK(repeat_rule_problem(early, d18) == "The end date is before the first day.");
+        CHECK(repeat_rule_problem(every2, d18).empty());
+
+        auto block = [&](const RepeatRule& r, int64_t first) {
+            TaskBlock t{};
+            t.id = "rr";
+            t.start_time = "14:00";
+            t.duration_minutes = 45;
+            t.repeat = r;
+            t.start_date = day_key(first);
+            return t;
+        };
+        // Every 2 weeks on Thu and Fri from Fri 18 Dec: 18 Dec, 31 Dec, 1 Jan (the week between is off)
+        const TaskBlock b2 = block(every2, d18);
+        CHECK(next_series_day(b2, d18) == d18);
+        CHECK(next_series_day(b2, d18 + 1) == days_from_civil(2026, 12, 31));
+        CHECK(next_series_day(b2, days_from_civil(2027, 1, 1)) == days_from_civil(2027, 1, 1));
+        CHECK(!series_has_day(b2, days_from_civil(2026, 12, 24)));
+        CHECK(!series_has_day(b2, days_from_civil(2026, 12, 17))); // before the first day
+        CHECK(next_series_day(b2, days_from_civil(2027, 1, 16)) == kNoDay); // after UNTIL
+        // Every 2 days, and day 31 of the month skipping shorter months
+        CHECK(series_has_day(block(RepeatRule::daily(2), d18), d18 + 2) && !series_has_day(block(RepeatRule::daily(2), d18), d18 + 1));
+        const TaskBlock m31 = block(RepeatRule::monthly_by(MonthlyBy::DayOfMonth), days_from_civil(2026, 12, 31));
+        CHECK(next_series_day(m31, days_from_civil(2027, 1, 1)) == days_from_civil(2027, 1, 31));
+        CHECK(next_series_day(m31, days_from_civil(2027, 2, 1)) == days_from_civil(2027, 3, 31));
+        const TaskBlock last_fri = block(RepeatRule::monthly_by(MonthlyBy::LastWeekday), days_from_civil(2026, 12, 25));
+        CHECK(next_series_day(last_fri, days_from_civil(2026, 12, 26)) == days_from_civil(2027, 1, 29));
+        // COUNT: Mon and Wed, three times from Mon 14 Dec -> 14, 16, 21 Dec
+        RepeatRule thrice = RepeatRule::weekly(static_cast<uint8_t>((1u << 1) | (1u << 3)));
+        thrice.end = RepeatEnd::Count;
+        thrice.count = 3;
+        const TaskBlock b3 = block(thrice, days_from_civil(2026, 12, 14));
+        CHECK(series_last_day(b3) == days_from_civil(2026, 12, 21));
+        CHECK(series_has_day(b3, days_from_civil(2026, 12, 21)) && !series_has_day(b3, days_from_civil(2026, 12, 23)));
+
+        // One-day changes: a day moved to the next day and later, and a skipped day
+        TaskBlock daily = block(RepeatRule::daily(), days_from_civil(2026, 12, 1));
+        daily.exceptions.push_back({"2026-12-21", false, "2026-12-22", "16:30", 30});
+        daily.exceptions.push_back({"2026-12-23", true, "", "", 0});
+        CHECK(occurrences_on(daily, days_from_civil(2026, 12, 21), 0).empty());
+        CHECK(occurrences_on(daily, days_from_civil(2026, 12, 23), 0).empty());
+        const auto on22 = occurrences_on(daily, days_from_civil(2026, 12, 22), 0);
+        CHECK(on22.size() == 2);
+        CHECK(!on22[0].moved && on22[0].start_min == 14 * 60 && on22[0].duration_min == 45);
+        CHECK(on22[1].moved && on22[1].start_min == 16 * 60 + 30 && on22[1].duration_min == 30);
+        CHECK(on22[1].series_day == days_from_civil(2026, 12, 21));
+        const Occurrence after = next_occurrence_after(daily, local_epoch_at(days_from_civil(2026, 12, 22), 15 * 60), 0);
+        CHECK(after.moved && after.day == days_from_civil(2026, 12, 22));
+        // A change to a day the rule no longer has is ignored
+        TaskBlock shifted = daily;
+        shifted.repeat = RepeatRule::daily(2);
+        CHECK(occurrences_on(shifted, days_from_civil(2026, 12, 22), 0).size() == 1); // 21 Dec is no longer a series day
+
+        // Store round trip: the rule, first day and one-day changes are saved with the block
+        SqliteStore xdb;
+        CHECK(xdb.open(":memory:", false));
+        daily.id = "t_ex";
+        daily.title = "Changed days";
+        CHECK(xdb.upsert_task(daily));
+        auto got = xdb.get_task("t_ex");
+        CHECK(got.has_value() && got->repeat == daily.repeat && got->start_date == "2026-12-01");
+        CHECK(got->exceptions.size() == 2 && got->exceptions[0].day == "2026-12-22" && got->exceptions[1].skipped);
+        got->exceptions.pop_back();
+        CHECK(xdb.upsert_task(*got));
+        CHECK(xdb.get_task("t_ex")->exceptions.size() == 1);
+        CHECK(xdb.mark_task_completed_for_day("t_ex", "2026-12-02"));
+        CHECK(xdb.mark_task_completed_for_day("t_ex", "2026-12-03"));
+        const auto done = xdb.list_task_completions("2026-12-01", "2026-12-02");
+        CHECK(done.size() == 1 && done.count("t_ex|2026-12-02") == 1);
+        CHECK(!xdb.get_task("t_ex")->completed); // a repeating block never retires
+        CHECK(xdb.delete_task("t_ex"));
+        CHECK(xdb.upsert_task(daily)); // undo of a delete brings its changes back
+        CHECK(xdb.get_task("t_ex")->exceptions.size() == 2);
+
+        // Scheduler: today's day moved from 19:00 to 20:15 fires at 20:15 only, for its own length
+        const int64_t now0 = static_cast<int64_t>(std::time(nullptr));
+        const int64_t today = local_day_of(now0);
+        TaskBlock ev = block(RepeatRule::daily(), today - 7);
+        ev.id = "t_move";
+        ev.title = "Moved today";
+        ev.start_time = "19:00";
+        ev.exceptions.push_back({day_key(today), false, day_key(today), "20:15", 20});
+        SqliteStore sdb2;
+        CHECK(sdb2.open(":memory:", false));
+        CHECK(sdb2.upsert_task(ev));
+        SchedulerEngine mv(sdb2);
+        CHECK(mv.tick(1, local_epoch_at(today, 19 * 60)).fired_reminders.empty());
+        const auto fired = mv.tick(1, local_epoch_at(today, 20 * 60 + 15)).fired_reminders;
+        CHECK(fired.size() == 1 && fired[0].duration_minutes == 20 && fired[0].trigger_reason == "20:15");
+        CHECK(mv.tick(1, local_epoch_at(today + 1, 19 * 60)).fired_reminders.size() == 1); // tomorrow as usual
+        // A skipped day: nothing fires and the next start is the day after
+        ev.exceptions = {{day_key(today + 2), true, "", "", 0}};
+        CHECK(sdb2.upsert_task(ev));
+        SchedulerEngine s3(sdb2);
+        CHECK(s3.tick(1, local_epoch_at(today + 2, 19 * 60)).fired_reminders.empty());
+        CHECK(SchedulerEngine::next_epoch_for_task(ev, local_epoch_at(today + 2, 12 * 60), 4) == local_epoch_at(today + 3, 19 * 60));
+        // A dated one-off fires on its date only
+        TaskBlock once_d{};
+        once_d.id = "t_dated";
+        once_d.title = "Dated";
+        once_d.start_time = "10:00";
+        once_d.start_date = day_key(today + 1);
+        CHECK(sdb2.upsert_task(once_d));
+        SchedulerEngine s4(sdb2);
+        CHECK(s4.tick(1, local_epoch_at(today, 10 * 60)).fired_reminders.empty());
+        const auto dated = s4.tick(1, local_epoch_at(today + 1, 10 * 60)).fired_reminders;
+        CHECK(dated.size() == 1 && dated[0].source_id == "t_dated");
+    }
+
     std::cout << "All lucent_core + SQLite3 + Scheduler + Activity + Guard tests passed! (PCM peak=" << peak << ")\n";
     return 0;
 }

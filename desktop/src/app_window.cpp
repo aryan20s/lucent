@@ -75,6 +75,10 @@ AppWindow::~AppWindow() {
 }
 
 void AppWindow::reload_cache() {
+    ++data_gen_; // the calendar works out its occurrences again
+    // Its items and hit areas index tasks_, so they go with it until the next frame rebuilds them
+    cal_items_.clear();
+    cal_event_hits_.clear();
     tasks_ = db_.list_tasks();
     habits_ = db_.list_habits();
     shelves_ = db_.list_shelf_items();
@@ -609,6 +613,9 @@ int AppWindow::run() {
 
 void AppWindow::switch_page(NavPage p) {
     if (page_ == p) return;
+    cal_close_popovers();
+    cal_drag_ = CalDrag{};
+    mm_.open = false;
     page_ = p;
     page_anim_ = animations_enabled() ? 0.0f : 1.0f;
     if (!animations_enabled()) nav_pill_y_ = 64.0f + static_cast<int>(page_) * 40.0f;
@@ -639,9 +646,23 @@ void AppWindow::open_modal(ModalKind m, bool keep_edit_state) {
             in_block_allowed_.clear();
             comp_bucket_ = 0;
             comp_dur_min_ = 25;
+            comp_dur_custom_ = false;
+            in_block_dur_ = L"25";
             comp_strict_ = Strictness::L2_Focused;
-            comp_repeat_mask_ = 0;
-            comp_repeat_custom_ = false;
+            // A new block is dated: the day in view, else today
+            comp_date_ = default_new_block_day();
+            comp_date_dated_ = true;
+            comp_date_changed_ = false;
+            comp_rep_kind_ = 0;
+            comp_rep_unit_ = 1;
+            in_rep_every_ = L"1";
+            comp_rep_days_ = static_cast<uint8_t>(1u << weekday_of(comp_date_));
+            comp_rep_monthly_ = MonthlyBy::DayOfMonth;
+            comp_rep_end_ = 0;
+            comp_until_ = comp_date_ + 28;
+            in_rep_count_ = L"10";
+            comp_more_open_ = false;
+            comp_exceptions_.clear();
             comp_habit_trigger_ = TriggerType::PcUnlock;
             comp_pad_ = settings_.default_pad;
             comp_pad_.seed = PadSynth::random_seed();
@@ -666,6 +687,12 @@ void AppWindow::open_modal(ModalKind m, bool keep_edit_state) {
             comp_goal_baseline_min_ = settings_.daily_baseline_minutes;
         }
     }
+    // Popovers belong to what was in front before the dialog
+    cal_qa_.open = false;
+    cal_scope_ = CalScope{};
+    cal_drag_ = CalDrag{};
+    mm_.open = false;
+    comp_hint_key_.clear();
     modal_ = m;
     modal_anim_ = animations_enabled() ? 0.0f : 1.0f;
     tune_open_modal_ = false;
@@ -704,11 +731,40 @@ void AppWindow::open_edit_task(const TaskBlock& t) {
     in_block_launch_ = to_wide(t.launch_target);
     in_block_allowed_ = to_wide(t.allowed_apps);
     comp_bucket_ = std::clamp(static_cast<int>(t.bucket), 0, 2);
-    comp_dur_min_ = std::max(5, t.duration_minutes);
+    comp_dur_min_ = std::clamp(t.duration_minutes, 5, 480);
+    comp_dur_custom_ = !(comp_dur_min_ == 15 || comp_dur_min_ == 25 || comp_dur_min_ == 45 || comp_dur_min_ == 60);
+    in_block_dur_ = std::to_wstring(comp_dur_min_);
     comp_strict_ = (t.strictness == Strictness::Rest) ? Strictness::L1_Gentle : t.strictness;
-    comp_repeat_mask_ = static_cast<uint8_t>(t.repeat_days_mask & 0x7Fu);
-    comp_repeat_custom_ = (comp_repeat_mask_ != 0 && comp_repeat_mask_ != 0x7Fu && comp_repeat_mask_ != 0x3Eu);
+
+    // When: the first day (today for a repeating block saved without one), the rule and its end
+    const int64_t today = local_day_of(now_epoch());
+    const int64_t first = task_first_day(t);
+    comp_date_dated_ = (first != kNoDay);
+    comp_date_ = comp_date_dated_ ? first : today;
+    comp_date_changed_ = false;
+    const RepeatRule& r = t.repeat;
+    comp_rep_unit_ = 1;
+    in_rep_every_ = std::to_wstring(std::max(1, r.interval));
+    comp_rep_days_ = (r.freq == RepeatFreq::Weekly && (r.weekdays & 0x7Fu)) ? static_cast<uint8_t>(r.weekdays & 0x7Fu)
+                                                                           : static_cast<uint8_t>(1u << weekday_of(comp_date_));
+    comp_rep_monthly_ = r.monthly;
+    const bool every_day = r.interval == 1 && (r.freq == RepeatFreq::Daily || (r.freq == RepeatFreq::Weekly && (r.weekdays & 0x7Fu) == 0x7Fu));
+    if (r.freq == RepeatFreq::None) comp_rep_kind_ = 0;
+    else if (every_day) comp_rep_kind_ = 1;
+    else if (r.freq == RepeatFreq::Weekly && r.interval == 1 && (r.weekdays & 0x7Fu) == 0x3Eu) comp_rep_kind_ = 2;
+    else {
+        comp_rep_kind_ = 3;
+        comp_rep_unit_ = (r.freq == RepeatFreq::Daily) ? 0 : (r.freq == RepeatFreq::Weekly ? 1 : 2);
+    }
+    comp_rep_end_ = (r.end == RepeatEnd::Until) ? 1 : (r.end == RepeatEnd::Count ? 2 : 0);
+    int64_t until = 0;
+    comp_until_ = parse_day_key(r.until, until) ? until : comp_date_ + 28;
+    in_rep_count_ = std::to_wstring(r.count > 0 ? r.count : 10);
+    comp_exceptions_ = t.exceptions;
+
     comp_pad_ = PadSynth::sanitized(t.pad);
+    // More options opens by itself when the block already uses one of them
+    comp_more_open_ = !t.launch_target.empty() || !t.allowed_apps.empty() || pad_tuned(comp_pad_);
     open_modal(ModalKind::NewBlock, /*keep_edit_state=*/true);
 }
 
@@ -788,6 +844,7 @@ void AppWindow::close_modal() {
         return;
     }
     return_to_categories_modal_ = false;
+    mm_.open = false;
     modal_ = ModalKind::None;
     modal_anim_ = 0.0f;
     modal_scroll_y_ = 0.0f;
@@ -902,6 +959,14 @@ void AppWindow::on_one_second_tick() {
     // Only redraw if visible AND a live readout (Today timer, Stats, or Guard) changed!
     if (!in_tray_ && (page_ == NavPage::Today || page_ == NavPage::Stats || page_ == NavPage::Guard)) {
         request_redraw();
+    }
+    // The calendar's clock line moves once a minute
+    if (!in_tray_ && page_ == NavPage::Schedule) {
+        const int minute = static_cast<int>((now_s - local_epoch_at(local_day_of(now_s), 0)) / 60);
+        if (minute != cal_minute_) {
+            cal_minute_ = minute;
+            request_redraw();
+        }
     }
 }
 
@@ -1514,6 +1579,15 @@ bool AppWindow::step_animations(float dt) {
         active = true;
     }
 
+    const float max_cscroll = std::max(0.0f, cal_content_h_ - cal_viewport_h_);
+    cal_scroll_target_ = std::clamp(cal_scroll_target_, 0.0f, max_cscroll);
+    if (!anim_on || std::abs(cal_scroll_y_ - cal_scroll_target_) <= 0.25f) {
+        cal_scroll_y_ = cal_scroll_target_;
+    } else {
+        cal_scroll_y_ = exp_lerp(cal_scroll_y_, cal_scroll_target_, 22.0f, dt);
+        active = true;
+    }
+
     const float max_mscroll = std::max(0.0f, modal_content_h_ - modal_viewport_h_);
     modal_scroll_target_ = std::clamp(modal_scroll_target_, 0.0f, max_mscroll);
     if (!anim_on || std::abs(modal_scroll_y_ - modal_scroll_target_) <= 0.25f) {
@@ -1609,7 +1683,21 @@ void AppWindow::handle_reminder_action(const ReminderEvent& ev, ReminderAction a
             db_.increment_task_snooze(ev.source_id);
             auto t = db_.get_task(ev.source_id);
             if (t.has_value()) {
-                t->scheduled_epoch_s = now_s + 15 * 60;
+                const int64_t at = now_s + 15 * 60;
+                const std::string at_day = day_key(local_day_of(at));
+                const std::string at_hhmm = hhmm_of(static_cast<int>((at - local_epoch_at(local_day_of(at), 0)) / 60));
+                if (task_is_repeating(*t)) {
+                    // Only today's start moves; the other days keep their usual time
+                    if (const auto occ = sched_.occurrence_for_day(*t, now_s)) {
+                        const std::string series = day_key(occ->series_day);
+                        std::erase_if(t->exceptions, [&](const TaskException& x) { return x.series_day == series; });
+                        t->exceptions.push_back({series, false, at_day, at_hhmm, occ->duration_min});
+                    }
+                } else {
+                    t->start_date = at_day;
+                    t->start_time = at_hhmm;
+                    t->scheduled_epoch_s = 0;
+                }
                 db_.upsert_task(*t);
                 if (t->snooze_count >= 2) {
                     restore_from_tray();
@@ -1741,6 +1829,13 @@ LRESULT AppWindow::handle_message(UINT msg, WPARAM wp, LPARAM lp) {
     }
     case WM_ERASEBKGND:
         return 1;
+    case WM_SETCURSOR:
+        // A calendar block's lower edge resizes it
+        if (LOWORD(lp) == HTCLIENT && (cal_cursor_ns_ || cal_drag_.mode == CalDragMode::Resize)) {
+            SetCursor(LoadCursorW(nullptr, IDC_SIZENS));
+            return TRUE;
+        }
+        return DefWindowProcW(hwnd_, msg, wp, lp);
     case WM_MOUSEMOVE: {
         if (!tracking_mouse_) {
             TRACKMOUSEEVENT tme{sizeof(tme), TME_LEAVE, hwnd_, 0};

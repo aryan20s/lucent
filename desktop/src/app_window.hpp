@@ -94,7 +94,11 @@ enum class TextFieldId : int {
     ActivityFilter,
     CatPattern,
     CatName,
-    AppealReason
+    AppealReason,
+    BlockDuration, // composer: custom length in minutes
+    RepeatEvery,   // composer: "Repeat every N"
+    RepeatCount,   // composer: "Ends after N times"
+    QuickTitle     // calendar quick add
 };
 
 struct HitButton {
@@ -209,6 +213,111 @@ private:
     void draw_nav_icon(NavPage p, float cx, float cy, D2D1_COLOR_F col);
     float draw_page_today(D2D1_RECT_F view, float y);
     float draw_page_schedule(D2D1_RECT_F view, float y);
+
+    // Schedule calendar (app_window_calendar.cpp): toolbar, Day/Week/Month grids, side panel,
+    // quick add, the "this day or all days" question, and the mini month picker.
+    struct CalItem {
+        size_t task = 0;       // index into tasks_
+        Occurrence o{};
+        bool done = false;     // completed on the logical day it starts
+        int lane = 0;
+        int lanes = 1;
+        bool cascade = false;  // overlapping starts far apart: indent instead of splitting the column
+    };
+    struct CalEventHit {
+        D2D1_RECT_F rect{};        // clipped to the visible grid
+        D2D1_RECT_F full{};        // the whole block, for its resize edge
+        int day_idx = 0;
+        int item_idx = 0;
+    };
+    struct CalSelection {
+        std::string task_id;
+        int64_t series_day = 0;
+        int64_t day = 0;
+    };
+    enum class CalDragMode : int { None = 0, Create, Move, Resize };
+    struct CalDrag {
+        CalDragMode mode = CalDragMode::None;
+        bool moved = false;
+        float x0 = 0.0f, y0 = 0.0f;
+        float m0 = 0.0f;           // grid minute under the press
+        int day_idx = 0;           // column pressed
+        std::string task_id;
+        Occurrence o{};
+        int new_start = 0, new_end = 0, new_dur = 0;
+        int64_t new_day = 0;
+        bool pending = false;      // dropped, waiting for "this day or all days"
+    };
+    enum class CalScopeKind : int { Move = 0, Resize, Delete };
+    struct CalScope {
+        bool open = false;
+        CalScopeKind kind = CalScopeKind::Move;
+        std::string task_id;
+        std::wstring title;
+        std::wstring question;
+        D2D1_RECT_F place_at{};
+        std::function<void()> one;
+        std::function<void()> all;
+    };
+    struct CalQuickAdd {
+        bool open = false;
+        int64_t day = 0;
+        int start = 0, end = 0;
+        int bucket = 0;
+        D2D1_RECT_F ghost{};       // the dashed block it adds, in screen space
+    };
+    // Mini month picker: the calendar range, or a date field of the block composer.
+    enum class MiniMonthTarget : int { CalendarRange = 0, FirstDay, UntilDay };
+    struct MiniMonth {
+        bool open = false;
+        MiniMonthTarget target = MiniMonthTarget::CalendarRange;
+        int64_t month_first = 0;   // first day of the month shown
+        int64_t selected = 0;
+        D2D1_RECT_F anchor{};
+        D2D1_RECT_F rect{};
+    };
+    void cal_visible_range(int64_t& first, int& n) const;
+    void cal_ensure_items(int64_t first, int n, int64_t now_s);
+    const CalItem* cal_find_item(const CalSelection& s, int* day_idx = nullptr) const;
+    std::wstring cal_range_label() const;
+    float draw_cal_toolbar(D2D1_RECT_F view, float y, bool docked);
+    void draw_cal_grid(D2D1_RECT_F card, int64_t first, int n, int64_t today, int64_t now_s);
+    void draw_cal_event(D2D1_RECT_F r, const CalItem& it, int64_t today, int64_t now_s, bool selected,
+                        bool dragging, const std::wstring& drag_label);
+    void draw_cal_month(D2D1_RECT_F card, int64_t first, int64_t today, int64_t now_s);
+    void draw_cal_empty(D2D1_RECT_F card);
+    void draw_cal_panel(D2D1_RECT_F r, bool overlay, int64_t first, int n, int64_t today);
+    float draw_cal_planned_card(D2D1_RECT_F r, int64_t first, int n);
+    float draw_cal_habits_card(D2D1_RECT_F r);
+    float draw_cal_details_card(D2D1_RECT_F r, const CalItem& it, int64_t today);
+    void draw_cal_popovers(float w, float h);
+    void draw_mini_month(float w, float h);
+    void open_mini_month(MiniMonthTarget target, int64_t selected, D2D1_RECT_F anchor);
+    void mini_month_pick(int64_t day);
+    void cal_step(int dir);
+    void cal_set_view(int view);
+    void cal_go_today();
+    void cal_select(const std::string& task_id, int64_t series_day, int64_t day);
+    void cal_clear_selection();
+    void cal_close_popovers();
+    void cal_reveal_task(const std::string& task_id);
+    void cal_delete_selected(D2D1_RECT_F place_at);
+    void cal_ask_scope(CalScopeKind kind, const TaskBlock& t, const Occurrence& o, D2D1_RECT_F place_at,
+                       std::function<void()> one, std::function<void()> all);
+    // A one-day change; putting a day back where it belongs drops the change.
+    void cal_set_exception(const TaskBlock& t, const Occurrence& o, int64_t day, int start, int dur, std::wstring msg);
+    void cal_replace_task(const TaskBlock& before, const TaskBlock& after, const std::wstring& toast);
+    void cal_quick_add_commit();
+    bool cal_mouse_down(float x, float y);
+    void cal_mouse_drag(float x, float y);
+    void cal_mouse_up(float x, float y);
+    bool cal_wheel(int delta);
+    bool cal_key(WPARAM vk, bool ctrl, bool shift);
+    bool popovers_take_press(float x, float y);
+    float cal_minute_at(float y) const noexcept;
+    float measure_text_w(const std::wstring& s, IDWriteTextFormat* fmt);
+    float draw_text_wrapped(const std::wstring& s, float x, float y, float w, IDWriteTextFormat* fmt, D2D1_COLOR_F col);
+    float measure_text_wrapped(const std::wstring& s, float w, IDWriteTextFormat* fmt);
     float draw_page_shelves(D2D1_RECT_F view, float y);
     float draw_page_stats(D2D1_RECT_F view, float y);
     float draw_page_guard(D2D1_RECT_F view, float y);
@@ -262,7 +371,23 @@ private:
     float begin_dialog_body(const DialogFrame& f, float top, float min_viewport, float& body_right);
     void end_dialog_body(const DialogFrame& f, float start_y, float end_y, float bottom_pad);
     void draw_modal_composer(const DialogFrame& f);
+    void draw_modal_habit(const DialogFrame& f);
     void draw_strictness_help(const DialogFrame& f);
+    // Block composer state: the repeat rule, dates and length it describes, and its live hints.
+    RepeatRule composer_rule() const;
+    int composer_start_min() const;   // -1 when the start time is not HH:MM
+    int composer_duration() const;    // -1 when not 5 to 480 min
+    TaskBlock composer_preview() const;
+    void set_composer_repeat_kind(int kind);
+    void open_new_block(int64_t day, int start_min, int dur, int bucket, const std::wstring& title);
+    int64_t default_new_block_day() const;
+    void refresh_composer_hints();
+    // A field-like button that opens a picker: label on the left, ▾ on the right.
+    void draw_dropdown_button(D2D1_RECT_F r, const std::wstring& label, const char* id, std::function<void()> on_click);
+    // A numeric input shown as a selected segment, with a unit after the number ("10 times").
+    void draw_suffix_field(D2D1_RECT_F r, TextFieldId id, const std::wstring& value, const std::wstring& suffix);
+    // Inline message that wraps; returns its height.
+    float draw_inline_message_wrapped(float x, float y, float w, const std::wstring& msg, int severity);
     void draw_modal_shelf_item(const DialogFrame& f);
     void draw_modal_quota(const DialogFrame& f);
     void draw_modal_soft_block_end(const DialogFrame& f);
@@ -377,6 +502,7 @@ private:
     Microsoft::WRL::ComPtr<ID2D1LinearGradientBrush> grad_nav_;
     Microsoft::WRL::ComPtr<ID2D1LinearGradientBrush> grad_modal_;
     Microsoft::WRL::ComPtr<ID2D1Bitmap1> backdrop_bmp_;
+    Microsoft::WRL::ComPtr<ID2D1StrokeStyle> dash_stroke_; // dashed outline of a block being added
     float backdrop_w_ = 0.0f;
     float backdrop_h_ = 0.0f;
     bool backdrop_off_duty_ = false;
@@ -397,6 +523,10 @@ private:
     Microsoft::WRL::ComPtr<IDWriteTextFormat> fmt_mono_;
     Microsoft::WRL::ComPtr<IDWriteTextFormat> fmt_mono_big_;
     Microsoft::WRL::ComPtr<IDWriteTextFormat> fmt_mono_right_;
+    Microsoft::WRL::ComPtr<IDWriteTextFormat> fmt_h2_center_;
+    Microsoft::WRL::ComPtr<IDWriteTextFormat> fmt_small_mid_;   // 12 regular, centered
+    Microsoft::WRL::ComPtr<IDWriteTextFormat> fmt_wrap_small_;  // 12 regular, wraps, top-aligned
+    Microsoft::WRL::ComPtr<IDWriteTextFormat> fmt_wrap_h2_;     // 14.5 semibold, wraps, top-aligned
 
     // Real engines
     SqliteStore db_;
@@ -510,9 +640,27 @@ private:
 
     int comp_bucket_ = 0;
     int comp_dur_min_ = 25;
+    bool comp_dur_custom_ = false;
+    std::wstring in_block_dur_ = L"25";
     Strictness comp_strict_ = Strictness::L2_Focused;
-    uint8_t comp_repeat_mask_ = 0;
-    bool comp_repeat_custom_ = false;
+    int comp_rep_kind_ = 0;           // 0 = Once, 1 = Daily, 2 = Weekdays, 3 = Custom
+    int comp_rep_unit_ = 1;           // Custom: 0 = days, 1 = weeks, 2 = months
+    std::wstring in_rep_every_ = L"1";
+    uint8_t comp_rep_days_ = 0;       // Custom weekly: bit 0 = Sunday
+    MonthlyBy comp_rep_monthly_ = MonthlyBy::DayOfMonth;
+    int comp_rep_end_ = 0;            // 0 = Never, 1 = On date, 2 = After N times
+    int64_t comp_until_ = 0;
+    std::wstring in_rep_count_ = L"10";
+    int64_t comp_date_ = 0;           // Date of a one-off block, first day of a repeating one
+    bool comp_date_dated_ = true;     // false: editing a repeating block saved without a first day
+    bool comp_date_changed_ = false;
+    bool comp_more_open_ = false;
+    std::vector<TaskException> comp_exceptions_; // kept on save while their day still belongs to the rule
+    std::string comp_hint_key_;
+    std::wstring comp_hint_summary_;  // "Every weekday." + next days, or the reason the rule cannot be saved
+    std::wstring comp_hint_next_;
+    bool comp_hint_rule_error_ = false;
+    std::wstring comp_hint_overlap_;
     TriggerType comp_habit_trigger_ = TriggerType::PcUnlock;
     PadConfig comp_pad_{};
     std::wstring in_block_title_;
@@ -527,6 +675,53 @@ private:
     bool appeal_pending_ = false;
     std::wstring appeal_feedback_;
     bool appeal_feedback_ok_ = false;
+
+    // Schedule calendar view state
+    int cal_view_ = 1;                  // 0 = Day, 1 = Week, 2 = Month
+    int64_t cal_anchor_ = kNoDay;       // a day in the range shown; kNoDay = today
+    float cal_scroll_y_ = 0.0f;
+    float cal_scroll_target_ = 0.0f;
+    float cal_content_h_ = 0.0f;
+    float cal_viewport_h_ = 0.0f;
+    std::string cal_scroll_key_;        // view + first day: a new range scrolls to its first block
+    bool cal_overview_open_ = false;    // the side panel over a narrow calendar
+    float cal_panel_scroll_ = 0.0f;
+    float cal_panel_content_h_ = 0.0f;
+    D2D1_RECT_F cal_panel_rect_{};
+    bool cal_panel_overlay_ = false;
+    bool cal_has_sel_ = false;
+    CalSelection cal_sel_{};
+    std::vector<std::vector<CalItem>> cal_items_;
+    int64_t cal_items_first_ = 0;
+    int cal_items_n_ = 0;
+    int64_t cal_items_today_ = 0;
+    uint64_t cal_items_gen_ = ~0ull;
+    uint64_t data_gen_ = 0;             // bumped by reload_cache
+    std::vector<CalEventHit> cal_event_hits_;
+    std::vector<std::pair<D2D1_RECT_F, int>> cal_col_hits_; // column rect, day index
+    D2D1_RECT_F cal_body_clip_{};
+    D2D1_RECT_F cal_scroll_track_{};
+    bool dragging_cal_scrollbar_ = false;
+    float cal_body_top_ = 0.0f;         // screen y of minute 0
+    float cal_hour_h_ = 48.0f;
+    int64_t cal_first_ = 0;
+    int cal_n_ = 7;
+    int cal_minute_ = -1;               // redraw when the clock minute changes
+    bool cal_cursor_ns_ = false;
+    int cal_hover_hit_ = -1;
+    int cal_reveal_min_ = -1;           // scroll this minute into view on the next frame
+    float cal_panel_view_h_ = 0.0f;
+    CalDrag cal_drag_{};
+    CalScope cal_scope_{};
+    CalQuickAdd cal_qa_{};
+    D2D1_RECT_F cal_qa_rect_{};
+    D2D1_RECT_F cal_scope_rect_{};
+    MiniMonth mm_{};
+    std::wstring in_quick_title_;
+    std::wstring cal_range_label_cache_;
+    float cal_range_label_w_ = 0.0f;
+    float cal_wd_w_[3][7] = {};         // measured weekday names: short, full, two letters
+    float cal_num_w_[2] = {};           // measured one- and two-digit dates
 
     int shelf_tab_ = 0;
     int comp_shelf_kind_ = 0;

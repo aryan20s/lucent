@@ -5,6 +5,7 @@
 #include <mutex>
 #include <optional>
 #include <string>
+#include <unordered_set>
 #include <vector>
 
 struct sqlite3;
@@ -34,6 +35,9 @@ public:
     bool delete_task(const std::string& id);
     bool set_task_completed(const std::string& id, bool completed);
     bool mark_task_completed_for_day(const std::string& id, const std::string& day_bucket);
+    // Completed (task id, day bucket) pairs in [from_bucket, to_bucket], as "id|YYYY-MM-DD".
+    std::unordered_set<std::string> list_task_completions(const std::string& from_bucket,
+                                                          const std::string& to_bucket) const;
     bool add_task_allowed_app(const std::string& id, const std::string& app_token);
     bool set_task_status(const std::string& id, const std::string& status);
     bool increment_task_snooze(const std::string& id);
@@ -144,6 +148,7 @@ private:
     bool exec_sql_locked(const char* sql);
     bool init_schema_locked();
     void seed_defaults_locked();
+    void migrate_task_schedules_locked(int64_t now_epoch_s);
     bool save_telemetry_locked(const PersistedTelemetry& t);
     bool upsert_activity_event_locked(ActivityEvent& ev);
     bool add_usage_span_locked(const UsageSpan& span);

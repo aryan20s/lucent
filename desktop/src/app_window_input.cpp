@@ -29,6 +29,10 @@ std::wstring* AppWindow::active_field_buffer() {
     case TextFieldId::CatPattern:     return &in_cat_pattern_;
     case TextFieldId::CatName:        return &in_cat_name_;
     case TextFieldId::AppealReason:   return &in_appeal_reason_;
+    case TextFieldId::BlockDuration:  return &in_block_dur_;
+    case TextFieldId::RepeatEvery:    return &in_rep_every_;
+    case TextFieldId::RepeatCount:    return &in_rep_count_;
+    case TextFieldId::QuickTitle:     return &in_quick_title_;
     default: return nullptr;
     }
 }
@@ -37,9 +41,16 @@ void AppWindow::cycle_modal_field(bool reverse) {
     field_all_selected_ = false;
     std::vector<TextFieldId> order;
     if (modal_ == ModalKind::NewBlock) {
-        order = {TextFieldId::BlockTitle, TextFieldId::BlockTime, TextFieldId::BlockTiny, TextFieldId::BlockLaunch};
-        if (comp_strict_ != Strictness::L1_Gentle) {
-            order.push_back(TextFieldId::BlockAllowedApps);
+        // Top to bottom, as the composer shows them
+        order = {TextFieldId::BlockTitle};
+        if (comp_rep_kind_ == 3) order.push_back(TextFieldId::RepeatEvery);
+        if (comp_rep_kind_ != 0 && comp_rep_end_ == 2) order.push_back(TextFieldId::RepeatCount);
+        order.push_back(TextFieldId::BlockTime);
+        if (comp_dur_custom_) order.push_back(TextFieldId::BlockDuration);
+        order.push_back(TextFieldId::BlockTiny);
+        if (comp_more_open_) {
+            order.push_back(TextFieldId::BlockLaunch);
+            if (comp_strict_ != Strictness::L1_Gentle) order.push_back(TextFieldId::BlockAllowedApps);
         }
     } else if (modal_ == ModalKind::NewHabit) {
         order = {TextFieldId::BlockTitle, TextFieldId::BlockTiny, TextFieldId::BlockLaunch};
@@ -69,22 +80,14 @@ void AppWindow::cycle_modal_field(bool reverse) {
 
 std::wstring AppWindow::validate_active_modal() const {
     if (modal_ == ModalKind::NewBlock) {
-        if (PlatformWin::to_utf8(in_block_title_).empty()) return L"Enter a title for this block.";
-        const std::string tm = PlatformWin::to_utf8(in_block_time_);
-        int h = 0, m = 0;
-        if (!tm.empty() && !SchedulerEngine::parse_hhmm(tm, h, m)) {
-            return L"Use 24-hour HH:MM format for start time (for example, 19:00).";
-        }
-        const auto allowed_tokens = (comp_strict_ != Strictness::L1_Gentle)
-            ? GuardEngine::parse_token_list(PlatformWin::to_utf8(in_block_allowed_))
-            : std::vector<std::string>{};
-        for (const auto& tok : allowed_tokens) {
-            const bool has_exe = tok.size() > 4 && tok.compare(tok.size() - 4, 4, ".exe") == 0;
-            const std::string stem = has_exe ? tok.substr(0, tok.size() - 4) : tok;
-            if (stem.find_first_of("./") != std::string::npos) continue; // sites and paths are fine
-            if (ActivityTracker::is_browser_exe(stem + ".exe")) {
-                return L"Browsers can't be allowed as a whole. Add sites instead, like wikipedia.org.";
-            }
+        if (text::trim_ascii(PlatformWin::to_utf8(in_block_title_)).empty()) return L"Enter a title for this block.";
+        if (composer_start_min() < 0) return L"Use 24-hour time for the start, for example 19:00.";
+        if (composer_duration() < 0) return L"Set a duration from 5 to 480 min.";
+        const std::string rule_problem = repeat_rule_problem(composer_rule(), comp_date_);
+        if (!rule_problem.empty()) return to_wide(rule_problem);
+        if (comp_strict_ != Strictness::L1_Gentle) {
+            const std::wstring apps = allowed_apps_problem(PlatformWin::to_utf8(in_block_allowed_));
+            if (!apps.empty()) return apps;
         }
     } else if (modal_ == ModalKind::NewHabit) {
         if (PlatformWin::to_utf8(in_block_title_).empty()) return L"Enter a title for this habit.";
@@ -121,33 +124,42 @@ void AppWindow::submit_active_modal() {
     }
 
     if (modal_ == ModalKind::NewBlock) {
-        const std::string title = PlatformWin::to_utf8(in_block_title_);
+        const std::string title = text::trim_ascii(PlatformWin::to_utf8(in_block_title_));
         TaskBlock t{};
+        bool existed = false;
         if (!editing_id_.empty()) {
-            if (auto ex = db_.get_task(editing_id_)) t = *ex;
+            if (auto ex = db_.get_task(editing_id_)) { t = *ex; existed = true; }
             else t.id = editing_id_;
         } else {
             t.id = SqliteStore::generate_id("t");
         }
+        const TaskBlock before = t;
         t.title = title;
-        t.start_time = PlatformWin::to_utf8(in_block_time_);
-        if (t.start_time.empty()) t.start_time = "19:00";
-        t.end_time = SchedulerEngine::compute_end_hhmm(t.start_time, comp_dur_min_);
-        {
-            const int64_t now_s = now_epoch();
-            const int64_t today_s = SchedulerEngine::today_epoch_for_hhmm(t.start_time, now_s);
-            t.scheduled_epoch_s = (today_s > 0 && today_s >= now_s - 59)
-                ? today_s
-                : SchedulerEngine::next_epoch_for_hhmm(t.start_time, now_s);
-        }
-        t.duration_minutes = comp_dur_min_;
-        t.bucket = static_cast<LifeBucket>(comp_bucket_);
-        t.strictness = comp_strict_;
-        t.repeat_days_mask = static_cast<uint8_t>(comp_repeat_mask_ & 0x7Fu);
+        t.start_time = hhmm_of(composer_start_min());
+        t.duration_minutes = composer_duration();
+        t.end_time = SchedulerEngine::compute_end_hhmm(t.start_time, t.duration_minutes);
+        t.repeat = composer_rule();
+        t.scheduled_epoch_s = 0;
         if (task_is_repeating(t)) {
             t.completed = false;
-            t.scheduled_epoch_s = 0; // Always derive from start_time + repeat_days_mask
+            // A block saved before first days existed stays undated unless its first day matters
+            const bool needs_first_day = t.repeat.interval > 1 || t.repeat.freq == RepeatFreq::Monthly || t.repeat.end == RepeatEnd::Count;
+            t.start_date = (comp_date_dated_ || comp_date_changed_ || needs_first_day) ? day_key(comp_date_) : std::string{};
+            // Days changed on their own stay while their day still belongs to the rule
+            t.exceptions.clear();
+            TaskBlock probe = t;
+            for (const auto& x : comp_exceptions_) {
+                int64_t sd = 0;
+                if (parse_day_key(x.series_day, sd) && series_has_day(probe, sd)) t.exceptions.push_back(x);
+            }
+        } else {
+            t.start_date = day_key(comp_date_);
+            t.exceptions.clear();
+            // Rescheduling a finished one-off block makes it due again
+            if (existed && (t.start_date != before.start_date || t.start_time != before.start_time)) t.completed = false;
         }
+        t.bucket = static_cast<LifeBucket>(comp_bucket_);
+        t.strictness = comp_strict_;
         t.tiny_action = PlatformWin::to_utf8(in_block_tiny_);
         t.launch_target = PlatformWin::to_utf8(in_block_launch_);
         t.allowed_apps = PlatformWin::to_utf8(in_block_allowed_);
@@ -164,10 +176,10 @@ void AppWindow::submit_active_modal() {
             sched_.session().pad = t.pad;
         }
         in_block_title_.clear(); in_block_tiny_.clear(); in_block_launch_.clear(); in_block_allowed_.clear();
-        comp_repeat_mask_ = 0; comp_repeat_custom_ = false;
         comp_pad_.seed = PadSynth::random_seed();
         reload_cache();
         close_modal();
+        if (page_ == NavPage::Schedule) cal_reveal_task(t.id);
     } else if (modal_ == ModalKind::NewHabit) {
         const std::string title = PlatformWin::to_utf8(in_block_title_);
         HabitTrigger h{};
@@ -483,6 +495,7 @@ void AppWindow::on_mouse_wheel(int delta) {
         }
         return;
     }
+    if (cal_wheel(delta)) return;
     scroll_target_ -= static_cast<float>(delta) * 0.45f;
     const float max_s = std::max(0.0f, content_height_ - viewport_height_);
     scroll_target_ = std::clamp(scroll_target_, 0.0f, max_s);
@@ -509,6 +522,13 @@ void AppWindow::on_key_down(WPARAM vk) {
         perform_undo();
         return;
     }
+
+    if (vk == VK_ESCAPE && mm_.open) {
+        mm_.open = false; // the innermost layer first
+        request_redraw();
+        return;
+    }
+    if (modal_ == ModalKind::None && page_ == NavPage::Schedule && cal_key(vk, ctrl, shift)) return;
 
     if (vk == VK_ESCAPE) {
         if (modal_ != ModalKind::None) { close_modal(); return; }
@@ -558,6 +578,17 @@ void AppWindow::on_key_down(WPARAM vk) {
             if (field_all_selected_) { buf->clear(); field_all_selected_ = false; }
             else buf->pop_back();
             if (focused_field_ == TextFieldId::ActivityFilter) refresh_activity_summary();
+            request_redraw();
+            return;
+        }
+        if ((vk == VK_UP || vk == VK_DOWN) && focused_field_ == TextFieldId::BlockTime) {
+            // Up and Down step the start by 15 min, with Shift by an hour
+            int m = minute_of_day(text::trim_ascii(PlatformWin::to_utf8(in_block_time_)));
+            if (m < 0) m = 19 * 60;
+            const int step = shift ? 60 : 15;
+            m = (vk == VK_UP) ? (m / step + 1) * step : ((m + step - 1) / step - 1) * step;
+            in_block_time_ = to_wide(hhmm_of(m));
+            field_all_selected_ = false;
             request_redraw();
             return;
         }
@@ -669,12 +700,17 @@ void AppWindow::on_key_down(WPARAM vk) {
 
 void AppWindow::on_char(wchar_t ch) {
     if (focused_field_ == TextFieldId::None || ch < 32 || ch == 127) return;
+    // Counts take digits only, and no more than they can hold
+    size_t max_len = 120;
+    if (focused_field_ == TextFieldId::RepeatEvery) max_len = 2;
+    else if (focused_field_ == TextFieldId::RepeatCount || focused_field_ == TextFieldId::BlockDuration) max_len = 3;
+    if (max_len < 120 && (ch < L'0' || ch > L'9')) return;
     if (auto* buf = active_field_buffer(); buf) {
         if (field_all_selected_) {
             buf->clear();
             field_all_selected_ = false;
         }
-        if (buf->size() < 120) {
+        if (buf->size() < max_len) {
             buf->push_back(ch);
             if (focused_field_ == TextFieldId::ActivityFilter) refresh_activity_summary();
             request_redraw();
@@ -726,11 +762,50 @@ void AppWindow::on_mouse_move(float x, float y) {
         request_redraw();
         return;
     }
+    if (dragging_cal_scrollbar_) {
+        const float max_s = std::max(0.0f, cal_content_h_ - cal_viewport_h_);
+        const float track_h = std::max(1.0f, cal_scroll_track_.bottom - cal_scroll_track_.top);
+        const float thumb_h = std::max(24.0f, track_h * (cal_viewport_h_ / std::max(1.0f, cal_content_h_)));
+        const float ratio = std::clamp((y - cal_scroll_track_.top - scrollbar_drag_offset_) / std::max(1.0f, track_h - thumb_h), 0.0f, 1.0f);
+        cal_scroll_target_ = ratio * max_s;
+        cal_scroll_y_ = cal_scroll_target_;
+        request_redraw();
+        return;
+    }
     if (dragging_slider_ != SliderId::None) {
         update_slider_from_x(dragging_slider_, x, dragging_slider_meta_);
         return;
     }
+    if (cal_drag_.mode != CalDragMode::None && !cal_drag_.pending) {
+        cal_mouse_drag(x, y);
+        return;
+    }
     bool hover_changed = false;
+    if (page_ == NavPage::Schedule && modal_ == ModalKind::None) {
+        // Calendar blocks: hover fill, and a resize cursor on their lower edge
+        int hov = -1;
+        bool ns = false;
+        const bool over_panel = cal_panel_overlay_ && pt_in_rect(x, y, cal_panel_rect_);
+        const bool over_popover = (cal_qa_.open && pt_in_rect(x, y, cal_qa_rect_)) || (cal_scope_.open && pt_in_rect(x, y, cal_scope_rect_)) ||
+                                  (mm_.open && pt_in_rect(x, y, mm_.rect));
+        if (!over_panel && !over_popover && pt_in_rect(x, y, cal_body_clip_)) {
+            for (int i = static_cast<int>(cal_event_hits_.size()) - 1; i >= 0; --i) {
+                const auto& hit = cal_event_hits_[static_cast<size_t>(i)];
+                if (!pt_in_rect(x, y, hit.rect)) continue;
+                hov = i;
+                ns = y >= hit.full.bottom - 7.0f;
+                break;
+            }
+        }
+        if (hov != cal_hover_hit_) { cal_hover_hit_ = hov; hover_changed = true; }
+        if (ns != cal_cursor_ns_) {
+            cal_cursor_ns_ = ns;
+            SetCursor(LoadCursorW(nullptr, ns ? IDC_SIZENS : IDC_ARROW));
+        }
+    } else if (cal_cursor_ns_) {
+        cal_cursor_ns_ = false;
+        SetCursor(LoadCursorW(nullptr, IDC_ARROW));
+    }
     for (const auto& b : buttons_) {
         const bool hov = b.enabled && pt_in_rect(x, y, b.rect);
         auto it = hover_anim_.find(b.hash);
@@ -804,6 +879,10 @@ void AppWindow::on_mouse_down(float x, float y) {
     mouse_x_ = x;
     mouse_y_ = y;
     pressed_btn_hash_ = 0;
+
+    // A press outside a popover closes it first; on the calendar it may start a drag
+    if (popovers_take_press(x, y)) return;
+    if (cal_mouse_down(x, y)) return;
 
     // Modal scrollbar thumb drag
     if ((modal_ == ModalKind::NewBlock || modal_ == ModalKind::NewHabit || modal_ == ModalKind::CategoryRules) && modal_content_h_ > modal_viewport_h_ + 2.0f) {
@@ -885,6 +964,16 @@ void AppWindow::on_mouse_up(float x, float y) {
     }
     if (dragging_scrollbar_) {
         dragging_scrollbar_ = false;
+        return;
+    }
+    if (dragging_cal_scrollbar_) {
+        dragging_cal_scrollbar_ = false;
+        request_redraw();
+        return;
+    }
+    if (cal_drag_.mode != CalDragMode::None && !cal_drag_.pending) {
+        cal_mouse_up(x, y);
+        request_redraw();
         return;
     }
     if (dragging_slider_ != SliderId::None) {

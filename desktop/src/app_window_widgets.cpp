@@ -283,7 +283,8 @@ void AppWindow::render(bool uncapped_present) {
 
     const float pad_x = (w < 860.0f) ? 16.0f : 28.0f;
     const float avail_w = std::max(200.0f, (w - sb_w) - pad_x * 2.0f);
-    const float col_w = std::min(avail_w, 1020.0f);
+    // The calendar uses the width it is given; reading pages keep a comfortable measure
+    const float col_w = std::min(avail_w, page_ == NavPage::Schedule ? 1680.0f : 1020.0f);
     const float col_l = std::floor(sb_w + pad_x + (avail_w - col_w) * 0.5f);
     content_clip_ = D2D1::RectF(col_l, 18.0f, col_l + col_w, h - 18.0f);
     viewport_height_ = std::max(100.0f, content_clip_.bottom - content_clip_.top);
@@ -313,6 +314,7 @@ void AppWindow::render(bool uncapped_present) {
     clipping_hits_ = false;
     dc_->PopAxisAlignedClip();
     draw_scrollbar(content_clip_);
+    if (page_ == NavPage::Schedule && modal_ == ModalKind::None) draw_cal_popovers(w, h);
 
     if (modal_ != ModalKind::None || modal_anim_ > 0.02f) draw_modal(w, h);
     if (!toast_msg_.empty() && GetTickCount64() < toast_until_ms_) draw_toast(w, h);
