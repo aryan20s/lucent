@@ -1,4 +1,6 @@
 build/
+bw-output/
+.scannerwork/
 android/.gradle/
 android/build/
 android/app/build/

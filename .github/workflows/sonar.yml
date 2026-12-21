@@ -1,0 +1,45 @@
+name: SonarQube Cloud
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+    types: [opened, synchronize, reopened]
+  workflow_dispatch:
+
+jobs:
+  build-and-analyze:
+    name: Build, Test, and Analyze
+    runs-on: windows-latest
+
+    env:
+      BUILD_WRAPPER_OUT_DIR: bw-output
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Install SonarQube Build Wrapper
+        id: build-wrapper
+        uses: SonarSource/sonarqube-scan-action/install-build-wrapper@v9
+
+      - name: Configure CMake
+        run: cmake -B build -A x64
+
+      - name: Build with SonarQube Build Wrapper
+        shell: cmd
+        run: >
+          "${{ steps.build-wrapper.outputs.build-wrapper-binary }}"
+          --out-dir "${{ env.BUILD_WRAPPER_OUT_DIR }}"
+          cmake --build build --config Release --clean-first -- /nodeReuse:false
+
+      - name: Run unit tests
+        run: ctest --test-dir build -C Release --output-on-failure
+
+      - name: SonarQube Cloud Scan
+        uses: SonarSource/sonarqube-scan-action@v9
+        env:
+          SONAR_TOKEN: ${{ secrets.SONAR_TOKEN }}
