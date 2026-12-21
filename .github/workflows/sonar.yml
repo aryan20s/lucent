@@ -15,6 +15,7 @@ jobs:
 
     env:
       BUILD_WRAPPER_OUT_DIR: bw-output
+      SONAR_REGION: us
 
     steps:
       - name: Checkout repository
