@@ -29,6 +29,7 @@ if(WIN32)
         desktop/src/app_window_pages.cpp
         desktop/src/app_window_calendar.cpp
         desktop/src/app_window_modals.cpp
+        desktop/src/app_window_rules.cpp
         desktop/assets/app.manifest
     )
 

@@ -2,6 +2,7 @@
 
 #include "lucent/decision_cache.hpp"
 #include "lucent/scheduler.hpp"
+#include "lucent/rule_match.hpp"
 #include "lucent/types.hpp"
 
 #include <cstdint>
@@ -13,13 +14,6 @@
 
 namespace lucent {
 
-struct GuardTarget {
-    std::string app_exe;
-    std::string window_title;
-    std::string domain;
-    std::string url;
-};
-
 struct GuardDecision {
     GuardVerdict verdict = GuardVerdict::Allow;
     float confidence = 1.0f;
@@ -27,6 +21,7 @@ struct GuardDecision {
     std::string reason;
     std::string matched_service_id;
     std::string matched_service_name;
+    RuleMatch service_match;         // which of the service's fields matched, and what it found
     int64_t quota_used_sec = 0;
     int64_t quota_limit_sec = 0;
     bool needs_ai_check = false;
@@ -67,18 +62,15 @@ private:
 };
 
 // Pure portable C++20 Phase 5 Guard & Quota Engine:
-//  - Parses ServiceGroup link patterns & matches live foreground apps/domains/titles
+//  - Matches live foreground apps and pages to services by their separate rules (rule_match.hpp)
 //  - Coalesces foreground UsageSpans in RAM (0 SQLite writes/sec; flushed on switch or 60s batch)
 //  - Evaluates honest multi-tier verdicts: System Safe -> Utility Unlock -> Daily Quotas ->
 //    Persistent DecisionCache -> Focused/Lockdown Drift rules -> Optional Async Gemini API
 class GuardEngine {
 public:
-    static std::vector<std::string> parse_token_list(const std::string& raw);
-    static bool matches_token_list(const std::string& raw, const GuardTarget& target);
-    static std::vector<std::string> parse_service_tokens(const ServiceGroup& group);
-    static bool matches_service(const ServiceGroup& group, const GuardTarget& target);
-    static std::optional<ServiceGroup> find_matching_service(const std::vector<ServiceGroup>& services,
-                                                             const GuardTarget& target);
+    // The service `target` counts toward (browser titles cleaned first), and which field matched.
+    static std::optional<MatchedService> find_matching_service(const std::vector<ServiceGroup>& services,
+                                                               const GuardTarget& target);
 
     static bool is_system_safe_app(const std::string& app_exe);
     static bool is_utility_target(const GuardTarget& target);
@@ -89,8 +81,9 @@ public:
     static std::string build_cache_target(const GuardTarget& target);
     // Fills in a missing domain from the URL or window title (the form evaluate() keys the cache on).
     static GuardTarget enrich_target(const GuardTarget& target);
-    // Interprets free text typed into a rule tester: a URL, an "app.exe", or a domain/title.
-    static GuardTarget target_from_query(const std::string& raw);
+    // Interprets free text typed into a rule tester: a URL or bare domain (tested as a page), an
+    // "App.exe", on Android a package name ("com.whatsapp"), or else a window title.
+    static GuardTarget target_from_query(const std::string& raw, bool android = false);
 
     // Tier 3 results below this confidence block by default; the user can appeal to Tier 4.
     static constexpr float kTier3UncertainThreshold = 0.70f;
@@ -117,12 +110,15 @@ public:
     static GuardPrompt block_prompt(const GuardDecision& dec, const std::string& title, const ActiveSession& session,
                                     int checkin_every_sec, const std::string& muted_note);
 
-    // Coalesces foreground service usage into UsageSpans in RAM.
-    // Returns a finalized span ONLY when switching off a tracked service or across day boundaries.
+    // Coalesces foreground service usage into UsageSpans in RAM. `app` is the exe or package the
+    // time is spent in; a span records why it counted, so a change of app or matched rule starts a
+    // new one. Returns a finalized span ONLY when switching off a tracked service, changing why it
+    // counts, or across day boundaries.
     std::optional<UsageSpan> tick_usage_span(int64_t now_epoch_s,
                                              const std::string& day_bucket,
                                              const std::string& device_id,
-                                             const std::optional<ServiceGroup>& matched_service,
+                                             const std::optional<MatchedService>& matched,
+                                             const std::string& app,
                                              bool is_afk,
                                              bool contextual_exempt);
 

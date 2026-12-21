@@ -95,10 +95,21 @@ void AppWindow::reload_cache() {
 
 void AppWindow::refresh_service_usage_cache() {
     service_used_sec_.clear();
+    service_counted_.clear();
+    service_subtitle_w_.clear();
     if (!db_.is_open()) return;
     const std::string day_b = sched_.day_bucket(now_epoch());
     for (const auto& g : services_) {
         service_used_sec_[g.id] = db_.compute_used_seconds(g.id, day_b);
+    }
+    // Why today's time counted: seconds per service, rule kind, app and matched text
+    service_counted_ = rule_match::counted(db_.list_usage_spans({day_b}));
+    for (const auto& g : services_) {
+        const auto ct = service_counted_.find(g.id);
+        const std::string sub = rule_match::row_subtitle(
+            g, ct != service_counted_.end() ? &ct->second : nullptr, 2,
+            [](int64_t s) { return PlatformWin::to_utf8(format_duration_hm(s)); });
+        service_subtitle_w_[g.id] = to_wide(sub);
     }
 }
 
@@ -643,7 +654,7 @@ void AppWindow::open_modal(ModalKind m, bool keep_edit_state) {
             in_block_time_ = L"19:00";
             in_block_tiny_.clear();
             in_block_launch_.clear();
-            in_block_allowed_.clear();
+            set_rule_fields({});
             comp_bucket_ = 0;
             comp_dur_min_ = 25;
             comp_dur_custom_ = false;
@@ -674,13 +685,12 @@ void AppWindow::open_modal(ModalKind m, bool keep_edit_state) {
             in_shelf_progress_ = (shelf_tab_ == 1) ? L"Ep 1" : L"";
         } else if (m == ModalKind::NewQuota) {
             in_quota_name_.clear();
-            in_quota_links_.clear();
+            set_rule_fields({});
             in_quota_mins_ = L"15";
             comp_quota_checkin_min_ = 0;
         } else if (m == ModalKind::EditCategoryRule) {
-            in_cat_pattern_.clear();
+            set_rule_fields({});
             in_cat_name_ = L"Work";
-            comp_cat_field_ = 0;
             comp_cat_bucket_ = 0;
         } else if (m == ModalKind::ProgressGoals) {
             comp_goal_window_ = settings_.consistency_window_days;
@@ -693,7 +703,7 @@ void AppWindow::open_modal(ModalKind m, bool keep_edit_state) {
     cal_scope_ = CalScope{};
     cal_drag_ = CalDrag{};
     mm_.open = false;
-    comp_hint_key_.clear();
+    comp_hint_key_.valid = false;
     modal_ = m;
     modal_anim_ = animations_enabled() ? 0.0f : 1.0f;
     tune_open_modal_ = false;
@@ -707,12 +717,22 @@ void AppWindow::open_modal(ModalKind m, bool keep_edit_state) {
     modal_submit_attempted_ = false;
     dragging_modal_scrollbar_ = false;
     field_all_selected_ = false;
+    reveal_focus_ = false;
+    suggest_ = AppSuggest{};
+    rules_key_.clear();
+    rules_preview_ = MatchPreview{};
+    rules_problem_ = RulesProblem{};
+    // The preview and the suggested apps come from activity read once here (a block's, with More options)
+    rule_activity_loaded_ = false;
+    rule_windows_.clear();
+    rule_apps_.clear();
+    if (m == ModalKind::NewQuota || m == ModalKind::EditCategoryRule || (m == ModalKind::NewBlock && comp_more_open_)) load_rule_activity();
     focused_btn_hash_ = 0;
     footer_btn_hashes_.clear();
     if (m == ModalKind::NewBlock || m == ModalKind::NewHabit) focused_field_ = TextFieldId::BlockTitle;
     else if (m == ModalKind::NewShelfItem) focused_field_ = TextFieldId::ShelfTitle;
     else if (m == ModalKind::NewQuota) focused_field_ = TextFieldId::QuotaName;
-    else if (m == ModalKind::EditCategoryRule) focused_field_ = TextFieldId::CatPattern;
+    else if (m == ModalKind::EditCategoryRule) focused_field_ = shown_rule_fields().front();
     else if (m == ModalKind::EmergencyExit) { exit_tab_ = 0; in_exit_reason_.clear(); focused_field_ = TextFieldId::None; }
     else if (m == ModalKind::GuardAppeal) { focused_field_ = TextFieldId::AppealReason; }
     else if (m == ModalKind::CalibrateMouse) {
@@ -732,7 +752,7 @@ void AppWindow::open_edit_task(const TaskBlock& t) {
     in_block_time_ = to_wide(t.start_time.empty() ? "19:00" : t.start_time);
     in_block_tiny_ = to_wide(t.tiny_action);
     in_block_launch_ = to_wide(t.launch_target);
-    in_block_allowed_ = to_wide(t.allowed_apps);
+    set_rule_fields(t.allowed);
     comp_bucket_ = std::clamp(static_cast<int>(t.bucket), 0, 2);
     comp_dur_min_ = std::clamp(t.duration_minutes, 5, 480);
     comp_dur_custom_ = !(comp_dur_min_ == 15 || comp_dur_min_ == 25 || comp_dur_min_ == 45 || comp_dur_min_ == 60);
@@ -767,7 +787,7 @@ void AppWindow::open_edit_task(const TaskBlock& t) {
 
     comp_pad_ = PadSynth::sanitized(t.pad);
     // More options opens by itself when the block already uses one of them
-    comp_more_open_ = !t.launch_target.empty() || !t.allowed_apps.empty() || pad_tuned(comp_pad_);
+    comp_more_open_ = !t.launch_target.empty() || rule_match::has_rules(t.allowed) || pad_tuned(comp_pad_);
     open_modal(ModalKind::NewBlock, /*keep_edit_state=*/true);
 }
 
@@ -796,7 +816,7 @@ void AppWindow::open_edit_shelf(const ShelfItem& s) {
 void AppWindow::open_edit_quota(const ServiceGroup& g) {
     editing_id_ = g.id;
     in_quota_name_ = to_wide(g.name);
-    in_quota_links_ = to_wide(g.links_summary);
+    set_rule_fields(g.rules);
     in_quota_mins_ = std::to_wstring(std::max(0, g.daily_limit_sec / 60));
     comp_quota_checkin_min_ = std::max(0, g.checkin_every_sec / 60);
     open_modal(ModalKind::NewQuota, /*keep_edit_state=*/true);
@@ -804,13 +824,8 @@ void AppWindow::open_edit_quota(const ServiceGroup& g) {
 
 void AppWindow::open_edit_category_rule(const CategoryRule& r) {
     editing_id_ = r.id;
-    in_cat_pattern_ = to_wide(r.pattern);
+    set_rule_fields(r.rules);
     in_cat_name_ = to_wide(r.category.empty() ? "Work" : r.category);
-    if (r.match_field == "exe") comp_cat_field_ = 1;
-    else if (r.match_field == "domain") comp_cat_field_ = 2;
-    else if (r.match_field == "title") comp_cat_field_ = 3;
-    else comp_cat_field_ = 0;
-
     if (r.category == "Mindless Drift") comp_cat_bucket_ = 3;
     else if (r.bucket == LifeBucket::Hobby) comp_cat_bucket_ = 1;
     else if (r.bucket == LifeBucket::Fun) comp_cat_bucket_ = 2;
@@ -819,20 +834,17 @@ void AppWindow::open_edit_category_rule(const CategoryRule& r) {
     open_modal(ModalKind::EditCategoryRule, /*keep_edit_state=*/true);
 }
 
-void AppWindow::open_quick_categorize(const std::string& pattern, const std::string& match_field,
+void AppWindow::open_quick_categorize(const std::string& label, bool is_site,
                                       const std::string& current_cat, LifeBucket current_bucket) {
-    // If a user rule already exists for this exact pattern & field, open it in Edit mode!
-    const std::string p_low = text::to_lower_ascii(pattern);
+    // An app or site that already has a rule of its own opens that rule
     for (const auto& r : category_rules_) {
-        if (text::to_lower_ascii(r.pattern) == p_low && r.match_field == match_field) {
+        if (rule_match::names_activity(r.rules, label, is_site)) {
             open_edit_category_rule(r);
             return;
         }
     }
     CategoryRule fresh{};
-    fresh.id.clear();
-    fresh.pattern = pattern;
-    fresh.match_field = match_field;
+    fresh.rules = rule_match::rules_for_activity(label, is_site);
     fresh.category = (current_cat.empty() || current_cat == "Uncategorized") ? "Work" : current_cat;
     fresh.bucket = current_bucket;
     open_edit_category_rule(fresh);
@@ -849,6 +861,9 @@ void AppWindow::close_modal() {
     }
     return_to_categories_modal_ = false;
     mm_.open = false;
+    suggest_ = AppSuggest{};
+    rule_windows_.clear();
+    rule_apps_.clear();
     modal_ = ModalKind::None;
     modal_anim_ = 0.0f;
     modal_scroll_y_ = 0.0f;
@@ -905,6 +920,7 @@ void AppWindow::on_one_second_tick() {
         }
         if (d.clicks > 0) {
             telemetry_.clicks_today += d.clicks;
+            telemetry_.clicks_total += d.clicks;
             telemetry_dirty_ = true;
         }
         if (d.total_keys > 0) {
@@ -1033,11 +1049,13 @@ void AppWindow::sample_activity_and_guard(bool from_win_event) {
     tgt.url = live_snap_.url;
 
     const auto matched_svc = live_snap_.is_afk ? std::nullopt : GuardEngine::find_matching_service(services_, tgt);
+    const ServiceGroup* svc = matched_svc ? &matched_svc->service : nullptr;
+    live_match_ = matched_svc;
 
     // Build effective used-seconds map (cached DB seconds + unflushed live RAM delta)
     std::unordered_map<std::string, int64_t> eff_used = service_used_sec_;
-    if (matched_svc.has_value()) {
-        eff_used[matched_svc->id] += guard_engine_.open_span_extra_seconds(matched_svc->id, day_b);
+    if (svc) {
+        eff_used[svc->id] += guard_engine_.open_span_extra_seconds(svc->id, day_b);
     }
 
     const bool util_open = (utility_unlock_until_epoch_ > now_s);
@@ -1047,19 +1065,20 @@ void AppWindow::sample_activity_and_guard(bool from_win_event) {
                                 &offline_blocked_);
 
     const bool exempt_span = (dec.source == "task-whitelist") ||
-                             (matched_svc.has_value() && matched_svc->exempt_when_on_task &&
+                             (svc && svc->exempt_when_on_task &&
                               dec.verdict == GuardVerdict::Allow &&
                               (dec.source == "cache" || dec.source == "hydrogen"));
     // Usage check-in: at each mark the service's timer pauses until the check-in is answered
     int checkin_mark = 0;
-    if (settings_.guard_enforcement_enabled && matched_svc.has_value() && !exempt_span &&
+    if (settings_.guard_enforcement_enabled && svc && !exempt_span &&
         dec.verdict == GuardVerdict::Allow && dec.source == "quota") {
-        checkin_mark = checkins_.due(*matched_svc, dec.quota_used_sec, day_b);
+        checkin_mark = checkins_.due(*svc, dec.quota_used_sec, day_b);
     }
-    set_pending_checkin(checkin_mark > 0 ? matched_svc->id : std::string(), checkin_mark);
+    set_pending_checkin(checkin_mark > 0 ? svc->id : std::string(), checkin_mark);
 
     auto finished_span = guard_engine_.tick_usage_span(
-        now_s, day_b, "windows-pc", checkin_mark > 0 ? std::nullopt : matched_svc, live_snap_.is_afk, exempt_span);
+        now_s, day_b, "windows-pc", checkin_mark > 0 ? std::nullopt : matched_svc, live_snap_.app_exe,
+        live_snap_.is_afk, exempt_span);
     if (finished_span.has_value()) {
         db_.add_usage_span(*finished_span);
         refresh_service_usage_cache();
@@ -1097,9 +1116,9 @@ void AppWindow::sample_activity_and_guard(bool from_win_event) {
             cev.domain = live_snap_.domain;
             cev.url = live_snap_.url;
             cev.window_title = live_snap_.window_title;
-            cev.target_label = matched_svc->name;
-            cev.prompt = GuardEngine::checkin_prompt(*matched_svc, dec.quota_used_sec);
-            cev.service_id = matched_svc->id;
+            cev.target_label = svc->name;
+            cev.prompt = GuardEngine::checkin_prompt(*svc, dec.quota_used_sec);
+            cev.service_id = svc->id;
             cev.checkin_mark = checkin_mark;
             guard_overlay_.show_shield(cev);
         }
@@ -1148,7 +1167,7 @@ void AppWindow::sample_activity_and_guard(bool from_win_event) {
                     ? dec.matched_service_name
                     : (!live_snap_.domain.empty() ? live_snap_.domain : live_snap_.app_exe);
                 sev.prompt = GuardEngine::block_prompt(dec, sev.target_label, sched_.session(),
-                                                       matched_svc.has_value() ? matched_svc->checkin_every_sec : 0,
+                                                       svc ? svc->checkin_every_sec : 0,
                                                        muted_now ? "Sound is muted." : "");
                 sev.context_cluster = GuardEngine::session_context_cluster(sched_.session());
                 // Same enriched key evaluate() reads, so an approved appeal's pin actually lifts the block
@@ -1289,7 +1308,7 @@ bool AppWindow::promote_desktop_app_to_task_whitelist(const std::string& task_id
     if (!db_.add_task_allowed_app(task_id, app_exe)) return false;
     if (auto updated = db_.get_task(task_id)) {
         if (sched_.session().active && sched_.session().task_id == task_id) {
-            sched_.session().allowed_apps = updated->allowed_apps;
+            sched_.session().allowed = updated->allowed;
         }
     }
     tasks_ = db_.list_tasks();
@@ -1662,10 +1681,18 @@ bool AppWindow::step_animations(float dt) {
         const float cur = (it != hover_anim_.end()) ? it->second : 0.0f;
         const float target = hov ? 1.0f : 0.0f;
         if (!anim_on) {
-            hover_anim_[b.hash] = target;
+            if (target > 0.0f) hover_anim_[b.hash] = target;
+            else if (it != hover_anim_.end()) hover_anim_.erase(it);
         } else if (std::abs(cur - target) > 0.01f) {
-            hover_anim_[b.hash] = exp_lerp(cur, target, 22.0f, dt);
-            active = true;
+            const float next = exp_lerp(cur, target, 22.0f, dt);
+            if (next <= 0.002f && target == 0.0f) {
+                if (it != hover_anim_.end()) hover_anim_.erase(it);
+            } else {
+                hover_anim_[b.hash] = next;
+                active = true;
+            }
+        } else if (target == 0.0f && it != hover_anim_.end()) {
+            hover_anim_.erase(it);
         }
     }
 
@@ -1826,7 +1853,12 @@ LRESULT AppWindow::handle_message(UINT msg, WPARAM wp, LPARAM lp) {
     case WM_DPICHANGED: {
         dpi_ = static_cast<float>(HIWORD(wp));
         if (dc_) dc_->SetDpi(dpi_, dpi_);
+        text_cache_.clear();
         backdrop_bmp_.Reset();
+        modal_page_bmp_.Reset();
+        modal_page_key_.valid = false;
+        cal_month_bmp_.Reset();
+        cal_month_key_.valid = false;
         const auto* suggested = reinterpret_cast<const RECT*>(lp);
         SetWindowPos(hwnd_, nullptr, suggested->left, suggested->top,
                      suggested->right - suggested->left, suggested->bottom - suggested->top,

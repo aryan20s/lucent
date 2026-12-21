@@ -35,7 +35,6 @@ class ReminderActivity : Activity() {
 
     private val handler = Handler(Looper.getMainLooper())
     private var reminder: ReminderData? = null
-    private var answered = false
 
     private val padLoop = object : Runnable {
         override fun run() {
@@ -71,8 +70,6 @@ class ReminderActivity : Activity() {
             return
         }
         reminder = r
-        answered = false
-        Reminders.showing = true
         setContentView(build(r))
         handler.removeCallbacks(padLoop)
         handler.post(padLoop)
@@ -152,15 +149,13 @@ class ReminderActivity : Activity() {
     }
 
     private fun answer() {
-        answered = true
         handler.removeCallbacks(padLoop)
         (getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager).cancel(ExactAlarmScheduler.NOTIF_ID_ALARM)
     }
 
     private fun finishAndNext() {
         finish()
-        Reminders.showing = false
-        Reminders.next(applicationContext)
+        reminder?.let { Reminders.answered(applicationContext, it.id) }
     }
 
     @Deprecated("Deprecated in Java")
@@ -170,7 +165,6 @@ class ReminderActivity : Activity() {
 
     override fun onDestroy() {
         handler.removeCallbacks(padLoop)
-        if (!answered) Reminders.showing = false
         super.onDestroy()
     }
 }

@@ -1,5 +1,6 @@
 #include "lucent/activity.hpp"
 #include "lucent/gemini_client.hpp"
+#include "lucent/rule_match.hpp"
 #include "lucent/sqlite_store.hpp"
 #include "lucent/text_util.hpp"
 
@@ -304,22 +305,15 @@ ClassifiedActivity ActivityTracker::classify(const std::string& app_exe,
     const std::string d = to_lower_ascii(domain);
     const std::string u = to_lower_ascii(url);
 
-    // 1. User-defined rules take highest priority
-    for (const auto& r : user_rules) {
-        const std::string p = to_lower_ascii(r.pattern);
-        if (p.empty()) continue;
-        bool matched = false;
-        if (r.match_field == "exe") matched = (e.find(p) != std::string::npos);
-        else if (r.match_field == "title") matched = (t.find(p) != std::string::npos);
-        else if (r.match_field == "domain") matched = (d.find(p) != std::string::npos || u.find(p) != std::string::npos);
-        else {
-            matched = (e.find(p) != std::string::npos ||
-                       t.find(p) != std::string::npos ||
-                       d.find(p) != std::string::npos ||
-                       u.find(p) != std::string::npos);
-        }
-        if (matched) {
-            return {r.category.empty() ? "Work" : r.category, r.bucket, /*user_rule=*/true};
+    // 1. User-defined rules take highest priority, in list order. A page recorded without its URL
+    // (before the extension, or imported) is matched by the site it is listed under.
+    if (!user_rules.empty()) {
+        const GuardTarget target = rule_match::activity_target(
+            app_exe, window_title, (url.empty() && !domain.empty()) ? "https://" + domain + "/" : url);
+        for (const auto& r : user_rules) {
+            if (rule_match::match(r.rules, target)) {
+                return {r.category.empty() ? "Work" : r.category, r.bucket, /*user_rule=*/true};
+            }
         }
     }
 

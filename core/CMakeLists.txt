@@ -25,6 +25,7 @@ add_library(lucent_core STATIC
     src/recurrence.cpp
     src/activity.cpp
     src/guard_engine.cpp
+    src/rule_match.cpp
     src/text_util.cpp
 )
 

@@ -22,7 +22,10 @@ class LucentAlarmReceiver : BroadcastReceiver() {
             Intent.ACTION_BOOT_COMPLETED,
             Intent.ACTION_TIME_CHANGED,
             Intent.ACTION_TIMEZONE_CHANGED,
-            Intent.ACTION_MY_PACKAGE_REPLACED -> rearm(context)
+            Intent.ACTION_MY_PACKAGE_REPLACED -> {
+                catchUp(context, restarted = action == Intent.ACTION_BOOT_COMPLETED || action == Intent.ACTION_MY_PACKAGE_REPLACED)
+                rearm(context)
+            }
 
             ExactAlarmScheduler.ACTION_FIRE_REMINDER, ExactAlarmScheduler.ACTION_BLOCK_END -> {
                 // The core decides what is due (and claims it, so the open app never shows it twice)
@@ -38,11 +41,28 @@ class LucentAlarmReceiver : BroadcastReceiver() {
             }
 
             ExactAlarmScheduler.ACTION_HABIT_SNOOZE -> {
+                ExactAlarmScheduler.habitSnoozeShown(context)
                 ReminderData.parse(intent.getStringExtra(ReminderActivity.EXTRA_JSON))?.let {
                     Reminders.dispatch(context, listOf(it))
                 }
             }
         }
+    }
+
+    /**
+     * What came due while nothing was listening (the phone was off, or its clock moved): recent
+     * misses ring now, older ones are reported as carryover, as when the app opens.
+     */
+    private fun catchUp(ctx: Context, restarted: Boolean) {
+        val due = JSONObject(LucentCore.nCollectDue())
+        Reminders.dispatch(ctx, ReminderData.list(due.optJSONArray("reminders")?.toString()))
+        val carry = due.optInt("carryover")
+        if (carry > 0) ExactAlarmScheduler.showCarryover(ctx, carry)
+        if (!restarted) return
+        ExactAlarmScheduler.restoreHabitSnooze(ctx)?.let { Reminders.dispatch(ctx, listOf(it)) }
+        // A block that ran out while the phone was off still needs its Extend or Complete
+        val s = LucentCore.session()
+        if (s.active && s.softEnded && !MainActivity.inFront) ExactAlarmScheduler.showBlockEnd(ctx, s.title)
     }
 
     private fun rearm(ctx: Context) {

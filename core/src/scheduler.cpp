@@ -52,7 +52,7 @@ ActiveSession session_for_task(const TaskBlock& t, bool tiny_5min, int64_t now_e
     s.definition_of_done = t.definition_of_done;
     s.tiny_action = t.tiny_action;
     s.launch_target = t.launch_target;
-    s.allowed_apps = t.allowed_apps;
+    s.allowed = t.allowed;
     s.bucket = t.bucket;
     s.strictness = t.strictness;
     s.pad = PadSynth::sanitized(t.pad);

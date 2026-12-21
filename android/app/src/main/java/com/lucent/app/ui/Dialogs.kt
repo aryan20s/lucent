@@ -13,6 +13,7 @@ import com.lucent.app.CategoryRuleItem
 import com.lucent.app.HabitItem
 import com.lucent.app.LucentCore
 import com.lucent.app.MainActivity
+import com.lucent.app.MatchRules
 import com.lucent.app.PadAudioPlayer
 import com.lucent.app.PadTuning
 import com.lucent.app.QuotaService
@@ -390,11 +391,13 @@ object Dialogs {
 
     fun limit(host: MainActivity, svc: QuotaService?) {
         val dlg = LucentDialog(host, if (svc != null) "Edit Limit" else "Add Limit")
-        val name = LabeledField(host, "Service name", "Short-Form Video", svc?.name ?: "")
-        val links = LabeledField(host, "Domains or apps", "x.com, tiktok.com, com.zhiliaoapp.musically", svc?.links ?: "",
-            InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI)
+        val name = LabeledField(host, "Service name", "WhatsApp", svc?.name ?: "")
         dlg.add(name.view)
-        dlg.add(links.view)
+
+        val editor = RulesEditor(host, svc?.rules ?: MatchRules(), RulesEditor.Mode.Limit)
+        dlg.add(editor.view)
+        dlg.onBack = editor::closeSuggestions
+
         val mins = LabeledField(host, null, "0", ((svc?.limitSec ?: 900) / 60).toString(), InputType.TYPE_CLASS_NUMBER)
         dlg.add(label(host, "Daily limit"))
         lateinit var presets: Segmented
@@ -426,9 +429,14 @@ object Dialogs {
         dlg.action(if (svc != null) "Save Changes" else "Save Limit", Btn.Primary) {
             name.error(null)
             mins.error(null)
+            val badRule = editor.validate()
             if (name.value.isEmpty()) {
                 name.error("Enter a service name.")
                 name.edit.requestFocus()
+                return@action
+            }
+            if (badRule != null) {
+                badRule.requestFocus()
                 return@action
             }
             val m = mins.value.toIntOrNull()
@@ -437,8 +445,9 @@ object Dialogs {
                 mins.edit.requestFocus()
                 return@action
             }
-            LucentCore.nSaveService(JSONObject().put("id", svc?.id ?: "").put("name", name.value).put("links", links.value)
-                .put("limit_min", m).put("checkin_min", checkin).toString())
+            val id = LucentCore.nSaveService(JSONObject().put("name", name.value).put("rules", editor.rules().toJson())
+                .put("id", svc?.id ?: "").put("limit_min", m).put("checkin_min", checkin).toString())
+            if (id.isEmpty()) return@action
             dlg.dismiss()
             host.changed()
         }
@@ -462,40 +471,37 @@ object Dialogs {
             if (rules.isEmpty()) {
                 list.addView(Ui.placeholder(host, "No custom category rules",
                     "Override default categories or tap any category in Top Apps and Top Websites.", "Add Rule…") {
-                    dlg.dismiss(); categoryRule(host, null, null)
+                    dlg.dismiss(); categoryRule(host, null)
                 })
                 return
             }
             for (r in rules) {
-                val field = when (r.field) { "exe" -> "App"; "domain" -> "Website"; "title" -> "Title"; else -> "Any" }
                 val drift = r.category == "Mindless Drift"
                 val color = Ui.BUCKET_COLORS[if (drift) 3 else r.bucket.coerceIn(0, 2)]
-                list.addView(Ui.row(host, r.pattern, field, listOf(
+                list.addView(Ui.row(host, r.matches, r.exclusions, listOf(
                     Ui.pill(host, r.category, color),
                     Ui.button(host, "×", Btn.Neutral, ButtonSize.Icon) {
                         LucentCore.nDeleteCategoryRule(r.id)
                         fill()
                         host.refresh()
                         host.toast("Category rule removed") { if (LucentCore.nUndo()) { fill(); host.refresh() } }
-                    }.apply { contentDescription = "Remove ${r.pattern}" }
-                )) { dlg.dismiss(); categoryRule(host, r, null) })
+                    }.apply { contentDescription = "Remove ${r.matches}" }
+                )) { dlg.dismiss(); categoryRule(host, r) })
             }
         }
         fill()
-        dlg.action("Add Rule…", Btn.Primary) { dlg.dismiss(); categoryRule(host, null, null) }
+        dlg.action("Add Rule…", Btn.Primary) { dlg.dismiss(); categoryRule(host, null) }
         dlg.cancel("Close")
         dlg.show()
     }
 
-    /** Categorize Activity / Edit Category Rule. [preset] fills the pattern from a tapped app or site. */
-    fun categoryRule(host: MainActivity, rule: CategoryRuleItem?, preset: Pair<String, Int>?) {
-        val dlg = LucentDialog(host, if (rule != null) "Edit Category Rule" else "Categorize Activity")
-        val pattern = LabeledField(host, "Match app, website, or keyword", "com.discord, youtube.com, or Blender",
-            rule?.pattern ?: preset?.first ?: "", InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI)
-        dlg.add(pattern.view)
-        var field = when (rule?.field) { "exe" -> 1; "domain" -> 2; "title" -> 3; null -> preset?.second ?: 0; else -> 0 }
-        dlg.add(label(host, "Match against"))
-        dlg.add(gap(Segmented(host, listOf("Any", "App", "Website", "Title"), field) { field = it }, host))
+    /** Categorize Activity / Edit Category Rule. A [rule] without an id is a new one, filled in from a tapped app or site. */
+    fun categoryRule(host: MainActivity, rule: CategoryRuleItem?) {
+        val editing = !rule?.id.isNullOrEmpty()
+        val dlg = LucentDialog(host, if (editing) "Edit Category Rule" else "Categorize Activity")
+        val editor = RulesEditor(host, rule?.rules ?: MatchRules(), RulesEditor.Mode.Category)
+        dlg.add(editor.view)
+        dlg.onBack = editor::closeSuggestions
         var bucket = when {
             rule == null -> 0
             rule.category == "Mindless Drift" -> 3
@@ -510,12 +516,10 @@ object Dialogs {
             bucket = it
         }, host))
         dlg.add(name.view)
-        dlg.action(if (rule != null) "Save Changes" else "Save Rule", Btn.Primary) {
-            pattern.error(null)
+        dlg.action(if (editing) "Save Changes" else "Save Rule", Btn.Primary) {
             name.error(null)
-            if (pattern.value.isEmpty()) {
-                pattern.error("Enter an app name, domain, or title keyword to match.")
-                pattern.edit.requestFocus()
+            editor.validate()?.let {
+                it.requestFocus()
                 return@action
             }
             if (name.value.isEmpty()) {
@@ -523,8 +527,8 @@ object Dialogs {
                 name.edit.requestFocus()
                 return@action
             }
-            val n = LucentCore.nSaveCategoryRule(JSONObject().put("id", rule?.id ?: "").put("pattern", pattern.value)
-                .put("field", field).put("bucket", bucket).put("category", name.value).toString())
+            val n = LucentCore.nSaveCategoryRule(JSONObject().put("id", rule?.id ?: "").put("rules", editor.rules().toJson())
+                .put("bucket", bucket).put("category", name.value).toString())
             dlg.dismiss()
             host.refresh()
             if (n > 0) host.toast("Recategorized " + Ui.count(n, "activity event", "activity events"))
@@ -650,7 +654,7 @@ object Dialogs {
         dlg.add(Ui.keyValue(host, "Strictness", LucentCore.strictLabel(t.strict)))
         if (t.tiny.isNotEmpty()) dlg.add(Ui.keyValue(host, "First step", t.tiny))
         if (t.launch.isNotEmpty()) dlg.add(Ui.keyValue(host, "Opens", t.launch))
-        if (t.allowed.isNotEmpty() && t.strict != 1) dlg.add(Ui.keyValue(host, "Allowed apps", t.allowed))
+        if (t.allowedSummary.isNotEmpty() && t.strict != 1) dlg.add(Ui.keyValue(host, "Allowed apps", t.allowedSummary))
         val sound = Ui.hbox(host)
         sound.addView(Ui.keyValue(host, "Sound", LucentCore.TIMBRES[t.pad.timbre.coerceIn(0, 3)] + " pad" + if (t.pad.tuned) ", tuned" else "")
             .apply { layoutParams = Ui.lp(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f) })

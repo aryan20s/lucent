@@ -20,10 +20,4 @@ object Browsers {
     )
 
     fun isBrowserPackage(pkg: String): Boolean = URL_BAR_IDS.containsKey(pkg.lowercase())
-
-    /** The desktop's browser executables, so a list written on Windows is checked the same way. */
-    fun isBrowserExe(exe: String): Boolean = exe.lowercase() in setOf(
-        "chrome.exe", "msedge.exe", "firefox.exe", "brave.exe", "opera.exe", "vivaldi.exe", "arc.exe",
-        "zen.exe", "waterfox.exe", "librewolf.exe", "chromium.exe"
-    )
 }

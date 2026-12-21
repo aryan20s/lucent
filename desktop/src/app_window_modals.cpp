@@ -55,7 +55,7 @@ constexpr float dialog_h(float content, bool compact) noexcept {
 // DIALOG CHROME (KDE HIG: contrasting outline, field labels, live validation, right-aligned footer)
 // ============================================================================
 
-void AppWindow::draw_dialog_title(const DialogFrame& f, float y, const std::wstring& title, const char* close_id,
+void AppWindow::draw_dialog_title(const DialogFrame& f, float y, std::wstring_view title, const char* close_id,
                                   float h, std::function<void()> on_close) {
     draw_text(title, D2D1::RectF(f.ml, y, f.mr - 36.0f, y + h), fmt_h1_.Get(), kTextPrimary);
     if (!on_close) on_close = [this]() { close_modal(); };
@@ -139,7 +139,10 @@ float AppWindow::modal_height(bool compact, float err_h) const {
     case ModalKind::NewShelfItem:
         return dialog_h(kLabelStep * 4.0f + kChoiceH + kFieldH * 3.0f + kFormGap * 3.0f, compact) + err_h;
     case ModalKind::NewQuota:
-        return dialog_h(kLabelStep * 4.0f + kFieldH * 3.0f + kChoiceH * 2.0f + kFormGap * 4.0f, compact) + err_h;
+    case ModalKind::EditCategoryRule:
+        // As tall as its content, measured while drawing (match rows and the preview come and go)
+        return 18.0f + kDlgTitleStep + 6.0f + (compact ? 48.0f : 60.0f) +
+               (modal_content_h_ > 0.0f ? modal_content_h_ : 420.0f);
     case ModalKind::ShutdownRitual:
         return dialog_h(shutdown_show_sugg_ ? 72.0f : 56.0f, false);
     case ModalKind::EmergencyExit:
@@ -151,8 +154,6 @@ float AppWindow::modal_height(bool compact, float err_h) const {
         return dialog_h(44.0f + kFormGap + kHintH, false);
     case ModalKind::CategoryRules:
         return std::min(460.0f, 132.0f + std::max<float>(120.0f, static_cast<float>(category_rules_.size()) * (kRowTallH + kRowGap)));
-    case ModalKind::EditCategoryRule:
-        return dialog_h(kLabelStep * 4.0f + kFieldH * 2.0f + kChoiceH * 2.0f + kFormGap * 3.0f, compact) + err_h;
     case ModalKind::ProgressGoals:
         return dialog_h(kLabelStep * 3.0f + kChoiceH * 3.0f + (kHintGap + kHintH) * 2.0f + kFormGap * 2.0f, false);
     case ModalKind::GuardAppeal:
@@ -176,8 +177,14 @@ void AppWindow::draw_modal(float w, float h) {
     footer_btn_hashes_.clear();
 
     const float alpha = std::clamp(modal_anim_, 0.0f, 1.0f);
+    dc_->SetAntialiasMode(D2D1_ANTIALIAS_MODE_ALIASED);
     brush_->SetColor(rgba(2, 6, 14, 0.74f * alpha));
-    dc_->FillRectangle(D2D1::RectF(0, 0, w, h), brush_.Get());
+    if (modal_scrim_baked_) {
+        dc_->FillRectangle(D2D1::RectF(0, 0, modal_scrim_split_x_, h), brush_.Get());
+    } else {
+        dc_->FillRectangle(D2D1::RectF(0, 0, w, h), brush_.Get());
+    }
+    dc_->SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
     buttons_.push_back(HitButton{D2D1::RectF(0, 0, w, h), hash_id("scrim", 5), [this]() { close_modal(); }, true});
 
     DialogFrame f;
@@ -186,8 +193,7 @@ void AppWindow::draw_modal(float w, float h) {
     f.show_err = !f.err.empty() &&
         (modal_submit_attempted_ ||
          (modal_ == ModalKind::NewBlock && !in_block_time_.empty() && !in_block_title_.empty()) ||
-         (modal_ == ModalKind::NewQuota && (!in_quota_name_.empty() || !in_quota_links_.empty())) ||
-         (modal_ == ModalKind::EditCategoryRule && (!in_cat_pattern_.empty() || !in_cat_name_.empty())) ||
+         (modal_ == ModalKind::NewQuota && !in_quota_name_.empty()) ||
          (modal_ == ModalKind::CalibrateMouse));
 
     const float mw = std::min(548.0f, w - 36.0f);
@@ -224,6 +230,7 @@ void AppWindow::draw_modal(float w, float h) {
     case ModalKind::GuardAppeal:      draw_modal_guard_appeal(f); break;
     case ModalKind::None:             break;
     }
+    if (suggest_.open) draw_app_suggestions(h);
 }
 
 // ============================================================================
@@ -273,7 +280,25 @@ RepeatRule AppWindow::composer_rule() const {
 }
 
 int AppWindow::composer_start_min() const {
-    return minute_of_day(text::trim_ascii(PlatformWin::to_utf8(in_block_time_)));
+    const wchar_t* s = in_block_time_.data();
+    size_t n = in_block_time_.size();
+    while (n > 0 && (*s == L' ' || *s == L'\t')) { ++s; --n; }
+    while (n > 0 && (s[n - 1] == L' ' || s[n - 1] == L'\t')) { --n; }
+    if (n < 4 || n > 5) return -1;
+    size_t colon = 0;
+    while (colon < n && s[colon] != L':') ++colon;
+    if (colon == 0 || colon >= n - 1 || (n - colon - 1) != 2) return -1;
+    int h = 0, m = 0;
+    for (size_t i = 0; i < colon; ++i) {
+        if (s[i] < L'0' || s[i] > L'9') return -1;
+        h = h * 10 + (s[i] - L'0');
+    }
+    for (size_t i = colon + 1; i < n; ++i) {
+        if (s[i] < L'0' || s[i] > L'9') return -1;
+        m = m * 10 + (s[i] - L'0');
+    }
+    if (h < 0 || h > 23 || m < 0 || m > 59) return -1;
+    return h * 60 + m;
 }
 
 int AppWindow::composer_duration() const {
@@ -342,14 +367,23 @@ void AppWindow::refresh_composer_hints() {
     const RepeatRule r = composer_rule();
     const int st = composer_start_min();
     const int du = composer_duration();
-    std::string key;
-    key.reserve(128);
-    key += std::to_string(st) + "|" + std::to_string(du) + "|" + std::to_string(static_cast<int>(r.freq)) + "|" +
-           std::to_string(r.interval) + "|" + std::to_string(r.weekdays) + "|" + std::to_string(static_cast<int>(r.monthly)) + "|" +
-           std::to_string(static_cast<int>(r.end)) + "|" + r.until + "|" + std::to_string(r.count) + "|" +
-           std::to_string(comp_date_) + "|" + editing_id_ + "|" + std::to_string(data_gen_) + "|" + std::to_string(today);
+    CompHintKey key{};
+    key.valid = true;
+    key.st = st;
+    key.du = du;
+    key.freq = r.freq;
+    key.interval = r.interval;
+    key.weekdays = r.weekdays;
+    key.monthly = r.monthly;
+    key.end = r.end;
+    key.until_day = (comp_rep_end_ == 1) ? comp_until_ : 0;
+    key.count = r.count;
+    key.comp_date = comp_date_;
+    key.editing_id = editing_id_;
+    key.data_gen = data_gen_;
+    key.today = today;
     if (key == comp_hint_key_) return;
-    comp_hint_key_ = key;
+    comp_hint_key_ = std::move(key);
     comp_hint_summary_.clear();
     comp_hint_next_.clear();
     comp_hint_overlap_.clear();
@@ -427,10 +461,9 @@ void AppWindow::refresh_composer_hints() {
     comp_hint_overlap_ = to_wide(msg + ".");
 }
 
-void AppWindow::draw_dropdown_button(D2D1_RECT_F r, const std::wstring& label, const char* id, std::function<void()> on_click) {
-    const uint64_t hk = hash_id(id, std::strlen(id));
-    const auto it = hover_anim_.find(hk);
-    const float hv = (it != hover_anim_.end()) ? it->second : 0.0f;
+void AppWindow::draw_dropdown_button(D2D1_RECT_F r, std::wstring_view label, const char* id, std::function<void()> on_click) {
+    const uint64_t hk = hash_cstr(id);
+    const float hv = hover_amount(hk);
     draw_glass_well(r, false, kCornerRadius);
     if (hv > 0.01f) {
         brush_->SetColor(rgba(214, 238, 255, 0.06f * hv));
@@ -442,7 +475,7 @@ void AppWindow::draw_dropdown_button(D2D1_RECT_F r, const std::wstring& label, c
     if (hr.right > hr.left) buttons_.push_back(HitButton{hr, hk, std::move(on_click), true});
 }
 
-void AppWindow::draw_suffix_field(D2D1_RECT_F r, TextFieldId id, const std::wstring& value, const std::wstring& suffix) {
+void AppWindow::draw_suffix_field(D2D1_RECT_F r, TextFieldId id, std::wstring_view value, std::wstring_view suffix) {
     const bool foc = (focused_field_ == id);
     constexpr float rad = kCornerRadius;
     brush_->SetColor(kSegActiveBg);
@@ -467,7 +500,7 @@ void AppWindow::draw_suffix_field(D2D1_RECT_F r, TextFieldId id, const std::wstr
     if (hr.right > hr.left) fields_.push_back(HitField{hr, id});
 }
 
-float AppWindow::draw_inline_message_wrapped(float x, float y, float w, const std::wstring& msg, int severity) {
+float AppWindow::draw_inline_message_wrapped(float x, float y, float w, std::wstring_view msg, int severity) {
     const float th = measure_text_wrapped(msg, w - 24.0f, fmt_wrap_small_.Get());
     const float h = std::max(kErrH, th + 14.0f);
     const D2D1_RECT_F r = D2D1::RectF(x, y, x + w, y + h);
@@ -573,11 +606,16 @@ void AppWindow::draw_modal_composer(const DialogFrame& f) {
         }
     }
 
+    if (comp_date_word_day_ != comp_date_ || comp_date_word_today_ != today) {
+        comp_date_word_day_ = comp_date_;
+        comp_date_word_today_ = today;
+        comp_date_word_cache_ = to_wide(date_word(comp_date_, today));
+    }
     if (comp_rep_kind_ == 0) {
         label_at(L"Date", ml, br);
         cy += lbl_h + lbl_gap;
         const D2D1_RECT_F dr = D2D1::RectF(ml, cy, br, cy + ih);
-        draw_dropdown_button(dr, to_wide(date_word(comp_date_, today)), "mc_date",
+        draw_dropdown_button(dr, comp_date_word_cache_, "mc_date",
                              [this, dr]() { open_mini_month(MiniMonthTarget::FirstDay, comp_date_, dr); });
         if (mm_.open && mm_.target == MiniMonthTarget::FirstDay) mm_.anchor = dr;
         cy += ih + gap;
@@ -588,7 +626,7 @@ void AppWindow::draw_modal_composer(const DialogFrame& f) {
         label_at(L"Ends", rl, br);
         cy += lbl_h + lbl_gap;
         const D2D1_RECT_F dr = D2D1::RectF(ml, cy, ml + left_w, cy + ih);
-        draw_dropdown_button(dr, to_wide(date_word(comp_date_, today)), "mc_date",
+        draw_dropdown_button(dr, comp_date_word_cache_, "mc_date",
                              [this, dr]() { open_mini_month(MiniMonthTarget::FirstDay, comp_date_, dr); });
         if (mm_.open && mm_.target == MiniMonthTarget::FirstDay) mm_.anchor = dr;
 
@@ -682,13 +720,19 @@ void AppWindow::draw_modal_composer(const DialogFrame& f) {
             cy += draw_inline_message_wrapped(ml, cy, br - ml, L"Set a duration from 5 to 480 min.", 2) + gap;
         } else {
             const int en = st + du;
-            draw_text(to_wide("Ends " + hhmm_of(en) + (en >= 24 * 60 ? " the next day" : "")), D2D1::RectF(ml, cy, br, cy + hint_h),
+            const int en_mod = ((en % (24 * 60)) + (24 * 60)) % (24 * 60);
+            wchar_t ebuf[48]{};
+            if (en >= 24 * 60) std::swprintf(ebuf, 48, L"Ends %02d:%02d the next day", en_mod / 60, en_mod % 60);
+            else std::swprintf(ebuf, 48, L"Ends %02d:%02d", en_mod / 60, en_mod % 60);
+            draw_text(ebuf, D2D1::RectF(ml, cy, br, cy + hint_h),
                       fmt_small_.Get(), kTextMuted);
             cy += hint_h;
             std::wstring warn = comp_hint_overlap_;
             const int now_min = static_cast<int>((now_s - local_epoch_at(today, 0)) / 60);
             if (warn.empty() && comp_rep_kind_ == 0 && comp_date_ == today && st < now_min) {
-                warn = to_wide(hhmm_of(st) + " has already passed today.");
+                wchar_t wbuf[48]{};
+                std::swprintf(wbuf, 48, L"%02d:%02d has already passed today.", st / 60, st % 60);
+                warn = wbuf;
             }
             if (!warn.empty()) cy += 4.0f + draw_inline_message_wrapped(ml, cy + 4.0f, br - ml, warn, 1);
             cy += gap;
@@ -727,8 +771,7 @@ void AppWindow::draw_modal_composer(const DialogFrame& f) {
     {
         const D2D1_RECT_F dr = D2D1::RectF(ml - 6.0f, cy, br, cy + 30.0f);
         const uint64_t hk = hash_id("mc_more", 7);
-        const auto it = hover_anim_.find(hk);
-        const float hv = (it != hover_anim_.end()) ? it->second : 0.0f;
+        const float hv = hover_amount(hk);
         if (hv > 0.01f) {
             brush_->SetColor(rgba(214, 238, 255, 0.06f * hv));
             dc_->FillRoundedRectangle(D2D1::RoundedRect(dr, 6.0f, 6.0f), brush_.Get());
@@ -739,8 +782,7 @@ void AppWindow::draw_modal_composer(const DialogFrame& f) {
             std::string sum;
             const auto add = [&](const std::string& s) { sum += (sum.empty() ? "" : ", ") + s; };
             if (!in_block_launch_.empty()) add("link");
-            const size_t n_apps = GuardEngine::parse_token_list(PlatformWin::to_utf8(in_block_allowed_)).size();
-            if (n_apps > 0 && comp_strict_ != Strictness::L1_Gentle) add(std::to_string(n_apps) + (n_apps == 1 ? " allowed app" : " allowed apps"));
+            if (comp_strict_ != Strictness::L1_Gentle && rule_match::has_rules(rule_fields())) add("allowed apps");
             if (pad_tuned(comp_pad_)) add("tuned sound");
             if (!sum.empty()) sum[0] = static_cast<char>(std::toupper(static_cast<unsigned char>(sum[0])));
             draw_text(to_wide(sum), D2D1::RectF(br - 216.0f, cy, br - 6.0f, cy + 30.0f), fmt_small_right_.Get(), kTextMuted);
@@ -749,9 +791,10 @@ void AppWindow::draw_modal_composer(const DialogFrame& f) {
         if (hr.right > hr.left) {
             buttons_.push_back(HitButton{hr, hk, [this]() {
                 comp_more_open_ = !comp_more_open_;
+                if (comp_more_open_) load_rule_activity(); // the apps its fields suggest
                 if (!comp_more_open_) {
                     tune_open_modal_ = false;
-                    if (focused_field_ == TextFieldId::BlockLaunch || focused_field_ == TextFieldId::BlockAllowedApps) focused_field_ = TextFieldId::None;
+                    if (focused_field_ == TextFieldId::BlockLaunch || is_rule_field(focused_field_)) focused_field_ = TextFieldId::None;
                 }
                 animating_ = animations_enabled();
             }, true});
@@ -770,11 +813,7 @@ void AppWindow::draw_modal_composer(const DialogFrame& f) {
         cy += ih + gap;
 
         if (comp_strict_ != Strictness::L1_Gentle) {
-            label_at(L"Allowed apps (optional)", ml, br);
-            cy += lbl_h + lbl_gap;
-            draw_text_input(D2D1::RectF(ml, cy, br, cy + ih), TextFieldId::BlockAllowedApps, in_block_allowed_,
-                            L"e.g. code.exe, blender.exe, wikipedia.org");
-            cy += ih + gap;
+            cy = draw_rules_editor(ml, cy, br, FormRhythm{lbl_h, lbl_h + lbl_gap, ih, bh, gap});
         }
 
         const float snd_h = bh + 2.0f;
@@ -798,13 +837,10 @@ void AppWindow::draw_modal_composer(const DialogFrame& f) {
         }
     }
 
-    // A missing title (after trying to save) and a whole browser in Allowed apps are told here;
-    // the time and repeat problems are told where they are.
+    // A missing title (after trying to save) is told here; every other problem is told where it is.
     std::wstring bottom_err;
     if (modal_submit_attempted_ && text::trim_ascii(PlatformWin::to_utf8(in_block_title_)).empty()) {
         bottom_err = L"Enter a title for this block.";
-    } else if (comp_strict_ != Strictness::L1_Gentle) {
-        bottom_err = allowed_apps_problem(PlatformWin::to_utf8(in_block_allowed_));
     }
     if (!bottom_err.empty()) {
         cy += draw_inline_message_wrapped(ml, cy, br - ml, bottom_err, 2) + gap;
@@ -1015,33 +1051,53 @@ void AppWindow::draw_modal_shelf_item(const DialogFrame& f) {
 }
 
 void AppWindow::draw_modal_quota(const DialogFrame& f) {
-    const float ml = f.ml, mr = f.mr;
+    const float ml = f.ml;
     float cy = f.top;
     const bool is_edit = !editing_id_.empty();
     draw_dialog_title(f, cy, is_edit ? L"Edit Limit" : L"Add Limit", "mq_x");
     cy += kDlgTitleStep;
-    draw_text(L"Service name", D2D1::RectF(ml, cy, mr, cy + kLabelH), fmt_small_.Get(), kTextSecondary); cy += kLabelStep;
-    draw_text_input(D2D1::RectF(ml, cy, mr, cy + kFieldH), TextFieldId::QuotaName, in_quota_name_, L"Short-Form Video"); cy += kFieldH + kFormGap;
-    draw_text(L"Domains or apps", D2D1::RectF(ml, cy, mr, cy + kLabelH), fmt_small_.Get(), kTextSecondary); cy += kLabelStep;
-    draw_text_input(D2D1::RectF(ml, cy, mr, cy + kFieldH), TextFieldId::QuotaLinks, in_quota_links_, L"x.com, tiktok.com, discord.exe"); cy += kFieldH + kFormGap;
 
-    draw_text(L"Daily limit", D2D1::RectF(ml, cy, mr, cy + kLabelH), fmt_small_.Get(), kTextSecondary); cy += kLabelStep;
-    draw_segmented(D2D1::RectF(ml, cy, mr, cy + kChoiceH), {L"Block Always", L"15 min", L"30 min", L"60 min"},
+    float br = f.mr;
+    const float measured_before = modal_content_h_;
+    const float body_start_y = begin_dialog_body(f, cy, 60.0f, br);
+    cy = body_start_y;
+    const auto label = [&](const wchar_t* text) {
+        draw_text(text, D2D1::RectF(ml, cy, br, cy + kLabelH), fmt_small_.Get(), kTextSecondary);
+        cy += kLabelStep;
+    };
+
+    label(L"Service name");
+    draw_text_input(D2D1::RectF(ml, cy, br, cy + kFieldH), TextFieldId::QuotaName, in_quota_name_, L"WhatsApp");
+    cy += kFieldH + kFormGap;
+
+    cy = draw_rules_editor(ml, cy, br, FormRhythm{kLabelH, kLabelStep, kFieldH, kChoiceH, kFormGap});
+    cy = draw_rules_preview(ml, cy, br);
+
+    label(L"Daily limit");
+    draw_segmented(D2D1::RectF(ml, cy, br, cy + kChoiceH), {L"Block Always", L"15 min", L"30 min", L"60 min"},
                    index_of(kQuotaMinutes, parse_int_or(in_quota_mins_, -1)), "mqp_",
                    [this](int i) { in_quota_mins_ = std::to_wstring(kQuotaMinutes[i]); }, 6.0f, {132.0f});
     cy += kChoiceH + kFormGap;
 
     draw_text_input(D2D1::RectF(ml, cy, ml + 104.0f, cy + kFieldH), TextFieldId::QuotaMins, in_quota_mins_, L"0");
     draw_text(L"minutes per day (0 blocks always; resets at 04:00)",
-              D2D1::RectF(ml + 104.0f + kFormGap, cy, mr, cy + kFieldH), fmt_small_.Get(), kTextMuted);
+              D2D1::RectF(ml + 104.0f + kFormGap, cy, br, cy + kFieldH), fmt_small_.Get(), kTextMuted);
     cy += kFieldH + kFormGap;
 
-    draw_text(L"Check in every", D2D1::RectF(ml, cy, mr, cy + kLabelH), fmt_small_.Get(), kTextSecondary); cy += kLabelStep;
-    draw_segmented(D2D1::RectF(ml, cy, mr, cy + kChoiceH), {L"Off", L"5 min", L"10 min", L"15 min", L"30 min"},
+    label(L"Check in every");
+    draw_segmented(D2D1::RectF(ml, cy, br, cy + kChoiceH), {L"Off", L"5 min", L"10 min", L"15 min", L"30 min"},
                    index_of(kCheckinMinutes, comp_quota_checkin_min_), "mqc_",
                    [this](int i) { comp_quota_checkin_min_ = kCheckinMinutes[i]; });
     cy += kChoiceH + kFormGap;
-    if (f.show_err) draw_inline_message(D2D1::RectF(ml, cy, mr, cy + kErrH), f.err, 2);
+    // A problem with one rule already shows above, where it is fixed
+    const bool rule_problem_shown = !rules_problem_.message.empty() && rules_problem_.field != MatchKind::None;
+    if (f.show_err && !(rule_problem_shown && f.err == to_wide(rules_problem_.message))) {
+        cy += draw_inline_message_wrapped(ml, cy, br - ml, f.err, 2) + kFormGap;
+    }
+
+    end_dialog_body(f, body_start_y, cy, 4.0f);
+    // The dialog is as tall as its content: draw again when the content height changed
+    if (std::abs(modal_content_h_ - measured_before) > 0.5f) request_redraw();
 
     draw_dialog_footer(f, {
         {is_edit ? L"Save Changes" : L"Save Limit", "mq_sv", 1, [this]() { submit_active_modal(); }, 124.0f, true},
@@ -1345,17 +1401,19 @@ void AppWindow::draw_modal_category_rules(const DialogFrame& f) {
             D2D1_RECT_F row = D2D1::RectF(ml, cy, br, cy + kRowTallH);
             draw_glass_well(row, false, kCornerRadius);
 
-            const wchar_t* flbl = L"Any";
-            if (r.match_field == "exe") flbl = L"App";
-            else if (r.match_field == "domain") flbl = L"Website";
-            else if (r.match_field == "title") flbl = L"Title";
-
             // Trailing controls, right to left: [×][Edit][category pill]
             const D2D1_RECT_F del_r = centered_in_row(row, row.right - kRowPadX, kRowButtonH, kRowButtonH);
             const D2D1_RECT_F edit_r = centered_in_row(row, del_r.left - kRowBtnGap, 56.0f, kRowButtonH);
             const D2D1_RECT_F cat_r = centered_in_row(row, edit_r.left - kLargeSpacing, 102.0f, kPillH);
-            draw_text(to_wide(r.pattern), D2D1::RectF(row.left + kRowPadX, row.top + 7.0f, cat_r.left - kLargeSpacing, row.top + 27.0f), fmt_body_.Get(), kTextPrimary);
-            draw_text(flbl, D2D1::RectF(row.left + kRowPadX, row.top + 27.0f, cat_r.left - kLargeSpacing, row.bottom - 6.0f), fmt_small_.Get(), kTextMuted);
+            // What it matches, and under it what it leaves out
+            const float tl = row.left + kRowPadX, tr = cat_r.left - kLargeSpacing;
+            const std::wstring sub = to_wide(rule_match::exclusions_summary(r.rules));
+            if (sub.empty()) {
+                draw_text(to_wide(rule_match::matches_summary(r.rules)), D2D1::RectF(tl, row.top, tr, row.bottom), fmt_body_.Get(), kTextPrimary);
+            } else {
+                draw_text(to_wide(rule_match::matches_summary(r.rules)), D2D1::RectF(tl, row.top + 7.0f, tr, row.top + 27.0f), fmt_body_.Get(), kTextPrimary);
+                draw_text(sub, D2D1::RectF(tl, row.top + 27.0f, tr, row.bottom - 6.0f), fmt_small_.Get(), kTextMuted);
+            }
 
             const D2D1_COLOR_F pcol = (r.category == "Mindless Drift") ? kBucketDrift : bucket_color(r.bucket);
             draw_pill(cat_r, to_wide(r.category), D2D1_COLOR_F{pcol.r, pcol.g, pcol.b, 0.16f}, pcol);
@@ -1386,19 +1444,16 @@ void AppWindow::draw_modal_category_rules(const DialogFrame& f) {
 }
 
 void AppWindow::draw_modal_edit_category_rule(const DialogFrame& f) {
-    const float ml = f.ml, mr = f.mr;
+    const float ml = f.ml;
     float cy = f.top;
     const bool is_edit = !editing_id_.empty();
     draw_dialog_title(f, cy, is_edit ? L"Edit Category Rule" : L"Categorize Activity", "ce_x");
     cy += kDlgTitleStep;
 
-    draw_text(L"Match app, website, or keyword", D2D1::RectF(ml, cy, mr, cy + kLabelH), fmt_small_.Get(), kTextSecondary); cy += kLabelStep;
-    draw_text_input(D2D1::RectF(ml, cy, mr, cy + kFieldH), TextFieldId::CatPattern, in_cat_pattern_, L"Discord.exe, youtube.com, or Blender"); cy += kFieldH + kFormGap;
-
-    draw_text(L"Match against", D2D1::RectF(ml, cy, mr, cy + kLabelH), fmt_small_.Get(), kTextSecondary); cy += kLabelStep;
-    draw_segmented(D2D1::RectF(ml, cy, mr, cy + kChoiceH), {L"Any", L"App", L"Website", L"Title"},
-                   comp_cat_field_, "cf_", [this](int i) { comp_cat_field_ = i; });
-    cy += kChoiceH + kFormGap;
+    float mr = f.mr;
+    const float measured_before = modal_content_h_;
+    const float body_start_y = begin_dialog_body(f, cy, 60.0f, mr);
+    cy = draw_rules_editor(ml, body_start_y, mr, FormRhythm{kLabelH, kLabelStep, kFieldH, kChoiceH, kFormGap});
 
     draw_text(L"Life bucket", D2D1::RectF(ml, cy, mr, cy + kLabelH), fmt_small_.Get(), kTextSecondary); cy += kLabelStep;
     draw_segmented(D2D1::RectF(ml, cy, mr, cy + kChoiceH),
@@ -1417,7 +1472,15 @@ void AppWindow::draw_modal_edit_category_rule(const DialogFrame& f) {
     draw_text(L"Category label (shown in charts & breakdowns)", D2D1::RectF(ml, cy, mr, cy + kLabelH), fmt_small_.Get(), kTextSecondary); cy += kLabelStep;
     draw_text_input(D2D1::RectF(ml, cy, mr, cy + kFieldH), TextFieldId::CatName, in_cat_name_, L"Work, Study, 3D Art, Gaming, or Mindless Drift");
     cy += kFieldH + kFormGap;
-    if (f.show_err) draw_inline_message(D2D1::RectF(ml, cy, mr, cy + kErrH), f.err, 2);
+    // A problem with one rule already shows above, where it is fixed
+    const bool rule_problem_shown = !rules_problem_.message.empty() && rules_problem_.field != MatchKind::None;
+    if (f.show_err && !(rule_problem_shown && f.err == to_wide(rules_problem_.message))) {
+        cy += draw_inline_message_wrapped(ml, cy, mr - ml, f.err, 2) + kFormGap;
+    }
+
+    end_dialog_body(f, body_start_y, cy, 4.0f);
+    // The dialog is as tall as its content: draw again when the content height changed
+    if (std::abs(modal_content_h_ - measured_before) > 0.5f) request_redraw();
 
     draw_dialog_footer(f, {
         {is_edit ? L"Save Changes" : L"Save Rule", "ce_sv", 1, [this]() { submit_active_modal(); }, 124.0f, true},

@@ -53,6 +53,9 @@ class GuardPage(host: MainActivity) : Page(host) {
         fg.addView(head)
         val label = status.optString("label").ifEmpty { if (status.optInt("age", -1) < 0) "Nothing recorded yet" else app }
         fg.addView(Ui.text(ctx, label, TextType.Body).apply { setPadding(0, ctx.px(4), 0, 0) })
+        // Which limit this app counts toward, and by which rule
+        val counts = status.optString("counts")
+        if (counts.isNotEmpty()) fg.addView(Ui.line(ctx, counts, TextType.Small, R.color.text_secondary).apply { setPadding(0, ctx.px(2), 0, 0) })
         if (status.optBoolean("blocked") && status.optString("reason").isNotEmpty()) {
             fg.addView(Ui.text(ctx, status.optString("reason"), TextType.Small, R.color.accent_pink).apply { setPadding(0, ctx.px(4), 0, 0) })
         }
@@ -90,8 +93,13 @@ class GuardPage(host: MainActivity) : Page(host) {
             top.addView(Ui.text(ctx, usage, TextType.SmallBold, if (over) R.color.accent_pink else R.color.accent_mint)
                 .apply { fontFeatureSettings = "tnum" })
             row.addView(top)
-            val sub = g.links + if (!always && g.checkinSec > 0) "    Check-in every ${g.checkinSec / 60} min" else ""
-            row.addView(Ui.line(ctx, sub, TextType.Small, R.color.text_muted).apply { setPadding(0, ctx.px(2), 0, ctx.px(8)) })
+            // What counted today and why, or the rules while nothing has
+            row.addView(Ui.line(ctx, g.subtitle, TextType.Small, R.color.text_muted).apply { setPadding(0, ctx.px(2), 0, 0) })
+            if (!always && g.checkinSec > 0) {
+                row.addView(Ui.line(ctx, "Check-in every ${g.checkinSec / 60} min", TextType.Small, R.color.text_muted)
+                    .apply { setPadding(0, ctx.px(2), 0, 0) })
+            }
+            row.addView(View(ctx), Ui.lp(ViewGroup.LayoutParams.MATCH_PARENT, ctx.px(8)))
             val frac = if (always) 1f else (g.usedSec.toFloat() / maxOf(1, g.limitSec)).coerceIn(0f, 1f)
             row.addView(MeterView(ctx, frac, ctx.col(if (over) R.color.accent_pink else R.color.accent_mint)))
             card.addView(row)

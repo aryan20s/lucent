@@ -15,6 +15,7 @@ import android.graphics.drawable.RippleDrawable
 import android.text.InputType
 import android.text.TextUtils
 import android.view.Gravity
+import android.view.KeyEvent
 import android.view.View
 import android.view.ViewGroup
 import android.view.WindowManager
@@ -26,6 +27,7 @@ import android.widget.ScrollView
 import android.widget.Switch
 import android.widget.TextView
 import com.lucent.app.R
+import kotlin.math.ceil
 import kotlin.math.min
 
 /** Layout rhythm shared by every screen, the Android counterpart of the desktop theme constants. */
@@ -238,7 +240,10 @@ object Ui {
         }
         val texts = vbox(ctx)
         texts.addView(line(ctx, title, TextType.BodyBold, titleColor))
-        if (!subtitle.isNullOrEmpty()) texts.addView(line(ctx, subtitle, TextType.Small, R.color.text_muted).apply { setPadding(0, ctx.px(2), 0, 0) })
+        if (!subtitle.isNullOrEmpty()) texts.addView(line(ctx, subtitle, TextType.Small, R.color.text_muted).apply {
+            maxLines = 2 // a sentence wraps rather than being cut off
+            setPadding(0, ctx.px(2), 0, 0)
+        })
         addView(texts, lp(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
         trailing.forEach { addView(it, lp(ViewGroup.LayoutParams.WRAP_CONTENT).apply { marginStart = ctx.px(Dims.BTN_GAP) }) }
         layoutParams = lp().apply { bottomMargin = ctx.px(Dims.ROW_GAP) }
@@ -345,7 +350,7 @@ object Ui {
 class LabeledField(
     ctx: Context, label: String?, hint: String, value: String = "",
     inputType: Int = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_CAP_SENTENCES,
-    multiline: Boolean = false
+    multiline: Boolean = false, trailing: View? = null
 ) {
     val view: LinearLayout = Ui.vbox(ctx).apply { layoutParams = Ui.lp().apply { bottomMargin = ctx.px(12) } }
     val edit: EditText = EditText(ctx).apply {
@@ -372,7 +377,16 @@ class LabeledField(
 
     init {
         if (label != null) view.addView(Ui.text(ctx, label, TextType.Small, R.color.text_secondary).apply { setPadding(ctx.px(2), 0, 0, ctx.px(6)) })
-        view.addView(edit, Ui.lp())
+        if (trailing == null) {
+            view.addView(edit, Ui.lp())
+        } else {
+            // A control inside the field's end; the text stops short of it
+            edit.setPadding(ctx.px(12), ctx.px(10), ctx.px(44), ctx.px(10))
+            view.addView(FrameLayout(ctx).apply {
+                addView(edit, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
+                addView(trailing, FrameLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.END or Gravity.CENTER_VERTICAL))
+            }, Ui.lp())
+        }
         view.addView(message)
     }
 
@@ -415,7 +429,10 @@ class Segmented(
                 setOnClickListener { select(i, true) }
             }
             items.add(tv)
-            addView(tv, LayoutParams(0, LayoutParams.WRAP_CONTENT, 1f))
+            // Each option is as wide as its label (at the selected weight) plus an equal share of the rest
+            tv.typeface = MEDIUM
+            val natural = ceil(tv.paint.measureText(s)).toInt() + tv.paddingLeft + tv.paddingRight
+            addView(tv, LayoutParams(natural, LayoutParams.WRAP_CONTENT, 1f))
         }
         select(selected, false)
     }
@@ -475,7 +492,8 @@ class MeterView(ctx: Context, private var fraction: Float, private var color: In
 /** A ScrollView that stops growing at a fraction of the screen, for dialog bodies. */
 class CappedScrollView(ctx: Context, private val maxFrac: Float) : ScrollView(ctx) {
     override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
-        val cap = (resources.displayMetrics.heightPixels * maxFrac).toInt()
+        var cap = (resources.displayMetrics.heightPixels * maxFrac).toInt()
+        if (MeasureSpec.getMode(heightMeasureSpec) != MeasureSpec.UNSPECIFIED) cap = min(cap, MeasureSpec.getSize(heightMeasureSpec))
         super.onMeasure(widthMeasureSpec, MeasureSpec.makeMeasureSpec(cap, MeasureSpec.AT_MOST))
     }
 }
@@ -492,6 +510,9 @@ class LucentDialog(val ctx: Context, title: String, titleTrailing: View? = null)
     private var leading: View? = null
     var onDismiss: (() -> Unit)? = null
 
+    /** Handles Back before the dialog does; true when something else was closed instead. */
+    var onBack: (() -> Boolean)? = null
+
     init {
         val root = Ui.vbox(ctx).apply {
             background = Ui.gradient(ctx, 0xF4142742.toInt(), 0xF40B1729.toInt(), 0x57BAE0FF, 16f)
@@ -502,7 +523,8 @@ class LucentDialog(val ctx: Context, title: String, titleTrailing: View? = null)
         titleTrailing?.let { head.addView(it, Ui.lp(ViewGroup.LayoutParams.WRAP_CONTENT)) }
         root.addView(head, Ui.lp().apply { bottomMargin = ctx.px(14) })
         val scroll = CappedScrollView(ctx, 0.62f).apply { addView(body) }
-        root.addView(scroll, Ui.lp())
+        // Weighted: when the keyboard takes the room, the body shrinks and the footer stays in view
+        root.addView(scroll, Ui.lp().apply { weight = 1f })
         footer.addView(Ui.spacer(ctx))
         footer.addView(footerEnd)
         root.addView(footer, Ui.lp().apply { topMargin = ctx.px(14) })
@@ -515,6 +537,9 @@ class LucentDialog(val ctx: Context, title: String, titleTrailing: View? = null)
             setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE)
         }
         dialog.setOnDismissListener { onDismiss?.invoke() }
+        dialog.setOnKeyListener { _, code, e ->
+            code == KeyEvent.KEYCODE_BACK && e.action == KeyEvent.ACTION_DOWN && onBack?.invoke() == true
+        }
     }
 
     fun add(v: View): View {

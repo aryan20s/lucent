@@ -12,6 +12,7 @@ import android.widget.LinearLayout
 import android.widget.TextView
 import com.lucent.app.LucentCore
 import com.lucent.app.MainActivity
+import com.lucent.app.MatchRules
 import com.lucent.app.PadAudioPlayer
 import com.lucent.app.PadTuning
 import com.lucent.app.R
@@ -43,18 +44,6 @@ class BlockComposer private constructor(
 
         fun open(host: MainActivity, task: TaskItem?, day: String? = null, start: Int? = null) =
             BlockComposer(host, task, day, start).show()
-
-        /** Why an allowed-apps list cannot be saved (a whole browser), or null. */
-        fun allowedAppsProblem(list: String): String? {
-            for (tok in list.split(',', ';', '\n').map { it.trim().lowercase() }.filter { it.isNotEmpty() }) {
-                val stem = tok.removeSuffix(".exe")
-                if (Browsers.isBrowserPackage(tok) || (tok.endsWith(".exe") && !stem.contains('.') && !stem.contains('/') &&
-                        Browsers.isBrowserExe("$stem.exe"))) {
-                    return "Browsers can't be allowed as a whole. Add sites instead, like wikipedia.org."
-                }
-            }
-            return null
-        }
     }
 
     private val ctx = host
@@ -84,7 +73,7 @@ class BlockComposer private constructor(
     private val countF: LabeledField
     private val tinyF: LabeledField
     private val launchF: LabeledField
-    private val allowedF: LabeledField
+    private val allowed: RulesEditor
     private val customBox = Ui.vbox(ctx)
     private val weekdayRow = Ui.hbox(ctx)
     private val monthlyHolder = Ui.vbox(ctx)
@@ -130,7 +119,8 @@ class BlockComposer private constructor(
             val nowM = Days.nowMinute()
             startMin = presetStart ?: (((nowM / 30) + 1) * 30).coerceAtMost(23 * 60 + 30)
             durIndex = 1
-            firstDay = presetDay ?: today
+            // A day gone by is only kept when a time on it was picked; a new block there never rings
+            firstDay = presetDay?.takeIf { it >= today || presetStart != null } ?: today
             repKind = 0
             unit = 1
             weekdays = 1 shl Days.weekday(firstDay)
@@ -247,10 +237,10 @@ class BlockComposer private constructor(
         // More options: what it opens, what it allows, how it sounds
         launchF = LabeledField(ctx, "Opens", "https://… or an app package", task?.launch ?: "",
             InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI)
-        allowedF = LabeledField(ctx, "Allowed apps and sites", "com.android.calculator2, wikipedia.org", task?.allowed ?: "",
-            InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI)
+        allowed = RulesEditor(host, task?.allowed ?: MatchRules(), RulesEditor.Mode.Whitelist)
         moreBox.addView(launchF.view)
-        allowedHolder.addView(allowedF.view)
+        allowedHolder.addView(allowed.view)
+        dlg.onBack = allowed::closeSuggestions
         moreBox.addView(allowedHolder)
         moreBox.addView(label("Reminder sound"))
         moreBox.addView(Segmented(ctx, LucentCore.TIMBRES, pad.timbre) { pad.timbre = it; update(); PadAudioPlayer.play(pad) }.withGap())
@@ -260,7 +250,7 @@ class BlockComposer private constructor(
         soundRow.addView(Ui.button(ctx, "♪ Preview") { PadAudioPlayer.play(pad) })
         soundRow.addView(Ui.gapStart(Ui.button(ctx, "Tune…") { Dialogs.tune(host, pad, "Reminder Sound") { update() } }, ctx, Dims.BTN_GAP))
         moreBox.addView(soundRow)
-        val moreOpen = task != null && (task.launch.isNotEmpty() || task.allowed.isNotEmpty() || task.pad.tuned)
+        val moreOpen = task != null && (task.launch.isNotEmpty() || !task.allowed.isEmpty || task.pad.tuned)
         moreBox.visibility = if (moreOpen) View.VISIBLE else View.GONE
         val moreBtn = Ui.button(ctx, if (moreOpen) "Fewer Options" else "More Options…", Btn.Flat) {}
         moreBtn.setOnClickListener {
@@ -405,11 +395,14 @@ class BlockComposer private constructor(
 
         endsText.text = if (dur > 0) {
             val end = startMin + dur
-            val passed = repKind == 0 && firstDay == Days.today() && startMin <= Days.nowMinute() && !editing
+            val today = Days.today()
+            val once = repKind == 0 && !editing
+            val passed = once && firstDay == today && startMin <= Days.nowMinute()
             buildString {
                 append("Ends ${Ui.hhmm(end)}")
                 if (end >= 1440) append(" (the next day)")
                 if (passed) append(". ${Ui.hhmm(startMin)} has already passed today.")
+                if (once && firstDay < today) append(". That date has passed, so no reminder will ring.")
             }
         } else ""
         strictSummary.text = STRICT_SUMMARY[(strict - 1).coerceIn(0, 2)]
@@ -428,7 +421,6 @@ class BlockComposer private constructor(
     private fun save() {
         titleF.error(null)
         customDurF.error(null)
-        allowedF.error(null)
         if (titleF.value.isEmpty()) {
             titleF.error("Enter a title for this block.")
             titleF.edit.requestFocus()
@@ -445,10 +437,9 @@ class BlockComposer private constructor(
             return
         }
         if (strict != 1) {
-            allowedAppsProblem(allowedF.value)?.let {
+            allowed.validate()?.let {
                 moreBox.visibility = View.VISIBLE
-                allowedF.error(it)
-                allowedF.edit.requestFocus()
+                it.requestFocus()
                 return
             }
         }
@@ -466,7 +457,7 @@ class BlockComposer private constructor(
             .put("strict", strict)
             .put("tiny", tinyF.value)
             .put("launch", launchF.value)
-            .put("allowed", allowedF.value)
+            .put("allowed", allowed.rules().toJson())
             .put("pad", pad.toJson())
         LucentCore.nSaveTask(o.toString())
         dlg.dismiss()

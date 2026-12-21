@@ -1,33 +1,67 @@
 package com.lucent.app.alarm
 
+import android.app.NotificationManager
 import android.content.Context
 import android.content.Intent
 import com.lucent.app.LucentCore
 import com.lucent.app.ReminderData
 
 /**
- * The reminder queue, as on the desktop: reminders show one at a time, and a block the user has
- * already started by the time its turn comes is skipped.
+ * The reminders waiting to be answered. Only one is on screen; what came due last goes first, so a
+ * reminder that is ignored or swiped away never holds back the ones after it. A block the user has
+ * already started is skipped.
  */
 object Reminders {
-    private val queue = ArrayDeque<ReminderData>()
-    @Volatile var showing = false
+    private val waiting = ArrayDeque<ReminderData>()
+    private var current: ReminderData? = null
 
+    @Synchronized
     fun dispatch(ctx: Context, list: List<ReminderData>) {
         if (list.isEmpty() || LucentCore.qaMode) return
-        synchronized(queue) { list.forEach { r -> if (queue.none { it.id == r.id }) queue.addLast(r) } }
-        if (!showing) next(ctx)
+        val fresh = list.filter { r -> r.id != current?.id && waiting.none { it.id == r.id } }
+        if (fresh.isEmpty()) return
+        current?.let { waiting.addFirst(it) }
+        current = null
+        // The same block or habit due again replaces its older, unanswered reminder
+        waiting.removeAll { old -> old.sourceId.isNotEmpty() && fresh.any { it.sourceId == old.sourceId } }
+        fresh.asReversed().forEach { waiting.addFirst(it) }
+        showNext(ctx)
     }
 
-    /** Shows the next queued reminder, if any. Called again when the reminder screen closes. */
-    fun next(ctx: Context) {
+    /** The reminder screen for [id] was answered: show what waits behind it. */
+    @Synchronized
+    fun answered(ctx: Context, id: String) {
+        val newer = current?.takeIf { it.id != id }
+        if (newer != null) {
+            // An older screen was answered; the newer reminder still needs its notification
+            ExactAlarmScheduler.showReminder(ctx.applicationContext, newer)
+            return
+        }
+        current = null
+        showNext(ctx)
+    }
+
+    /** Drops the reminder of a block that was started some other way. */
+    @Synchronized
+    fun dropStarted(ctx: Context) {
+        val r = current ?: return
+        if (!started(r)) return
+        current = null
+        (ctx.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager).cancel(ExactAlarmScheduler.NOTIF_ID_ALARM)
+        showNext(ctx)
+    }
+
+    private fun started(r: ReminderData): Boolean {
+        if (r.isHabit || r.sourceId.isEmpty()) return false
+        val s = LucentCore.session()
+        return s.active && s.taskId == r.sourceId
+    }
+
+    private fun showNext(ctx: Context) {
         while (true) {
-            val r = synchronized(queue) { queue.removeFirstOrNull() } ?: run { showing = false; return }
-            if (!r.isHabit && r.sourceId.isNotEmpty()) {
-                val s = LucentCore.session()
-                if (s.active && s.taskId == r.sourceId) continue
-            }
-            showing = true
+            val r = waiting.removeFirstOrNull() ?: return
+            if (started(r)) continue
+            current = r
             ExactAlarmScheduler.showReminder(ctx.applicationContext, r)
             return
         }

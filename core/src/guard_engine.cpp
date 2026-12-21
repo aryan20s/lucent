@@ -17,28 +17,6 @@ bool contains_any(const std::string& haystack, std::initializer_list<const char*
     return false;
 }
 
-std::string strip_exe_suffix(std::string s) {
-    if (s.size() > 4 && s.compare(s.size() - 4, 4, ".exe") == 0) {
-        s.resize(s.size() - 4);
-    }
-    return s;
-}
-
-std::string normalize_token(std::string tok) {
-    tok = text::to_lower_ascii(std::move(tok));
-    // Strip http:// or https:// and www.
-    if (tok.rfind("https://", 0) == 0) tok = tok.substr(8);
-    else if (tok.rfind("http://", 0) == 0) tok = tok.substr(7);
-    if (tok.rfind("www.", 0) == 0) tok = tok.substr(4);
-    while (!tok.empty() && (tok.front() == '/' || tok.front() == '.' || tok.front() == '(' || tok.front() == '"')) {
-        tok.erase(tok.begin());
-    }
-    while (!tok.empty() && (tok.back() == '/' || tok.back() == ')' || tok.back() == '"' || tok.back() == ',' || tok.back() == ';')) {
-        tok.pop_back();
-    }
-    return tok;
-}
-
 std::string format_min_ratio(int64_t used_s, int64_t limit_s) {
     const int64_t um = used_s / 60;
     const int64_t lm = std::max<int64_t>(1, limit_s / 60);
@@ -90,7 +68,13 @@ GuardPrompt GuardEngine::block_prompt(const GuardDecision& dec, const std::strin
                                       int checkin_every_sec, const std::string& muted_note) {
     GuardPrompt p{};
     p.title = title;
+    // A service matched only by a window title says so: that is the match a user may not expect
+    std::string title_note;
+    if ((dec.source == "quota" || dec.source == "quota-focus") && dec.service_match.kind == MatchKind::Title) {
+        title_note = "Counted by its window title (\xE2\x80\x9C" + dec.service_match.text + "\xE2\x80\x9D).";
+    }
     const auto with_note = [&](std::string m) {
+        if (!title_note.empty()) m += (m.empty() ? "" : " ") + title_note;
         if (!muted_note.empty()) m += (m.empty() ? "" : " ") + muted_note;
         return m;
     };
@@ -113,123 +97,9 @@ GuardPrompt GuardEngine::block_prompt(const GuardDecision& dec, const std::strin
     return p;
 }
 
-std::vector<std::string> GuardEngine::parse_token_list(const std::string& raw) {
-    std::vector<std::string> tokens;
-    std::string cur;
-    for (size_t i = 0; i < raw.size(); ++i) {
-        const unsigned char c = static_cast<unsigned char>(raw[i]);
-        // Split on commas, semicolons, pipes, whitespace, or UTF-8 middle dot (0xC2 0xB7)
-        const bool is_middot = (c == 0xC2 && i + 1 < raw.size() && static_cast<unsigned char>(raw[i + 1]) == 0xB7);
-        if (is_middot) {
-            ++i;
-        }
-        if (is_middot || c == ',' || c == ';' || c == '|' || std::isspace(c)) {
-            const std::string norm = normalize_token(cur);
-            if (norm.size() >= 2 && norm != "on-task" && norm != "free" && norm != "android") {
-                tokens.push_back(norm);
-            }
-            cur.clear();
-        } else {
-            cur.push_back(static_cast<char>(c));
-        }
-    }
-    const std::string norm = normalize_token(cur);
-    if (norm.size() >= 2 && norm != "on-task" && norm != "free" && norm != "android") {
-        tokens.push_back(norm);
-    }
-    return tokens;
-}
-
-std::vector<std::string> GuardEngine::parse_service_tokens(const ServiceGroup& group) {
-    auto tokens = parse_token_list(group.links_summary);
-    if (tokens.empty() && !group.name.empty()) {
-        tokens = parse_token_list(group.name);
-    }
-    return tokens;
-}
-
-bool GuardEngine::matches_token_list(const std::string& raw, const GuardTarget& target) {
-    const auto tokens = parse_token_list(raw);
-    if (tokens.empty()) return false;
-
-    const std::string exe = text::to_lower_ascii(target.app_exe);
-    const std::string exe_base = strip_exe_suffix(exe);
-    const std::string dom = text::to_lower_ascii(target.domain);
-    const std::string url = text::to_lower_ascii(target.url);
-    const std::string title = text::to_lower_ascii(target.window_title);
-
-    for (const auto& tok : tokens) {
-        if (tok.empty()) continue;
-        // URL path pattern (e.g., "youtube.com/shorts" or "instagram.com/reels")
-        if (tok.find('/') != std::string::npos) {
-            if ((!url.empty() && url.find(tok) != std::string::npos) ||
-                (!title.empty() && title.find(tok) != std::string::npos)) {
-                return true;
-            }
-            // Match "shorts" in YouTube title if pattern is youtube.com/shorts
-            if (tok.find("shorts") != std::string::npos &&
-                (dom.find("youtube") != std::string::npos || title.find("youtube") != std::string::npos) &&
-                title.find("shorts") != std::string::npos) {
-                return true;
-            }
-            continue;
-        }
-        // Executable pattern (e.g., "discord.exe" or "discord")
-        const std::string tok_base = strip_exe_suffix(tok);
-        if (!exe.empty() && (exe == tok || exe_base == tok_base)) {
-            return true;
-        }
-        // Domain match (e.g., "x.com" matches "x.com" or "mobile.x.com")
-        if (!dom.empty()) {
-            if (dom == tok) return true;
-            if (dom.size() > tok.size() + 1 &&
-                dom.compare(dom.size() - tok.size(), tok.size(), tok) == 0 &&
-                dom[dom.size() - tok.size() - 1] == '.') {
-                return true;
-            }
-            if (tok.find('.') == std::string::npos && dom.find(tok) != std::string::npos) {
-                return true;
-            }
-        }
-        // URL substring match
-        if (!url.empty() && url.find(tok) != std::string::npos) {
-            return true;
-        }
-        // Window title match (avoid 2-char accidental collisions; require >= 3 chars or domain token)
-        if (!title.empty() && (tok.size() >= 4 || tok.find('.') != std::string::npos)) {
-            if (title.find(tok) != std::string::npos) {
-                return true;
-            }
-            if (tok.find('.') != std::string::npos) {
-                // Match domain stem like "reddit" from "reddit.com" in browser title
-                const std::string stem = tok.substr(0, tok.find('.'));
-                if (stem.size() >= 4 && title.find(stem) != std::string::npos) {
-                    return true;
-                }
-            }
-        }
-    }
-    return false;
-}
-
-bool GuardEngine::matches_service(const ServiceGroup& group, const GuardTarget& target) {
-    if (!group.links_summary.empty()) {
-        if (matches_token_list(group.links_summary, target)) return true;
-    }
-    if (parse_token_list(group.links_summary).empty() && !group.name.empty()) {
-        return matches_token_list(group.name, target);
-    }
-    return false;
-}
-
-std::optional<ServiceGroup> GuardEngine::find_matching_service(const std::vector<ServiceGroup>& services,
-                                                               const GuardTarget& target) {
-    for (const auto& svc : services) {
-        if (matches_service(svc, target)) {
-            return svc;
-        }
-    }
-    return std::nullopt;
+std::optional<MatchedService> GuardEngine::find_matching_service(const std::vector<ServiceGroup>& services,
+                                                                 const GuardTarget& target) {
+    return rule_match::find(services, target);
 }
 
 bool GuardEngine::is_system_safe_app(const std::string& app_exe) {
@@ -244,7 +114,14 @@ bool GuardEngine::is_utility_target(const GuardTarget& target) {
     const std::string e = text::to_lower_ascii(target.app_exe);
     const std::string d = text::to_lower_ascii(target.domain);
     const std::string t = text::to_lower_ascii(target.window_title);
-    return contains_any(e, {"calc", "calculator", "outlook", "thunderbird", "phoneexperiencehost", "notepad.exe"}) ||
+    // Android names mail, maps, calendar and banking apps by package
+    for (const char* id : {"com.google.android.gm", "com.google.android.apps.maps", "com.google.android.calendar",
+                           "com.samsung.android.email.provider", "com.yahoo.mobile.client.android.mail",
+                           "ch.protonmail.android"}) {
+        if (target.package == id) return true;
+    }
+    return contains_any(e, {"calc", "calculator", "outlook", "thunderbird", "phoneexperiencehost", "notepad.exe",
+                            "bank", "paypal"}) ||
            contains_any(d, {"mail.google.com", "calendar.google.com", "maps.google.com",
                             "outlook.live.com", "outlook.office.com", "bank", "chase.com", "paypal.com"}) ||
            contains_any(t, {"maps", "calendar", "inbox", "banking", "calculator", "transit"});
@@ -343,24 +220,24 @@ GuardDecision GuardEngine::evaluate(const GuardTarget& target,
         session.bucket == LifeBucket::Work;
 
     const bool browser = is_browser_target(enriched);
+    // The app as activity records it: the package on Android, where a browser's app_exe is "browser"
+    const std::string& app = enriched.package.empty() ? enriched.app_exe : enriched.package;
 
     // 1b. Per-Block App Whitelist (runs ahead of Service Quotas, Drift rules, and Tier 3/4 AI).
-    // A browser executable never whitelists the whole web: pages are judged one by one.
-    // Domain, URL and title entries (e.g. "wikipedia.org") still apply to browser pages.
-    if (session.active && session.running && !session.allowed_apps.empty()) {
-        GuardTarget wl_target = enriched;
-        if (browser) wl_target.app_exe.clear();
-        if (matches_token_list(session.allowed_apps, wl_target)) {
-            out.verdict = GuardVerdict::Allow;
-            out.confidence = 1.0f;
-            out.source = "task-whitelist";
-            out.reason = "Allowed by task whitelist";
-            return out;
-        }
+    // What it excludes is not blocked by that alone: it is judged below like anything else.
+    if (session.active && session.running && rule_match::match_allowed(session.allowed, enriched)) {
+        out.verdict = GuardVerdict::Allow;
+        out.confidence = 1.0f;
+        out.source = "task-whitelist";
+        out.reason = "Allowed by task whitelist";
+        return out;
     }
 
-    // 1c. Browser UI pages without web content (new tab, add-ons, settings)
-    if (browser && enriched.url.empty() && ActivityTracker::is_browser_internal_title(enriched.window_title)) {
+    // 1c. Browser UI pages without web content (new tab, add-ons, settings). A limit on the browser
+    // app itself still counts there.
+    const auto service = find_matching_service(services, enriched);
+    const bool app_limited = service && (service->match.kind == MatchKind::Exe || service->match.kind == MatchKind::Package);
+    if (browser && !app_limited && enriched.url.empty() && ActivityTracker::is_browser_internal_title(enriched.window_title)) {
         out.verdict = GuardVerdict::Allow;
         out.confidence = 1.0f;
         out.source = "local-allow";
@@ -394,13 +271,15 @@ GuardDecision GuardEngine::evaluate(const GuardTarget& target,
     }
 
     // 3. Tier 0: Match against user's real Daily Service Quotas
-    if (auto svc = find_matching_service(services, enriched)) {
+    if (const auto& hit = service) {
+        const ServiceGroup* svc = &hit->service;
         int64_t used_s = 0;
         if (auto it = used_sec_by_service.find(svc->id); it != used_sec_by_service.end()) {
             used_s = it->second;
         }
         out.matched_service_id = svc->id;
         out.matched_service_name = svc->name;
+        out.service_match = hit->match;
         out.quota_used_sec = used_s;
         out.quota_limit_sec = svc->daily_limit_sec;
 
@@ -452,7 +331,7 @@ GuardDecision GuardEngine::evaluate(const GuardTarget& target,
         }
 
         const ClassifiedActivity cls = ActivityTracker::classify(
-            enriched.app_exe, enriched.window_title, enriched.domain, enriched.url, false, user_rules);
+            app, enriched.window_title, enriched.domain, enriched.url, false, user_rules);
         if (cls.category == "Mindless Drift") {
             out.verdict = GuardVerdict::Block;
             out.confidence = 1.0f;
@@ -492,7 +371,7 @@ GuardDecision GuardEngine::evaluate(const GuardTarget& target,
 
     // 5. No active strict block and no exceeded service limit
     const ClassifiedActivity cls = ActivityTracker::classify(
-        enriched.app_exe, enriched.window_title, enriched.domain, enriched.url, false, user_rules);
+        app, enriched.window_title, enriched.domain, enriched.url, false, user_rules);
     out.verdict = GuardVerdict::Allow;
     out.confidence = 1.0f;
     out.source = "local-allow";
@@ -503,54 +382,51 @@ GuardDecision GuardEngine::evaluate(const GuardTarget& target,
 std::optional<UsageSpan> GuardEngine::tick_usage_span(int64_t now_epoch_s,
                                                       const std::string& day_bucket,
                                                       const std::string& device_id,
-                                                      const std::optional<ServiceGroup>& matched_service,
+                                                      const std::optional<MatchedService>& matched,
+                                                      const std::string& app,
                                                       bool is_afk,
                                                       bool contextual_exempt) {
     if (now_epoch_s <= 0) return std::nullopt;
 
-    if (!matched_service.has_value() || is_afk) {
+    if (!matched.has_value() || is_afk) {
         return finalize_open_span(now_epoch_s);
     }
 
+    const std::string kind(match_kind_key(matched->match.kind));
+    std::optional<UsageSpan> finished;
     if (has_open_span_) {
-        const bool same_svc = (open_span_.service_id == matched_service->id &&
-                               open_span_.day_bucket == day_bucket &&
-                               open_span_.contextual_exempt == contextual_exempt);
+        const bool same_span = (open_span_.service_id == matched->service.id &&
+                                open_span_.day_bucket == day_bucket &&
+                                open_span_.contextual_exempt == contextual_exempt &&
+                                open_span_.match_kind == kind &&
+                                open_span_.match_text == matched->match.text &&
+                                open_span_.match_app == app);
         const int64_t gap = now_epoch_s - open_span_.end_epoch_s;
-        if (same_svc && gap >= 0 && gap <= 10) {
+        if (same_span && gap >= 0 && gap <= 10) {
             if (now_epoch_s > open_span_.end_epoch_s) {
                 open_span_.end_epoch_s = now_epoch_s;
                 span_dirty_ = true;
             }
             return std::nullopt;
         }
-        auto finished = finalize_open_span(now_epoch_s);
-        has_open_span_ = true;
-        open_span_ = UsageSpan{};
-        open_span_.span_id = SqliteStore::generate_id("sp");
-        open_span_.service_id = matched_service->id;
-        open_span_.device_id = device_id;
-        open_span_.day_bucket = day_bucket;
-        open_span_.start_epoch_s = now_epoch_s;
-        open_span_.end_epoch_s = now_epoch_s + 1;
-        open_span_.contextual_exempt = contextual_exempt;
-        flushed_end_epoch_s_ = now_epoch_s;
-        span_dirty_ = true;
-        return finished;
+        finished = finalize_open_span(now_epoch_s);
     }
 
     has_open_span_ = true;
     open_span_ = UsageSpan{};
     open_span_.span_id = SqliteStore::generate_id("sp");
-    open_span_.service_id = matched_service->id;
+    open_span_.service_id = matched->service.id;
     open_span_.device_id = device_id;
     open_span_.day_bucket = day_bucket;
     open_span_.start_epoch_s = now_epoch_s;
     open_span_.end_epoch_s = now_epoch_s + 1;
     open_span_.contextual_exempt = contextual_exempt;
+    open_span_.match_kind = kind;
+    open_span_.match_text = matched->match.text;
+    open_span_.match_app = app;
     flushed_end_epoch_s_ = now_epoch_s;
     span_dirty_ = true;
-    return std::nullopt;
+    return finished;
 }
 
 std::optional<UsageSpan> GuardEngine::finalize_open_span(int64_t now_epoch_s) {
@@ -575,20 +451,27 @@ int64_t GuardEngine::open_span_extra_seconds(const std::string& service_id, cons
     return std::max<int64_t>(0, open_span_.end_epoch_s - flushed_end_epoch_s_);
 }
 
-GuardTarget GuardEngine::target_from_query(const std::string& raw) {
+GuardTarget GuardEngine::target_from_query(const std::string& raw, bool android) {
     GuardTarget tgt{};
-    const std::string lower = text::to_lower_ascii(raw);
+    const std::string q = text::trim_ascii(raw);
+    const std::string lower = text::to_lower_ascii(q);
+    const bool one_word = q.find_first_of(" \t") == std::string::npos;
     if (lower.find("://") != std::string::npos) {
-        tgt.url = raw;
-        tgt.domain = ActivityTracker::extract_domain_from_url(raw);
-        tgt.window_title = raw;
+        tgt.url = q;
+        tgt.domain = ActivityTracker::extract_domain_from_url(q);
     } else if (lower.size() > 4 && lower.compare(lower.size() - 4, 4, ".exe") == 0) {
-        tgt.app_exe = raw;
-        tgt.window_title = raw;
+        tgt.app_exe = q;
+    } else if (one_word && rule_match::looks_like_domain(q.substr(0, q.find('/')))) {
+        // A bare domain or domain/path is tested as the page it names, so URL rules apply
+        tgt.url = "https://" + q;
+        tgt.domain = ActivityTracker::extract_domain_from_url(tgt.url);
+        tgt.window_title = q;
+    } else if (android && one_word && q.find('.') != std::string::npos) {
+        tgt.app_exe = q;
+        tgt.package = q;
     } else {
-        tgt.window_title = raw;
-        tgt.domain = ActivityTracker::extract_domain_from_url(raw);
-        if (tgt.domain.empty()) tgt.app_exe = raw;
+        tgt.window_title = q;
+        tgt.app_exe = q;
     }
     return tgt;
 }

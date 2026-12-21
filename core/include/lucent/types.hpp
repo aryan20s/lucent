@@ -101,6 +101,22 @@ struct TaskException {
     int duration_minutes = 0;
 };
 
+// What recognizes an app, page or window (rule_match.hpp). Time matches when any filled match field
+// does and no filled exclude field does, whatever its kind. Every match is case-sensitive; titles,
+// URLs and packages are ECMAScript regexes searched anywhere in their text.
+struct MatchRules {
+    std::string exe;         // full Windows executable names, comma-separated ("WhatsApp.Root.exe")
+    std::string title;       // the window title
+    std::string url;         // the page URL (browser extension or Android)
+    std::string package;     // the Android package name
+    std::string not_exe;     // the same four kinds, excluded
+    std::string not_title;
+    std::string not_url;
+    std::string not_package;
+
+    bool operator==(const MatchRules&) const = default;
+};
+
 struct TaskBlock {
     std::string id;
     std::string start_time = "16:30";
@@ -129,7 +145,7 @@ struct TaskBlock {
     RepeatRule repeat{};              // RepeatFreq::None = once
     std::vector<TaskException> exceptions; // days of a repeating block changed on their own
     std::string last_completed_day;   // YYYY-MM-DD logical day bucket when repeating block was last completed
-    std::string allowed_apps;         // Comma-separated per-block whitelist (e.g. "code.exe, blender.exe")
+    MatchRules allowed;               // Per-block whitelist: what Focused and Lockdown always let through
 };
 
 inline bool task_is_repeating(const TaskBlock& t) noexcept {
@@ -193,21 +209,13 @@ struct ShelfItem {
 struct ServiceGroup {
     std::string id;
     std::string name;
-    std::string links_summary;
     int daily_limit_sec = 900;
     int sitting_limit_sec = 300;
     int cooldown_sec = 1800;
     int reset_hour_local = 4;
     bool exempt_when_on_task = false;
     int checkin_every_sec = 0; // pause for a check-in every N seconds of use; 0 = off
-};
-
-struct ServiceMapping {
-    std::string id;
-    std::string service_id;
-    std::string platform;   // web | windows | android
-    std::string match_type; // domain | url_prefix | exe | package
-    std::string pattern;
+    MatchRules rules;          // what counts toward it
 };
 
 struct UsageSpan {
@@ -218,6 +226,11 @@ struct UsageSpan {
     int64_t start_epoch_s = 0;
     int64_t end_epoch_s = 0;
     bool contextual_exempt = false;
+    // Why this time counted: the rule kind ("exe" | "package" | "url" | "title"), the text it
+    // matched, and the app it happened in. Empty on spans recorded before rules were separate.
+    std::string match_kind;
+    std::string match_text;
+    std::string match_app;
 };
 
 struct ReminderEvent {
@@ -279,8 +292,7 @@ struct ActivityEvent {
 
 struct CategoryRule {
     std::string id;
-    std::string pattern;     // lowercase substring match
-    std::string match_field = "any"; // any | exe | title | domain
+    MatchRules rules;
     std::string category = "Work";
     LifeBucket bucket = LifeBucket::Work;
     int priority = 100;

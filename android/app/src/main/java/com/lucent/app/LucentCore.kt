@@ -1,6 +1,7 @@
 package com.lucent.app
 
 import android.content.Context
+import com.lucent.app.ui.Browsers
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
@@ -93,7 +94,8 @@ data class TaskItem(
     val bucket: Int,
     val tiny: String,
     val launch: String,
-    val allowed: String,
+    val allowed: MatchRules,
+    val allowedSummary: String,
     val startDate: String,
     val completed: Boolean,
     val active: Boolean,
@@ -114,7 +116,8 @@ data class TaskItem(
             return TaskItem(
                 id = o.optString("id"), title = o.optString("title"), startTime = o.optString("start_time"),
                 dur = o.optInt("dur", 30), strict = o.optInt("strict", 2), bucket = o.optInt("bucket"),
-                tiny = o.optString("tiny"), launch = o.optString("launch"), allowed = o.optString("allowed"),
+                tiny = o.optString("tiny"), launch = o.optString("launch"), allowed = MatchRules.from(o.optJSONObject("allowed")),
+                allowedSummary = o.optString("allowed_summary"),
                 startDate = o.optString("start_date"), completed = o.optBoolean("completed"),
                 active = o.optBoolean("active"), status = o.optString("status"), doneToday = o.optBoolean("done_today"),
                 rule = RepeatRule.from(o.optJSONObject("repeat")), pad = PadTuning.from(o.optJSONObject("pad")),
@@ -159,12 +162,58 @@ data class ShelfItem(
     }
 }
 
+/**
+ * A service limit. Each match field is optional: [exe] is a list of exact Windows file names, the
+ * others are case-sensitive regexes searched anywhere in the window title, page URL or package name.
+ * [subtitle] is what counted today and why, or the rules while nothing has.
+ */
 data class QuotaService(
-    val id: String, val name: String, val links: String,
-    val limitSec: Int, val checkinSec: Int, val usedSec: Long
+    val id: String, val name: String,
+    val rules: MatchRules,
+    val subtitle: String, val limitSec: Int, val checkinSec: Int, val usedSec: Long
 )
 
-data class CategoryRuleItem(val id: String, val pattern: String, val field: String, val category: String, val bucket: Int)
+/** What a limit, a whitelist or a category matches, and what it leaves out, by kind. One matcher in the core reads it. */
+data class MatchRules(
+    val exe: String = "", val title: String = "", val url: String = "", val pkg: String = "",
+    val notExe: String = "", val notTitle: String = "", val notUrl: String = "", val notPkg: String = ""
+) {
+    /** Match and except of each kind, in dialog order. */
+    fun fields(): List<String> = listOf(exe, notExe, title, notTitle, url, notUrl, pkg, notPkg)
+
+    val isEmpty: Boolean get() = fields().all { it.isEmpty() }
+
+    fun toJson(): JSONObject = JSONObject().put("exe", exe).put("title", title).put("url", url).put("package", pkg)
+        .put("not_exe", notExe).put("not_title", notTitle).put("not_url", notUrl).put("not_package", notPkg)
+
+    companion object {
+        fun of(f: List<String>) = MatchRules(f[0], f[2], f[4], f[6], f[1], f[3], f[5], f[7])
+
+        fun from(o: JSONObject?) = if (o == null) MatchRules() else MatchRules(
+            o.optString("exe"), o.optString("title"), o.optString("url"), o.optString("package"),
+            o.optString("not_exe"), o.optString("not_title"), o.optString("not_url"), o.optString("not_package"))
+    }
+}
+
+/** Rules checked while they are edited: the field to fix and why, or the 7-day preview. */
+data class RulesCheck(
+    val problemField: String, val problemInExclude: Boolean, val problem: String,
+    val totalSec: Long, val rows: List<Pair<String, Long>>, val excludedSec: Long, val excludedRows: List<Pair<String, Long>>
+)
+
+data class RecentApp(val app: String, val seconds: Long) {
+    val isExe: Boolean get() = app.endsWith(".exe", ignoreCase = true)
+}
+
+/** [id] is empty for a rule that is not saved yet. */
+data class CategoryRuleItem(
+    val id: String, val rules: MatchRules, val matches: String, val exclusions: String, val category: String, val bucket: Int
+) {
+    companion object {
+        fun from(o: JSONObject) = CategoryRuleItem(o.optString("id"), MatchRules.from(o.optJSONObject("rules")),
+            o.optString("matches"), o.optString("exclusions"), o.optString("category"), o.optInt("bucket"))
+    }
+}
 
 data class ExitRecord(val id: Long, val time: String, val title: String, val reason: String, val reflection: String)
 
@@ -290,6 +339,10 @@ object LucentCore {
     @JvmStatic external fun nDeleteShelf(id: String)
     @JvmStatic external fun nAdvanceShelf(id: String): String
     @JvmStatic external fun nSaveService(json: String): String
+    @JvmStatic external fun nCheckRules(json: String): String
+    @JvmStatic external fun nRecentApps(): String
+    @JvmStatic external fun nAddApp(text: String, app: String): String
+    @JvmStatic external fun nCategoryRuleFor(label: String, isSite: Boolean): String
     @JvmStatic external fun nDeleteService(id: String)
     @JvmStatic external fun nSaveCategoryRule(json: String): Int
     @JvmStatic external fun nDeleteCategoryRule(id: String): Int
@@ -317,6 +370,7 @@ object LucentCore {
     @JvmStatic external fun nNextAlarm(): String
     @JvmStatic external fun nFireAnchor(trigger: Int, ignoreCooldown: Boolean): String
     @JvmStatic external fun nCollectDue(): String
+    @JvmStatic external fun nTakeDue(): String
     @JvmStatic external fun nSnoozeTask(id: String): Int
     @JvmStatic external fun nSightline(): String
     @JvmStatic external fun nNextLabel(): String
@@ -432,14 +486,30 @@ object LucentCore {
 
     fun services(): List<QuotaService> = objects(nServices()).map {
         QuotaService(
-            it.optString("id"), it.optString("name"), it.optString("links"), it.optInt("limit_sec"),
-            it.optInt("checkin_sec"), it.optLong("used_sec")
+            it.optString("id"), it.optString("name"),
+            MatchRules.from(it.optJSONObject("rules")),
+            it.optString("subtitle"), it.optInt("limit_sec"), it.optInt("checkin_sec"), it.optLong("used_sec")
         )
     }
 
-    fun categoryRules(): List<CategoryRuleItem> = objects(nCategoryRules()).map {
-        CategoryRuleItem(it.optString("id"), it.optString("pattern"), it.optString("field"), it.optString("category"), it.optInt("bucket"))
+    fun checkRules(rules: MatchRules, whitelist: Boolean, preview: Boolean): RulesCheck {
+        val o = JSONObject(nCheckRules(JSONObject().put("rules", rules.toJson()).put("whitelist", whitelist)
+            .put("browsers", Browsers.URL_BAR_IDS.keys.joinToString(",")).put("preview", preview).toString()))
+        fun rows(key: String): List<Pair<String, Long>> {
+            val arr = o.optJSONArray(key) ?: JSONArray()
+            return (0 until arr.length()).map { arr.getJSONObject(it).let { r -> r.optString("text") to r.optLong("sec") } }
+        }
+        return RulesCheck(o.optString("field"), o.optBoolean("exclude"), o.optString("message"),
+            o.optLong("total_sec"), rows("rows"), o.optLong("excluded_sec"), rows("excluded_rows"))
     }
+
+    fun recentApps(): List<RecentApp> = objects(nRecentApps()).map { RecentApp(it.optString("app"), it.optLong("sec")) }
+
+    fun categoryRules(): List<CategoryRuleItem> = objects(nCategoryRules()).map { CategoryRuleItem.from(it) }
+
+    /** The rule a tapped app or site is categorized by: its own, or a new one that names it. */
+    fun categoryRuleFor(label: String, isSite: Boolean): CategoryRuleItem =
+        CategoryRuleItem.from(JSONObject(nCategoryRuleFor(label, isSite)))
 
     fun exits(): List<ExitRecord> = objects(nExits()).map {
         ExitRecord(it.optLong("id"), it.optString("time"), it.optString("title"), it.optString("reason"), it.optString("reflection"))

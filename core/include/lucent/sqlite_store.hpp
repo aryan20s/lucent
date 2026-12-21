@@ -38,7 +38,8 @@ public:
     // Completed (task id, day bucket) pairs in [from_bucket, to_bucket], as "id|YYYY-MM-DD".
     std::unordered_set<std::string> list_task_completions(const std::string& from_bucket,
                                                           const std::string& to_bucket) const;
-    bool add_task_allowed_app(const std::string& id, const std::string& app_token);
+    // Adds an exe or Android package to a block's whitelist by its exact name (rule_match::add_app).
+    bool add_task_allowed_app(const std::string& id, const std::string& app);
     bool set_task_status(const std::string& id, const std::string& status);
     bool increment_task_snooze(const std::string& id);
     // Marks `id` as the one active task (or none when empty), recording whether it runs in 5-min mode.
@@ -105,6 +106,7 @@ public:
         uint64_t keystrokes_today = 0;
         uint64_t keystrokes_total = 0;
         uint64_t clicks_today = 0;
+        uint64_t clicks_total = 0;
         int shipped_blocks_total = 0;
         int focus_seconds_today = 0;
         std::string day_bucket;
@@ -149,6 +151,10 @@ private:
     bool init_schema_locked();
     void seed_defaults_locked();
     void migrate_task_schedules_locked(int64_t now_epoch_s);
+    // Services, block whitelists and category rules saved as free text get separate match rules
+    // (rule_match.hpp), and their old columns are dropped.
+    void migrate_match_rules_locked();
+    std::vector<std::string> column_names_locked(const char* table) const;
     bool save_telemetry_locked(const PersistedTelemetry& t);
     bool upsert_activity_event_locked(ActivityEvent& ev);
     bool add_usage_span_locked(const UsageSpan& span);

@@ -21,6 +21,19 @@
 int main() {
     using namespace lucent;
 
+    // A service limit with its match rules (any may be empty)
+    const auto make_svc = [](const char* id, const char* name, int limit_sec, const char* exe, const char* title,
+                             const char* url, const char* package, bool exempt = false, int checkin_sec = 0) {
+        ServiceGroup g{};
+        g.id = id;
+        g.name = name;
+        g.daily_limit_sec = limit_sec;
+        g.exempt_when_on_task = exempt;
+        g.checkin_every_sec = checkin_sec;
+        g.rules = MatchRules{exe, title, url, package, {}, {}, {}, {}};
+        return g;
+    };
+
     // 0. A database from before repeat rules: weekday masks become RRULEs and one-off blocks get dates.
     //    Built in a shared in-memory database, so no file is ever touched.
     {
@@ -45,7 +58,16 @@ int main() {
             "last_completed_day TEXT NOT NULL DEFAULT '', allowed_apps TEXT NOT NULL DEFAULT '', active_tiny INTEGER NOT NULL DEFAULT 0);"
             "INSERT INTO tasks (id, title, start_time, repeat_days_mask) VALUES ('m_wd', 'Weekdays', '09:00', 62), ('m_all', 'Daily', '07:00', 127);"
             "INSERT INTO tasks (id, title, start_time, scheduled_epoch_s) VALUES ('m_inst', 'Instant', '11:11', " + std::to_string(inst) + ");"
-            "INSERT INTO tasks (id, title, start_time) VALUES ('m_late', 'Floating, passed', '00:00'), ('m_soon', 'Floating, later', '23:59');";
+            "INSERT INTO tasks (id, title, start_time) VALUES ('m_late', 'Floating, passed', '00:00'), ('m_soon', 'Floating, later', '23:59');"
+            "UPDATE tasks SET allowed_apps='code.exe, wikipedia.org' WHERE id='m_wd';"
+            "CREATE TABLE activity_events (id INTEGER PRIMARY KEY AUTOINCREMENT, day_bucket TEXT NOT NULL, start_epoch_s INTEGER NOT NULL, "
+            "end_epoch_s INTEGER NOT NULL, app_exe TEXT NOT NULL, window_title TEXT NOT NULL, domain TEXT NOT NULL DEFAULT '', "
+            "url TEXT NOT NULL DEFAULT '', category TEXT NOT NULL DEFAULT 'Uncategorized', bucket INTEGER NOT NULL DEFAULT 0, is_afk INTEGER NOT NULL DEFAULT 0);"
+            "INSERT INTO activity_events (day_bucket, start_epoch_s, end_epoch_s, app_exe, window_title) VALUES ('2026-12-01', 10, 20, 'Code.exe', 'main.cpp');"
+            "CREATE TABLE category_rules (id TEXT PRIMARY KEY, pattern TEXT NOT NULL, match_field TEXT NOT NULL DEFAULT 'any', "
+            "category TEXT NOT NULL, bucket INTEGER NOT NULL DEFAULT 0, priority INTEGER NOT NULL DEFAULT 100);"
+            "INSERT INTO category_rules (id, pattern, match_field, category, bucket) VALUES ('cr_a', 'code', 'exe', 'Coding', 0), "
+            "('cr_b', 'youtube.com', 'domain', 'Videos', 2);";
         CHECK(sqlite3_exec(raw, old_sql.c_str(), nullptr, nullptr, nullptr) == SQLITE_OK);
 
         SqliteStore mig;
@@ -60,11 +82,24 @@ int main() {
         CHECK(find("m_inst").scheduled_epoch_s == 0);
         CHECK(find("m_late").start_date == day_key(mig_today + 1)); // 00:00 has passed: next is tomorrow
         if (local_epoch_at(mig_today, 23 * 60 + 59) > mig_now) CHECK(find("m_soon").start_date == day_key(mig_today));
+        // The old whitelist and category patterns became match rules, exe names in their real case
+        const std::string site = "^https?://([^/?#]*\\.)?";
+        CHECK(find("m_wd").allowed == (MatchRules{"Code.exe", "", site + "wikipedia\\.org([/:?#]|$)", "", "", "", "", ""}));
+        CHECK(find("m_all").allowed == MatchRules{});
+        const auto mig_cats = mig.list_category_rules();
+        CHECK(mig_cats.size() == 2 && mig_cats[0].category == "Coding" && mig_cats[0].rules.exe == "Code.exe");
+        CHECK(mig_cats[1].rules.url == site + "youtube\\.com([/:?#]|$)");
+        CHECK(sqlite3_exec(raw, "SELECT allowed_apps FROM tasks;", nullptr, nullptr, nullptr) != SQLITE_OK);
+        CHECK(sqlite3_exec(raw, "SELECT pattern FROM category_rules;", nullptr, nullptr, nullptr) != SQLITE_OK);
+        CategoryRule added{"cr_c", MatchRules{"blender.exe", "", "", "", "", "Render", "", ""}, "3D", LifeBucket::Hobby, 50};
+        CHECK(mig.upsert_category_rule(added)); // the old NOT NULL columns are gone
+        CHECK(!mig.upsert_category_rule(CategoryRule{})); // nothing to match
         // Reopening never migrates twice
         mig.close();
         SqliteStore again;
         CHECK(again.open(uri, false));
         CHECK(again.get_task("m_wd")->repeat == RepeatRule::weekly(0x3E));
+        CHECK(again.get_task("m_wd")->allowed.exe == "Code.exe" && again.list_category_rules().size() == 3);
         again.close();
         sqlite3_close(raw);
     }
@@ -590,7 +625,7 @@ int main() {
         CHECK(summary.top_domains.size() == 1 && summary.top_domains[0].label == "github.com");
 
         // Manual CategoryRule + historical reclassification updates past activity_events immediately
-        CategoryRule custom_r{"cr_blend", "blender.exe", "exe", "3D Work", LifeBucket::Work, 10};
+        CategoryRule custom_r{"cr_blend", MatchRules{"blender.exe", "", "", "", "", "", "", ""}, "3D Work", LifeBucket::Work, 10};
         CHECK(adb.upsert_category_rule(custom_r));
         auto rules_loaded = adb.list_category_rules();
         CHECK(rules_loaded.size() == 1);
@@ -625,7 +660,7 @@ int main() {
         CHECK(adb.add_milestone_event(MilestoneEvent{0, d0, p_now - 100, "off_duty", "Off-Duty Mode", ""}));
 
         // Service quota adherence: 10m used vs 15m limit on d0 -> within quota!
-        ServiceGroup qsvc{"svc_q", "Short-Form", "tiktok.com", 900, 300, 1800, 4, false};
+        ServiceGroup qsvc = make_svc("svc_q", "Short-Form", 900, "", "", "^https://(www\\.)?tiktok\\.com/", "");
         CHECK(adb.upsert_service_group(qsvc));
         CHECK(adb.add_usage_span(UsageSpan{"sp_q0", "svc_q", "win-pc", d0, p_now - 900, p_now - 300, false}));
 
@@ -688,7 +723,7 @@ int main() {
 
     // 10. Phase 5: GuardEngine honest service matching, quota enforcement & Focused/Lockdown rules
     {
-        ServiceGroup discord{"svc_disc", "Discord", "discord.exe, discord.com", 900, 300, 1800, 4, false};
+        ServiceGroup discord = make_svc("svc_disc", "Discord", 900, "Discord.exe", "", "^https://discord\\.com/", "");
         std::vector<ServiceGroup> svcs{discord};
         std::vector<CategoryRule> rules;
         DecisionCache cache;
@@ -708,12 +743,291 @@ int main() {
         CHECK(d2.source == "quota");
 
         // 0-minute service limit -> always blocked immediately even at 0 seconds used!
-        ServiceGroup full_blk{"svc_x", "X / Twitter", "x.com", 0, 0, 1800, 4, false};
+        ServiceGroup full_blk = make_svc("svc_x", "X / Twitter", 0, "", "", "^https://(www\\.)?x\\.com", "");
         std::vector<ServiceGroup> svcs_zero{discord, full_blk};
         auto d_zero = GuardEngine::evaluate({"chrome.exe", "Home / X", "x.com", "https://x.com"}, idle_sess, svcs_zero, used_under, rules, cache, false);
         CHECK(d_zero.verdict == GuardVerdict::Block);
         CHECK(d_zero.source == "quota");
         CHECK(d_zero.reason.find("0 min limit") != std::string::npos);
+
+        // A limit on the browser app counts on its blank tab too (the phone passes the app name as
+        // the title there); a site limit still leaves the blank tab usable
+        {
+            ServiceGroup app = make_svc("svc_chrome", "Chrome", 0, "", "", "", "^com\\.android\\.chrome$");
+            const GuardTarget blank{"browser", "Chrome", "", "", "com.android.chrome"};
+            auto on_app = GuardEngine::evaluate(blank, idle_sess, {app}, used_under, rules, cache, false);
+            CHECK(on_app.verdict == GuardVerdict::Block);
+            auto on_site = GuardEngine::evaluate(blank, idle_sess, svcs_zero, used_under, rules, cache, false);
+            CHECK(on_site.verdict == GuardVerdict::Allow);
+        }
+
+        // Utility Access knows Android's mail and maps by package
+        {
+            ServiceGroup all = make_svc("svc_all", "All", 0, "", "", "", "^com\\.");
+            const GuardTarget mail{"com.google.android.gm", "Gmail", "", "", "com.google.android.gm"};
+            CHECK(GuardEngine::evaluate(mail, idle_sess, {all}, used_under, rules, cache, true).source == "utility-unlock");
+            CHECK(GuardEngine::evaluate(mail, idle_sess, {all}, used_under, rules, cache, false).verdict == GuardVerdict::Block);
+        }
+
+        // Each rule kind matches only its own field (the report: a terminal titled "WhatsApp backup
+        // restore" counted toward a limit that only named WhatsApp.Root.exe)
+        {
+            ServiceGroup wa = make_svc("svc_wa", "WhatsApp", 900, "WhatsApp.Root.exe", "", "", "");
+            const std::vector<ServiceGroup> one{wa};
+            const auto hit = GuardEngine::find_matching_service(one, {"WhatsApp.Root.exe", "WhatsApp", "", ""});
+            CHECK(hit && hit->match.kind == MatchKind::Exe && hit->match.text == "WhatsApp.Root.exe");
+            CHECK(!GuardEngine::find_matching_service(one, {"alacritty.exe", "WhatsApp backup restore", "", ""}));
+            CHECK(!GuardEngine::find_matching_service(one, {"chrome.exe", "WhatsApp", "web.whatsapp.com", "https://web.whatsapp.com/"}));
+            // Case-sensitive: the exact file name only
+            CHECK(!GuardEngine::find_matching_service(one, {"whatsapp.root.exe", "WhatsApp", "", ""}));
+            CHECK(!GuardEngine::find_matching_service(one, {"WhatsApp.Root", "WhatsApp", "", ""}));
+
+            // Several exe names; a title rule; regexes are searched anywhere and never ignore case
+            wa.rules.exe = "WhatsApp.Root.exe, WhatsApp.exe";
+            wa.rules.title = "^WhatsApp$";
+            const std::vector<ServiceGroup> two{wa};
+            CHECK(GuardEngine::find_matching_service(two, {"WhatsApp.exe", "", "", ""}));
+            const auto by_title = GuardEngine::find_matching_service(two, {"zen.exe", "WhatsApp — Zen Browser", "", ""});
+            CHECK(by_title && by_title->match.kind == MatchKind::Title && by_title->match.text == "WhatsApp"); // browser name cleaned
+            CHECK(!GuardEngine::find_matching_service(two, {"alacritty.exe", "WhatsApp backup restore", "", ""}));
+            CHECK(!GuardEngine::find_matching_service(two, {"zen.exe", "whatsapp", "", ""}));
+            wa.rules.title = "WhatsApp";
+            const std::vector<ServiceGroup> loose{wa};
+            CHECK(GuardEngine::find_matching_service(loose, {"alacritty.exe", "WhatsApp backup restore", "", ""}));
+
+            // URL rules only see real URLs (browser extension or Android), never a title or a domain guess
+            ServiceGroup web = make_svc("svc_web", "WhatsApp Web", 900, "", "", "^https://web\\.whatsapp\\.com/", "");
+            const std::vector<ServiceGroup> w1{web};
+            const auto by_url = GuardEngine::find_matching_service(w1, {"browser", "WhatsApp", "", "https://web.whatsapp.com/"});
+            CHECK(by_url && by_url->match.kind == MatchKind::Url && by_url->match.text == "https://web.whatsapp.com/");
+            CHECK(!GuardEngine::find_matching_service(w1, {"zen.exe", "https://web.whatsapp.com/", "web.whatsapp.com", ""}));
+            CHECK(!GuardEngine::find_matching_service(w1, {"browser", "WhatsApp", "", "https://WEB.whatsapp.com/"}));
+
+            // Android: packages are searched; exe names never apply to an Android target
+            ServiceGroup droid = make_svc("svc_d", "WhatsApp", 900, "WhatsApp.Root.exe", "", "", "^com\\.whatsapp$");
+            const std::vector<ServiceGroup> droids{droid};
+            GuardTarget pkg{};
+            pkg.app_exe = pkg.package = "com.whatsapp";
+            const auto by_pkg = GuardEngine::find_matching_service(droids, pkg);
+            CHECK(by_pkg && by_pkg->match.kind == MatchKind::Package);
+            pkg.app_exe = pkg.package = "com.whatsapp.w4b";
+            CHECK(!GuardEngine::find_matching_service(droids, pkg));
+            GuardTarget droid_exe{};
+            droid_exe.app_exe = droid_exe.package = "WhatsApp.Root.exe";
+            CHECK(!GuardEngine::find_matching_service(droids, droid_exe));
+
+            // The strongest match wins: an app named by one service beats another service's title rule
+            ServiceGroup term_title = make_svc("svc_a", "Chat Words", 900, "", "Discord", "", "");
+            const std::vector<ServiceGroup> ranked{term_title, discord};
+            const auto best = GuardEngine::find_matching_service(ranked, {"Discord.exe", "#general - Discord", "", ""});
+            CHECK(best && best->service.id == "svc_disc" && best->match.kind == MatchKind::Exe);
+
+            // A service with no rules matches nothing, not even its own name
+            ServiceGroup bare = make_svc("svc_bare", "Discord", 900, "", "", "", "");
+            CHECK(!GuardEngine::find_matching_service({bare}, {"Discord.exe", "Discord", "", ""}));
+
+            // Validation: the field to fix and why, in dialog order
+            CHECK(rule_match::problem(bare.rules).message == "Fill in at least one rule to match.");
+            CHECK(rule_match::problem(make_svc("a", "a", 0, "WhatsApp", "", "", "").rules).field == MatchKind::Exe);
+            CHECK(rule_match::problem(make_svc("a", "a", 0, "C:\\Apps\\WhatsApp.exe", "", "", "").rules).field == MatchKind::Exe);
+            CHECK(rule_match::problem(make_svc("a", "a", 0, "EXCEL.EXE", "", "", "").rules).message.empty());
+            const RulesProblem paren = rule_match::problem(make_svc("a", "a", 0, "", "Discord (bot", "", "").rules);
+            CHECK(paren.field == MatchKind::Title && paren.message == "Window titles: a parenthesis is not closed.");
+            CHECK(rule_match::problem(make_svc("a", "a", 0, "", "", "*x", "").rules).field == MatchKind::Url);
+            CHECK(rule_match::problem(make_svc("a", "a", 0, "", ".*", "", "").rules).message ==
+                  "Window titles: this pattern matches everything.");
+            CHECK(rule_match::problem(make_svc("a", "a", 0, "", "", "", "^com\\.whatsapp$").rules).message.empty());
+            // An invalid pattern saved elsewhere never matches (and never throws)
+            CHECK(!GuardEngine::find_matching_service({make_svc("a", "a", 0, "", "(", "", "")}, {"x.exe", "(", "", ""}));
+            // A long title is tested on its first 512 bytes
+            const std::string long_title = std::string(600, 'a') + "WhatsApp";
+            CHECK(!GuardEngine::find_matching_service(loose, {"alacritty.exe", long_title, "", ""}));
+
+            CHECK(rule_match::exe_names(" WhatsApp.Root.exe,,Discord.exe ; WhatsApp.Root.exe") ==
+                  (std::vector<std::string>{"WhatsApp.Root.exe", "Discord.exe"}));
+
+            // Preview: what the rules would have counted, per app, field and matched text
+            const std::vector<ActivityEvent> week{
+                ActivityEvent{0, "d", 0, 600, "WhatsApp.Root.exe", "WhatsApp", "", "", "Fun", LifeBucket::Fun, false},
+                ActivityEvent{0, "d", 600, 900, "WhatsApp.Root.exe", "WhatsApp", "", "", "Fun", LifeBucket::Fun, false},
+                ActivityEvent{0, "d", 900, 1020, "alacritty.exe", "WhatsApp backup restore", "", "", "Work", LifeBucket::Work, false},
+                ActivityEvent{0, "d", 1020, 1500, "Code.exe", "main.cpp", "", "", "Work", LifeBucket::Work, false},
+                ActivityEvent{0, "d", 1500, 1900, "AFK", "Away from keyboard", "", "", "AFK", LifeBucket::Rest, true}};
+            const auto windows = rule_match::window_times(week);
+            CHECK(windows.size() == 3); // the two WhatsApp events are one window; AFK is skipped
+            const MatchPreview strict = rule_match::preview(two.front().rules, windows, 4);
+            CHECK(strict.total_seconds == 900 && strict.rows.size() == 1 && strict.rows[0].kind == MatchKind::Exe);
+            const MatchPreview wide = rule_match::preview(loose.front().rules, windows, 4);
+            CHECK(wide.total_seconds == 1020 && wide.rows.size() == 2);
+            CHECK(wide.rows[1].kind == MatchKind::Title && wide.rows[1].app == "alacritty.exe" && wide.rows[1].text == "WhatsApp");
+            CHECK(rule_match::describe(MatchKind::Title, "alacritty.exe", "WhatsApp") ==
+                  "Window title \xE2\x80\x9CWhatsApp\xE2\x80\x9D in alacritty.exe");
+            CHECK(rule_match::describe(MatchKind::Exe, "WhatsApp.Root.exe", "WhatsApp.Root.exe") == "WhatsApp.Root.exe");
+
+            // Today's breakdown per service, from the spans' reasons (exempt time left out)
+            const auto by_svc = rule_match::counted({
+                UsageSpan{"s1", "svc_wa", "pc", "d", 0, 300, false, "exe", "WhatsApp.Root.exe", "WhatsApp.Root.exe"},
+                UsageSpan{"s2", "svc_wa", "pc", "d", 400, 1000, false, "title", "WhatsApp", "alacritty.exe"},
+                UsageSpan{"s3", "svc_wa", "pc", "d", 1000, 1100, false, "exe", "WhatsApp.Root.exe", "WhatsApp.Root.exe"},
+                UsageSpan{"s4", "svc_wa", "pc", "d", 2000, 9000, true, "exe", "WhatsApp.Root.exe", "WhatsApp.Root.exe"}});
+            const auto& wa_rows = by_svc.at("svc_wa");
+            CHECK(wa_rows.size() == 2 && wa_rows[0].kind == MatchKind::Title && wa_rows[0].seconds == 600 && wa_rows[1].seconds == 400);
+            const auto mins = [](int64_t s) { return std::to_string(s / 60) + " min"; };
+            CHECK(rule_match::row_subtitle(wa, &wa_rows, 1, mins) ==
+                  "Today: Window title \xE2\x80\x9CWhatsApp\xE2\x80\x9D in alacritty.exe (10 min), 1 more");
+            CHECK(rule_match::row_subtitle(wa, nullptr, 2, mins) == rule_match::rules_summary(wa.rules));
+
+            // The block card explains a title match, the one a user may not expect
+            GuardDecision by_title_dec{};
+            by_title_dec.verdict = GuardVerdict::Block;
+            by_title_dec.source = "quota";
+            by_title_dec.quota_used_sec = by_title_dec.quota_limit_sec = 900;
+            by_title_dec.service_match = RuleMatch{MatchKind::Title, "WhatsApp"};
+            CHECK(GuardEngine::block_prompt(by_title_dec, "WhatsApp", idle_sess, 0, "Sound is muted.").message ==
+                  "Daily limit reached. Counted by its window title (\xE2\x80\x9CWhatsApp\xE2\x80\x9D). Sound is muted.");
+
+            // Old free-text lists become separate rules; history restores an exe's real case
+            ServiceGroup mig{};
+            mig.name = "Mixed";
+            mig.rules = rule_match::from_service_links("whatsapp.root.exe, https://www.x.com, youtube.com/shorts, com.whatsapp, discord, steam",
+                                                       {"WhatsApp.Root.exe", "Discord.exe"});
+            CHECK(mig.rules.exe == "WhatsApp.Root.exe, Discord.exe");
+            CHECK(mig.rules.package == "^com\\.whatsapp$");
+            CHECK(mig.rules.title == "\\bsteam\\b");
+            CHECK(rule_match::problem(mig.rules).message.empty());
+            const std::vector<ServiceGroup> migs{mig};
+            CHECK(GuardEngine::find_matching_service(migs, {"browser", "Home", "", "https://x.com/home"}));
+            CHECK(GuardEngine::find_matching_service(migs, {"browser", "Home", "", "https://mobile.x.com"}));
+            CHECK(!GuardEngine::find_matching_service(migs, {"browser", "Home", "", "https://notx.com/"}));
+            CHECK(GuardEngine::find_matching_service(migs, {"browser", "Shorts", "", "https://www.youtube.com/shorts/abc"}));
+            CHECK(!GuardEngine::find_matching_service(migs, {"browser", "Video", "", "https://www.youtube.com/watch?v=1"}));
+            CHECK(rule_match::from_service_links("Reddit", {}).title == "\\bReddit\\b");
+
+            // Exclusions: a filled exclude field wins over any match, whatever its kind
+            ServiceGroup yt = make_svc("svc_y", "YouTube", 900, "", "YouTube", "^https://(www\\.)?youtube\\.com/", "");
+            yt.rules.not_title = "YouTube Music";
+            const GuardTarget clip{"browser", "Cats - YouTube", "", "https://www.youtube.com/watch?v=1"};
+            const GuardTarget song{"browser", "Song - YouTube Music", "", "https://www.youtube.com/watch?v=2"};
+            CHECK(rule_match::match(yt.rules, clip).kind == MatchKind::Url);
+            CHECK(!rule_match::match(yt.rules, song)); // the URL matches, the title is excluded
+            CHECK(rule_match::excluded_by(yt.rules, song).kind == MatchKind::Title);
+            CHECK(!GuardEngine::find_matching_service({yt}, song));
+            yt.rules.not_exe = "vlc.exe";
+            CHECK(!rule_match::match(yt.rules, GuardTarget{"vlc.exe", "YouTube clip", "", ""}));
+            CHECK(rule_match::match(yt.rules, GuardTarget{"mpv.exe", "YouTube clip", "", ""}));
+            CHECK(!rule_match::match(yt.rules, GuardTarget{"mpv.exe", "youtube clip", "", ""})); // case-sensitive here too
+            // A service whose exclusion applies leaves the window to the next service
+            const ServiceGroup music = make_svc("svc_m", "Music", 0, "", "Music", "", "");
+            CHECK(GuardEngine::find_matching_service({yt, music}, song)->service.id == "svc_m");
+            // Android: packages are excluded by pattern; exe names never apply there
+            MatchRules google{};
+            google.package = "^com\\.google\\.";
+            google.not_package = "^com\\.google\\.android\\.apps\\.docs$";
+            google.not_exe = "com.google.android.youtube";
+            CHECK(rule_match::match(google, rule_match::activity_target("com.google.android.youtube", "", "")).kind == MatchKind::Package);
+            CHECK(!rule_match::match(google, rule_match::activity_target("com.google.android.apps.docs", "", "")));
+
+            // Problems name the exclude field; exclusions alone match nothing
+            MatchRules bad = yt.rules;
+            bad.not_title = "(";
+            const RulesProblem bad_ex = rule_match::problem(bad);
+            CHECK(bad_ex.field == MatchKind::Title && bad_ex.exclude && bad_ex.message == "Window titles, except: a parenthesis is not closed.");
+            bad.not_title = ".*";
+            CHECK(rule_match::problem(bad).exclude);
+            MatchRules only_ex{};
+            only_ex.not_title = "Music";
+            CHECK(!rule_match::has_rules(only_ex) && rule_match::has_exclusions(only_ex));
+            CHECK(rule_match::problem(only_ex).field == MatchKind::None && !rule_match::problem(only_ex).message.empty());
+            CHECK(!rule_match::match(only_ex, clip));
+
+            // The preview counts excluded time apart, by what excluded it
+            const std::vector<WindowTime> yt_week{{"chrome.exe", "Cats - YouTube", "https://www.youtube.com/watch?v=1", 600},
+                                                  {"chrome.exe", "Song - YouTube Music", "https://www.youtube.com/watch?v=2", 240},
+                                                  {"Code.exe", "main.cpp", "", 900}};
+            const MatchPreview split_week = rule_match::preview(yt.rules, yt_week, 4);
+            CHECK(split_week.total_seconds == 600 && split_week.rows.size() == 1);
+            CHECK(split_week.excluded_seconds == 240 && split_week.excluded_rows.size() == 1);
+            CHECK(split_week.excluded_rows[0].kind == MatchKind::Title && split_week.excluded_rows[0].text == "YouTube Music");
+            CHECK(rule_match::rules_summary(yt.rules) ==
+                  "Title YouTube,  URL ^https://(www\\.)?youtube\\.com/,  except vlc.exe,  except title YouTube Music");
+
+            // Suggested apps: exes and packages from activity, longest first
+            const auto apps = rule_match::recent_apps(yt_week);
+            CHECK(apps.size() == 2 && apps[0].app == "Code.exe" && apps[1].app == "chrome.exe" && apps[1].seconds == 840);
+            MatchRules picked{};
+            rule_match::add_app(picked, "Code.exe");
+            rule_match::add_app(picked, "Discord.exe");
+            rule_match::add_app(picked, "Code.exe");
+            rule_match::add_app(picked, "com.discord");
+            rule_match::add_app(picked, "com.whatsapp");
+            rule_match::add_app(picked, "com.discord");
+            CHECK(picked.exe == "Code.exe, Discord.exe");
+            CHECK(picked.package == "^com\\.discord$|^com\\.whatsapp$");
+            CHECK(rule_match::lists_app(picked, "com.whatsapp") && !rule_match::lists_app(picked, "com.whatsapp.w4b"));
+            CHECK(rule_match::problem(picked).message.empty());
+
+            CHECK(rule_match::matches_summary(yt.rules) == "Title YouTube,  URL ^https://(www\\.)?youtube\\.com/");
+            CHECK(rule_match::exclusions_summary(yt.rules) == "Except vlc.exe,  except title YouTube Music");
+            CHECK(rule_match::exclusions_summary(picked).empty());
+
+            // A click on an app or site in the activity lists finds its rule, or starts one
+            CHECK(rule_match::names_activity(picked, "Discord.exe", false) && !rule_match::names_activity(picked, "Disc.exe", false));
+            const MatchRules site = rule_match::rules_for_activity("youtube.com", true);
+            CHECK(rule_match::names_activity(site, "youtube.com", true) && !rule_match::names_activity(site, "notyoutube.com", true));
+            CHECK(rule_match::rules_for_activity("com.discord", false).package == "^com\\.discord$");
+            CHECK(!rule_match::has_rules(rule_match::rules_for_activity("Windows", false)));
+
+            // Whitelists: empty is fine; a whole browser needs an exclusion
+            CHECK(rule_match::allowed_problem(MatchRules{}).message.empty());
+            MatchRules chrome{};
+            chrome.exe = "chrome.exe";
+            CHECK(rule_match::allowed_problem(chrome).field == MatchKind::Exe);
+            CHECK(!rule_match::match_allowed(chrome, {"chrome.exe", "Cats - YouTube", "", ""}));
+            chrome.not_title = "YouTube";
+            CHECK(rule_match::allowed_problem(chrome).message.empty());
+            CHECK(rule_match::match_allowed(chrome, {"chrome.exe", "Lecture 4", "", ""}));
+            CHECK(!rule_match::match_allowed(chrome, {"chrome.exe", "Cats - YouTube", "", ""}));
+
+            // Categories use the same matcher; a page recorded without its URL goes by its site
+            CategoryRule study{"cr1", {}, "Study", LifeBucket::Work, 10};
+            study.rules.url = "^https://(www\\.)?youtube\\.com/";
+            study.rules.not_title = "Music";
+            CHECK(ActivityTracker::classify("chrome.exe", "Lecture - YouTube", "youtube.com", "https://www.youtube.com/watch?v=3", false, {study}).category == "Study");
+            CHECK(ActivityTracker::classify("chrome.exe", "YouTube Music", "youtube.com", "https://www.youtube.com/watch?v=4", false, {study}).category == "Fun");
+            CHECK(ActivityTracker::classify("chrome.exe", "Lecture - YouTube", "youtube.com", "", false, {study}).category == "Study");
+            CategoryRule wa_cat{"cr2", {}, "Chat", LifeBucket::Fun, 10};
+            wa_cat.rules.exe = "WhatsApp.Root.exe";
+            CHECK(ActivityTracker::classify("WhatsApp.Root.exe", "WhatsApp", "", "", false, {wa_cat}).category == "Chat");
+            CHECK(ActivityTracker::classify("alacritty.exe", "WhatsApp backup restore", "", "", false, {wa_cat}).category != "Chat");
+
+            // Old whitelists: apps in their real case, sites as URLs, words in titles or site names
+            const std::vector<std::string> seen{"Code.exe", "Discord.exe", "chrome.exe", "com.discord"};
+            const MatchRules wl = rule_match::from_allowed_apps("code.exe, discord, chrome.exe, wikipedia.org, com.discord, physics", seen);
+            CHECK(wl.exe == "Code.exe, Discord.exe"); // the browser never let anything through
+            CHECK(wl.package == "^com\\.discord$");
+            CHECK(rule_match::allowed_problem(wl).message.empty());
+            CHECK(rule_match::match_allowed(wl, {"browser", "Entropy", "", "https://en.wikipedia.org/wiki/Entropy"}));
+            CHECK(rule_match::match_allowed(wl, {"notepad.exe", "Physics notes", "", ""}));
+            CHECK(rule_match::match_allowed(wl, {"browser", "Q&A", "", "https://physics.stackexchange.com/q/1"}));
+            CHECK(!rule_match::match_allowed(wl, {"browser", "Home", "", "https://x.com/"}));
+            CHECK(rule_match::from_allowed_apps("", seen) == MatchRules{});
+
+            // Old category patterns, by what they were matched against
+            CHECK(rule_match::from_category_pattern("discord", "exe", seen) == (MatchRules{"Discord.exe", "", "", "^com\\.discord$", "", "", "", ""}));
+            CHECK(rule_match::from_category_pattern("Blender.exe", "exe", seen).exe == "Blender.exe");
+            CHECK(rule_match::from_category_pattern("krita", "exe", seen).exe == "krita.exe");
+            CHECK(rule_match::from_category_pattern("youtube.com", "domain", seen).url == rule_match::site_pattern("youtube.com"));
+            CHECK(rule_match::from_category_pattern("hacker news", "title", seen).title == "[Hh]acker [Nn]ews");
+            const MatchRules any = rule_match::from_category_pattern("discord", "any", seen);
+            CHECK(any.exe == "Discord.exe" && any.title == "[Dd]iscord" && any.url == "^https?://[^/?#]*discord");
+            CHECK(rule_match::problem(any).message.empty());
+
+            // Rule tester input: a bare domain is tested as its page; an Android package as a package
+            CHECK(GuardEngine::target_from_query("web.whatsapp.com").url == "https://web.whatsapp.com");
+            CHECK(GuardEngine::target_from_query("com.whatsapp", true).package == "com.whatsapp");
+            CHECK(GuardEngine::target_from_query("com.whatsapp").package.empty());
+            CHECK(GuardEngine::target_from_query("WhatsApp backup restore").window_title == "WhatsApp backup restore");
+        }
 
         // Unconfigured app when idle -> Allowed (never fake "Blocked 84% decision-1"!)
         auto d3 = GuardEngine::evaluate({"notepad.exe", "notes.txt", "", ""}, idle_sess, svcs, used_under, rules, cache, false);
@@ -743,14 +1057,41 @@ int main() {
         // Coalesced UsageSpan tracker accumulates delta in RAM without per-second DB writes
         GuardEngine ge;
         const int64_t t0 = 1765800000;
-        CHECK(!ge.tick_usage_span(t0, "2026-12-15", "win-pc", discord, false, false).has_value());
+        const std::optional<MatchedService> disc_app = MatchedService{discord, RuleMatch{MatchKind::Exe, "Discord.exe"}};
+        CHECK(!ge.tick_usage_span(t0, "2026-12-15", "win-pc", disc_app, "Discord.exe", false, false).has_value());
         for (int s = 5; s <= 45; s += 5) {
-            CHECK(!ge.tick_usage_span(t0 + s, "2026-12-15", "win-pc", discord, false, false).has_value());
+            CHECK(!ge.tick_usage_span(t0 + s, "2026-12-15", "win-pc", disc_app, "Discord.exe", false, false).has_value());
         }
         CHECK(ge.open_span_extra_seconds("svc_disc", "2026-12-15") == 45);
-        auto fin = ge.tick_usage_span(t0 + 46, "2026-12-15", "win-pc", std::nullopt, false, false);
+        auto fin = ge.tick_usage_span(t0 + 46, "2026-12-15", "win-pc", std::nullopt, "", false, false);
         CHECK(fin.has_value());
         CHECK(fin->end_epoch_s - fin->start_epoch_s == 46);
+        CHECK(fin->match_kind == "exe" && fin->match_text == "Discord.exe" && fin->match_app == "Discord.exe");
+
+        // A span records why it counted: the same service through another app or rule starts a new span
+        const std::optional<MatchedService> disc_title = MatchedService{discord, RuleMatch{MatchKind::Title, "Discord"}};
+        CHECK(!ge.tick_usage_span(t0 + 100, "2026-12-15", "win-pc", disc_app, "Discord.exe", false, false));
+        const auto split = ge.tick_usage_span(t0 + 110, "2026-12-15", "win-pc", disc_title, "alacritty.exe", false, false);
+        CHECK(split && split->match_kind == "exe" && split->end_epoch_s == t0 + 110);
+        const auto last = ge.finalize_open_span(t0 + 130);
+        CHECK(last && last->match_kind == "title" && last->match_text == "Discord" && last->match_app == "alacritty.exe");
+
+        // Stored and read back with the span
+        SqliteStore sdb;
+        CHECK(sdb.open(":memory:", /*seed_if_empty=*/false));
+        CHECK(sdb.add_usage_span(*last));
+        const auto spans = sdb.list_usage_spans({"2026-12-15"});
+        CHECK(spans.size() == 1 && spans[0].match_kind == "title" && spans[0].match_text == "Discord" &&
+              spans[0].match_app == "alacritty.exe");
+        ServiceGroup stored_rules = make_svc("svc_r", "WhatsApp", 900, "WhatsApp.Root.exe", "^WhatsApp$",
+                                             "^https://web\\.whatsapp\\.com/", "^com\\.whatsapp$");
+        stored_rules.rules.not_exe = "WhatsApp.Beta.exe";
+        stored_rules.rules.not_title = "backup";
+        stored_rules.rules.not_url = "/business";
+        stored_rules.rules.not_package = "w4b";
+        CHECK(sdb.upsert_service_group(stored_rules));
+        const auto back = sdb.list_service_groups();
+        CHECK(back.size() == 1 && back[0].rules == stored_rules.rules);
     }
 
     // 10b. Usage check-ins: a pause every N minutes below the daily limit, answered once each
@@ -766,7 +1107,7 @@ int main() {
         CHECK(UsageCheckins::marks_reached(1200, 600, 0) == 0);     // always blocked
         CHECK(UsageCheckins::marks_reached(1200, 600, 600) == 0);   // interval >= limit
 
-        ServiceGroup disc{"svc_disc", "Discord", "discord.exe, discord.com", 3600, 300, 1800, 4, false, 600};
+        ServiceGroup disc = make_svc("svc_disc", "Discord", 3600, "Discord.exe", "", "^https://discord\\.com/", "", false, 600);
         UsageCheckins ck;
         CHECK(ck.due(disc, 0, "2026-12-18") == 0);       // first look starts from what's passed
         CHECK(ck.due(disc, 599, "2026-12-18") == 0);
@@ -823,7 +1164,7 @@ int main() {
         CHECK(bp.message == "Daily limit reached. Sound is muted.");
         CHECK(bp.meter_used_sec == 3600 && bp.meter_step_sec == 600);
 
-        ServiceGroup xg{"svc_x", "X / Twitter", "x.com", 0, 0, 1800, 4, false, 0};
+        ServiceGroup xg = make_svc("svc_x", "X / Twitter", 0, "", "", "^https://(www\\.)?x\\.com", "");
         const auto always = GuardEngine::evaluate({"chrome.exe", "Home / X", "x.com", "https://x.com"}, idle,
                                                   {xg}, {}, rules, cache, false);
         const GuardPrompt ap = GuardEngine::block_prompt(always, "X / Twitter", idle, 0, "");
@@ -869,6 +1210,58 @@ int main() {
             CHECK(old_db.open(uri, /*seed_if_empty=*/false));
             auto olds = old_db.list_service_groups();
             CHECK(olds.size() == 1 && olds[0].name == "Reddit" && olds[0].checkin_every_sec == 0);
+            // Its old links list became a URL rule, and the old column is gone
+            CHECK(olds[0].rules == (MatchRules{"", "", "^https?://([^/?#]*\\.)?reddit\\.com([/:?#]|$)", "", "", "", "", ""}));
+            CHECK(old_db.upsert_service_group(olds[0]));
+        }
+        {
+            sqlite3_stmt* st = nullptr;
+            CHECK(sqlite3_prepare_v2(raw, "SELECT links_summary FROM service_groups;", -1, &st, nullptr) != SQLITE_OK);
+            sqlite3_finalize(st);
+            SqliteStore again;
+            CHECK(again.open(uri, /*seed_if_empty=*/false));
+            CHECK(again.list_service_groups().at(0).rules.url == "^https?://([^/?#]*\\.)?reddit\\.com([/:?#]|$)");
+        }
+        sqlite3_close(raw);
+    }
+
+    // 10b. All-time clicks: stored, kept across days, and started from the click heatmap on an old database
+    {
+        SqliteStore tdb;
+        CHECK(tdb.open(":memory:", /*seed_if_empty=*/false));
+        SqliteStore::PersistedTelemetry t{};
+        t.day_bucket = "2026-12-20";
+        t.clicks_today = 12;
+        t.clicks_total = 4321;
+        CHECK(tdb.save_telemetry(t));
+        CHECK(tdb.load_telemetry("2026-12-20").clicks_total == 4321);
+        const auto next_day = tdb.load_telemetry("2026-12-21");
+        CHECK(next_day.clicks_today == 0 && next_day.clicks_total == 4321);
+
+        sqlite3* raw = nullptr;
+        const char* uri = "file:lucent_clicks_mig?mode=memory&cache=shared";
+        CHECK(sqlite3_open_v2(uri, &raw, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE | SQLITE_OPEN_URI, nullptr) == SQLITE_OK);
+        CHECK(sqlite3_exec(raw,
+            "CREATE TABLE telemetry_state (id INTEGER PRIMARY KEY CHECK (id = 1), day_bucket TEXT NOT NULL DEFAULT '', "
+            "mouse_meters_today REAL NOT NULL DEFAULT 0.0, mouse_meters_total REAL NOT NULL DEFAULT 0.0, "
+            "keystrokes_today INTEGER NOT NULL DEFAULT 0, keystrokes_total INTEGER NOT NULL DEFAULT 0, "
+            "clicks_today INTEGER NOT NULL DEFAULT 0, shipped_blocks_total INTEGER NOT NULL DEFAULT 0, "
+            "focus_seconds_today INTEGER NOT NULL DEFAULT 0, key_heat_csv TEXT NOT NULL DEFAULT '', "
+            "mouse_grid_csv TEXT NOT NULL DEFAULT '', move_grid_blob BLOB, click_grid_blob BLOB);",
+            nullptr, nullptr, nullptr) == SQLITE_OK);
+        std::vector<float> grid(SqliteStore::PersistedTelemetry::kHeatCells, 0.0f);
+        grid[3] = 20.0f; grid[100] = 15.0f; grid[500] = 2.0f;
+        sqlite3_stmt* ins = nullptr;
+        CHECK(sqlite3_prepare_v2(raw, "INSERT INTO telemetry_state (id, day_bucket, clicks_today, click_grid_blob) VALUES (1, '2026-12-21', 5, ?);",
+                                 -1, &ins, nullptr) == SQLITE_OK);
+        sqlite3_bind_blob(ins, 1, grid.data(), static_cast<int>(grid.size() * sizeof(float)), SQLITE_TRANSIENT);
+        CHECK(sqlite3_step(ins) == SQLITE_DONE);
+        sqlite3_finalize(ins);
+        {
+            SqliteStore old_db;
+            CHECK(old_db.open(uri, /*seed_if_empty=*/false));
+            const auto mt = old_db.load_telemetry("2026-12-21");
+            CHECK(mt.clicks_total == 37 && mt.clicks_today == 5);
         }
         sqlite3_close(raw);
     }
@@ -897,25 +1290,27 @@ int main() {
         rep.bucket = LifeBucket::Work;
         rep.strictness = Strictness::L2_Focused;
         rep.repeat = RepeatRule::weekly(static_cast<uint8_t>((1u << today_wday) | (1u << tomorrow_wday)));
-        rep.allowed_apps = "code.exe";
+        rep.allowed.exe = "Code.exe";
+        rep.allowed.not_title = "Settings";
         CHECK(rdb.upsert_task(rep));
 
-        // Add desktop app to task whitelist with case-insensitive deduplication
-        CHECK(rdb.add_task_allowed_app("t_rep", "CODE.EXE"));
+        // An approved app joins the block's whitelist once, by its exact name; its exclusions stay
+        CHECK(rdb.add_task_allowed_app("t_rep", "Code.exe"));
         CHECK(rdb.add_task_allowed_app("t_rep", "blender.exe"));
         auto loaded = rdb.get_task("t_rep");
         CHECK(loaded.has_value());
         CHECK(loaded->repeat == rep.repeat);
-        CHECK(loaded->allowed_apps == "code.exe, blender.exe");
+        CHECK(loaded->allowed.exe == "Code.exe, blender.exe" && loaded->allowed.not_title == "Settings");
+        CHECK(!rdb.add_task_allowed_app("t_missing", "blender.exe"));
 
         // Starting and completing a repeating task marks last_completed_day without permanently retiring it
         SchedulerEngine rsched(rdb);
         CHECK(rsched.start_task("t_rep", false, ref_now));
-        CHECK(rsched.session().allowed_apps == "code.exe, blender.exe");
+        CHECK(rsched.session().allowed == loaded->allowed);
         CHECK(rsched.session().context_cluster == "Study Physics");
 
         // Per-block whitelist overrides service quotas & drift at Tier 0
-        ServiceGroup bl_svc{"svc_bl", "Blender", "blender.exe", 0, 0, 1800, 4, false};
+        ServiceGroup bl_svc = make_svc("svc_bl", "Blender", 0, "blender.exe", "", "", "");
         std::vector<ServiceGroup> rsvcs{bl_svc};
         std::vector<CategoryRule> rrules;
         DecisionCache rcache;
@@ -1035,22 +1430,29 @@ int main() {
         CHECK(GuardEngine::evaluate(game_tab, rsched.session(), rsvcs, rused, rrules, wcache, false).verdict == GuardVerdict::Block);
 
         // A user-defined rule still allows a whole site locally
-        std::vector<CategoryRule> wiki_rule{CategoryRule{"r_wiki", "wikipedia.org", "domain", "Work", LifeBucket::Work, 10}};
+        std::vector<CategoryRule> wiki_rule{CategoryRule{"r_wiki", MatchRules{"", "", "^https://en\\.wikipedia\\.org/", "", "", "", "", ""}, "Work", LifeBucket::Work, 10}};
         auto d_wiki_rule = GuardEngine::evaluate(game_tab, rsched.session(), rsvcs, rused, wiki_rule, rcache, false);
         CHECK(d_wiki_rule.verdict == GuardVerdict::Allow);
         CHECK(!d_wiki_rule.needs_ai_check);
 
         // A browser in the block's allowed apps does not whitelist every page...
         ActiveSession zen_sess = rsched.session();
-        zen_sess.allowed_apps = "zen.exe, code.exe";
+        zen_sess.allowed = MatchRules{"zen.exe, Code.exe", "", "", "", "", "", "", ""};
         auto d_zen = GuardEngine::evaluate(game_tab, zen_sess, rsvcs, rused, rrules, wcache, false);
         CHECK(d_zen.source != "task-whitelist");
         CHECK(d_zen.verdict == GuardVerdict::Block);
         CHECK(GuardEngine::evaluate(thermo_win, zen_sess, rsvcs, rused, rrules, rcache, false).source != "task-whitelist");
         // ...while desktop apps and explicit sites in the list still are
         CHECK(GuardEngine::evaluate({"Code.exe", "main.cpp", "", ""}, zen_sess, rsvcs, rused, rrules, rcache, false).source == "task-whitelist");
-        zen_sess.allowed_apps = "wikipedia.org";
+        zen_sess.allowed = MatchRules{"", "", "^https://en\\.wikipedia\\.org/", "", "", "", "", ""};
         CHECK(GuardEngine::evaluate(game_tab, zen_sess, rsvcs, rused, rrules, wcache, false).source == "task-whitelist");
+        // An excluded page is not allowed by the list, so it is judged like any other
+        zen_sess.allowed.not_title = "Operative";
+        CHECK(GuardEngine::evaluate(game_tab, zen_sess, rsvcs, rused, rrules, wcache, false).verdict == GuardVerdict::Block);
+        CHECK(GuardEngine::evaluate(thermo_tab, zen_sess, rsvcs, rused, rrules, rcache, false).source == "task-whitelist");
+        // With an exclusion, a whole browser may be allowed
+        zen_sess.allowed = MatchRules{"zen.exe", "", "", "", "", "Operative", "", ""};
+        CHECK(GuardEngine::evaluate(thermo_win, zen_sess, rsvcs, rused, rrules, rcache, false).source == "task-whitelist");
 
         // Browser UI pages (no URL) are allowed without a Tier 3 check
         auto d_addons = GuardEngine::evaluate({"zen.exe", "Add-ons Manager \xE2\x80\x94 Zen Browser", "", ""},
@@ -1072,7 +1474,7 @@ int main() {
         CHECK(topic_req.find("not the site it is on") != std::string::npos);
 
         // If YouTube also has a Service Quota, page1 stays allowed (pinned) while page2 is blocked
-        ServiceGroup yt_svc{"svc_yt", "YouTube", "youtube.com", 900, 300, 1800, 4, true};
+        ServiceGroup yt_svc = make_svc("svc_yt", "YouTube", 900, "", "", "^https://(www\\.)?youtube\\.com/", "", true);
         std::vector<ServiceGroup> rsvcs_yt{bl_svc, yt_svc};
         CHECK(GuardEngine::evaluate(page1, rsched.session(), rsvcs_yt, rused, rrules, rcache, false).verdict == GuardVerdict::Allow);
         CHECK(GuardEngine::evaluate(page2, rsched.session(), rsvcs_yt, rused, rrules, rcache, false).verdict == GuardVerdict::Block);

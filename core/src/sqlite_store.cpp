@@ -2,12 +2,14 @@
 #include "lucent/activity.hpp"
 #include "lucent/pad_synth.hpp"
 #include "lucent/recurrence.hpp"
+#include "lucent/rule_match.hpp"
 
 #include "sqlite3.h"
 
 #include <algorithm>
 #include <atomic>
 #include <cctype>
+#include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <ctime>
@@ -52,6 +54,35 @@ PadConfig pad_from_cols(sqlite3_stmt* st, int base_col) {
     p.release_sec = static_cast<float>(sqlite3_column_double(st, base_col + 7));
     p.warmth_hz = static_cast<float>(sqlite3_column_double(st, base_col + 8));
     return PadSynth::sanitized(p);
+}
+
+// The eight MatchRules columns of service_groups, tasks and category_rules, always in this order.
+#define LUCENT_RULE_COLS \
+    "match_exe, match_title, match_url, match_package, except_exe, except_title, except_url, except_package"
+#define LUCENT_RULE_PARAMS "?,?,?,?,?,?,?,?"
+#define LUCENT_RULE_UPSERT \
+    "match_exe=excluded.match_exe, match_title=excluded.match_title, match_url=excluded.match_url, " \
+    "match_package=excluded.match_package, except_exe=excluded.except_exe, except_title=excluded.except_title, " \
+    "except_url=excluded.except_url, except_package=excluded.except_package"
+constexpr const char* kRuleColumns[8] = {"match_exe", "match_title", "match_url", "match_package",
+                                         "except_exe", "except_title", "except_url", "except_package"};
+
+MatchRules rules_from_cols(sqlite3_stmt* st, int base_col) {
+    MatchRules r;
+    r.exe = col_text(st, base_col + 0);
+    r.title = col_text(st, base_col + 1);
+    r.url = col_text(st, base_col + 2);
+    r.package = col_text(st, base_col + 3);
+    r.not_exe = col_text(st, base_col + 4);
+    r.not_title = col_text(st, base_col + 5);
+    r.not_url = col_text(st, base_col + 6);
+    r.not_package = col_text(st, base_col + 7);
+    return r;
+}
+
+void bind_rules(sqlite3_stmt* st, int base_idx, const MatchRules& r) {
+    const std::string* fields[8] = {&r.exe, &r.title, &r.url, &r.package, &r.not_exe, &r.not_title, &r.not_url, &r.not_package};
+    for (int i = 0; i < 8; ++i) bind_text(st, base_idx + i, *fields[i]);
 }
 
 } // namespace
@@ -196,10 +227,17 @@ bool SqliteStore::init_schema_locked() {
             pad_warmth_hz REAL NOT NULL DEFAULT 600.0,
             repeat_days_mask INTEGER NOT NULL DEFAULT 0,
             last_completed_day TEXT NOT NULL DEFAULT '',
-            allowed_apps TEXT NOT NULL DEFAULT '',
             active_tiny INTEGER NOT NULL DEFAULT 0,
             start_date TEXT NOT NULL DEFAULT '',
-            repeat_rule TEXT NOT NULL DEFAULT ''
+            repeat_rule TEXT NOT NULL DEFAULT '',
+            match_exe TEXT NOT NULL DEFAULT '',
+            match_title TEXT NOT NULL DEFAULT '',
+            match_url TEXT NOT NULL DEFAULT '',
+            match_package TEXT NOT NULL DEFAULT '',
+            except_exe TEXT NOT NULL DEFAULT '',
+            except_title TEXT NOT NULL DEFAULT '',
+            except_url TEXT NOT NULL DEFAULT '',
+            except_package TEXT NOT NULL DEFAULT ''
         );
 
         CREATE TABLE IF NOT EXISTS task_exceptions (
@@ -260,22 +298,20 @@ bool SqliteStore::init_schema_locked() {
         CREATE TABLE IF NOT EXISTS service_groups (
             id TEXT PRIMARY KEY,
             name TEXT NOT NULL,
-            links_summary TEXT NOT NULL DEFAULT '',
             daily_limit_sec INTEGER NOT NULL DEFAULT 900,
             sitting_limit_sec INTEGER NOT NULL DEFAULT 300,
             cooldown_sec INTEGER NOT NULL DEFAULT 1800,
             reset_hour_local INTEGER NOT NULL DEFAULT 4,
             exempt_when_on_task INTEGER NOT NULL DEFAULT 0,
-            checkin_every_sec INTEGER NOT NULL DEFAULT 0
-        );
-
-        CREATE TABLE IF NOT EXISTS service_mappings (
-            id TEXT PRIMARY KEY,
-            service_id TEXT NOT NULL,
-            platform TEXT NOT NULL,
-            match_type TEXT NOT NULL,
-            pattern TEXT NOT NULL,
-            FOREIGN KEY (service_id) REFERENCES service_groups(id) ON DELETE CASCADE
+            checkin_every_sec INTEGER NOT NULL DEFAULT 0,
+            match_exe TEXT NOT NULL DEFAULT '',
+            match_title TEXT NOT NULL DEFAULT '',
+            match_url TEXT NOT NULL DEFAULT '',
+            match_package TEXT NOT NULL DEFAULT '',
+            except_exe TEXT NOT NULL DEFAULT '',
+            except_title TEXT NOT NULL DEFAULT '',
+            except_url TEXT NOT NULL DEFAULT '',
+            except_package TEXT NOT NULL DEFAULT ''
         );
 
         CREATE TABLE IF NOT EXISTS usage_spans (
@@ -285,7 +321,10 @@ bool SqliteStore::init_schema_locked() {
             day_bucket TEXT NOT NULL,
             start_epoch_s INTEGER NOT NULL,
             end_epoch_s INTEGER NOT NULL,
-            contextual_exempt INTEGER NOT NULL DEFAULT 0
+            contextual_exempt INTEGER NOT NULL DEFAULT 0,
+            match_kind TEXT NOT NULL DEFAULT '',
+            match_text TEXT NOT NULL DEFAULT '',
+            match_app TEXT NOT NULL DEFAULT ''
         );
         CREATE INDEX IF NOT EXISTS idx_usage_spans_svc_day ON usage_spans(service_id, day_bucket);
 
@@ -327,11 +366,17 @@ bool SqliteStore::init_schema_locked() {
 
         CREATE TABLE IF NOT EXISTS category_rules (
             id TEXT PRIMARY KEY,
-            pattern TEXT NOT NULL,
-            match_field TEXT NOT NULL DEFAULT 'any',
             category TEXT NOT NULL,
             bucket INTEGER NOT NULL DEFAULT 0,
-            priority INTEGER NOT NULL DEFAULT 100
+            priority INTEGER NOT NULL DEFAULT 100,
+            match_exe TEXT NOT NULL DEFAULT '',
+            match_title TEXT NOT NULL DEFAULT '',
+            match_url TEXT NOT NULL DEFAULT '',
+            match_package TEXT NOT NULL DEFAULT '',
+            except_exe TEXT NOT NULL DEFAULT '',
+            except_title TEXT NOT NULL DEFAULT '',
+            except_url TEXT NOT NULL DEFAULT '',
+            except_package TEXT NOT NULL DEFAULT ''
         );
 
         CREATE TABLE IF NOT EXISTS session_logs (
@@ -368,6 +413,7 @@ bool SqliteStore::init_schema_locked() {
             keystrokes_today INTEGER NOT NULL DEFAULT 0,
             keystrokes_total INTEGER NOT NULL DEFAULT 0,
             clicks_today INTEGER NOT NULL DEFAULT 0,
+            clicks_total INTEGER NOT NULL DEFAULT 0,
             shipped_blocks_total INTEGER NOT NULL DEFAULT 0,
             focus_seconds_today INTEGER NOT NULL DEFAULT 0,
             key_heat_csv TEXT NOT NULL DEFAULT '',
@@ -403,7 +449,6 @@ bool SqliteStore::init_schema_locked() {
     exec_sql_locked("ALTER TABLE emergency_exits ADD COLUMN reflection TEXT NOT NULL DEFAULT '';");
     exec_sql_locked("ALTER TABLE tasks ADD COLUMN repeat_days_mask INTEGER NOT NULL DEFAULT 0;");
     exec_sql_locked("ALTER TABLE tasks ADD COLUMN last_completed_day TEXT NOT NULL DEFAULT '';");
-    exec_sql_locked("ALTER TABLE tasks ADD COLUMN allowed_apps TEXT NOT NULL DEFAULT '';");
     exec_sql_locked("ALTER TABLE tasks ADD COLUMN active_tiny INTEGER NOT NULL DEFAULT 0;");
     exec_sql_locked("ALTER TABLE app_settings ADD COLUMN win_maximized INTEGER NOT NULL DEFAULT 0;");
     exec_sql_locked("ALTER TABLE app_settings ADD COLUMN activity_tracking_enabled INTEGER NOT NULL DEFAULT 1;");
@@ -416,13 +461,122 @@ bool SqliteStore::init_schema_locked() {
     exec_sql_locked("ALTER TABLE session_logs ADD COLUMN extended_from_tiny INTEGER NOT NULL DEFAULT 0;");
     exec_sql_locked("ALTER TABLE telemetry_state ADD COLUMN move_grid_blob BLOB;");
     exec_sql_locked("ALTER TABLE telemetry_state ADD COLUMN click_grid_blob BLOB;");
+    // All-time clicks were never stored: start from the click heatmap, which holds every click with a
+    // screen point since it began, or today's count if that is higher
+    if (exec_sql_locked("ALTER TABLE telemetry_state ADD COLUMN clicks_total INTEGER NOT NULL DEFAULT 0;")) {
+        sqlite3_stmt* st = nullptr;
+        if (sqlite3_prepare_v2(db_, "SELECT click_grid_blob, clicks_today FROM telemetry_state WHERE id=1;", -1, &st, nullptr) == SQLITE_OK) {
+            if (sqlite3_step(st) == SQLITE_ROW) {
+                double sum = 0.0;
+                const auto* b = static_cast<const unsigned char*>(sqlite3_column_blob(st, 0));
+                const int cells = sqlite3_column_bytes(st, 0) / static_cast<int>(sizeof(float));
+                for (int i = 0; b && i < cells; ++i) {
+                    float v = 0.0f;
+                    std::memcpy(&v, b + static_cast<size_t>(i) * sizeof(float), sizeof(float));
+                    if (v > 0.0f) sum += v;
+                }
+                const int64_t total = std::max<int64_t>(std::llround(sum), sqlite3_column_int64(st, 1));
+                sqlite3_finalize(st);
+                st = nullptr;
+                const std::string up = "UPDATE telemetry_state SET clicks_total=" + std::to_string(total) + " WHERE id=1;";
+                exec_sql_locked(up.c_str());
+            }
+            if (st) sqlite3_finalize(st);
+        }
+    }
     exec_sql_locked("ALTER TABLE tasks ADD COLUMN start_date TEXT NOT NULL DEFAULT '';");
     exec_sql_locked("ALTER TABLE service_groups ADD COLUMN checkin_every_sec INTEGER NOT NULL DEFAULT 0;");
     // Added together with start_date: only a database from before repeat rules gets this column now
     if (exec_sql_locked("ALTER TABLE tasks ADD COLUMN repeat_rule TEXT NOT NULL DEFAULT '';")) {
         migrate_task_schedules_locked(static_cast<int64_t>(std::time(nullptr)));
     }
+    exec_sql_locked("ALTER TABLE usage_spans ADD COLUMN match_kind TEXT NOT NULL DEFAULT '';");
+    exec_sql_locked("ALTER TABLE usage_spans ADD COLUMN match_text TEXT NOT NULL DEFAULT '';");
+    exec_sql_locked("ALTER TABLE usage_spans ADD COLUMN match_app TEXT NOT NULL DEFAULT '';");
+    for (const char* table : {"service_groups", "tasks", "category_rules"}) {
+        for (const char* col : kRuleColumns) {
+            const std::string add = std::string("ALTER TABLE ") + table + " ADD COLUMN " + col + " TEXT NOT NULL DEFAULT '';";
+            exec_sql_locked(add.c_str());
+        }
+    }
+    migrate_match_rules_locked();
+    exec_sql_locked("DROP TABLE IF EXISTS service_mappings;"); // never used
     return true;
+}
+
+std::vector<std::string> SqliteStore::column_names_locked(const char* table) const {
+    std::vector<std::string> out;
+    sqlite3_stmt* st = nullptr;
+    const std::string sql = std::string("PRAGMA table_info(") + table + ");";
+    if (sqlite3_prepare_v2(db_, sql.c_str(), -1, &st, nullptr) != SQLITE_OK) return out;
+    while (sqlite3_step(st) == SQLITE_ROW) out.push_back(col_text(st, 1));
+    sqlite3_finalize(st);
+    return out;
+}
+
+void SqliteStore::migrate_match_rules_locked() {
+    using Apps = std::vector<std::string>;
+    struct Source {
+        const char* table;
+        std::vector<const char*> old_columns; // free text: read, converted, then dropped
+        MatchRules (*convert)(const std::string& a, const std::string& b, const Apps& seen);
+    };
+    static const Source kSources[] = {
+        {"service_groups", {"links_summary", "name"}, [](const std::string& links, const std::string& name, const Apps& seen) {
+             return rule_match::from_service_links(links.empty() ? name : links, seen);
+         }},
+        {"tasks", {"allowed_apps"}, [](const std::string& list, const std::string&, const Apps& seen) {
+             return rule_match::from_allowed_apps(list, seen);
+         }},
+        {"category_rules", {"pattern", "match_field"}, [](const std::string& pattern, const std::string& field, const Apps& seen) {
+             return rule_match::from_category_pattern(pattern, field, seen);
+         }}};
+
+    std::optional<Apps> seen; // read once, and only when something is left to convert
+    for (const Source& src : kSources) {
+        const auto cols = column_names_locked(src.table);
+        if (std::find(cols.begin(), cols.end(), src.old_columns[0]) == cols.end()) continue;
+
+        sqlite3_stmt* st = nullptr;
+        if (!seen) {
+            // Real app names from activity history restore the case of an app typed in lowercase
+            seen.emplace();
+            if (sqlite3_prepare_v2(db_, "SELECT DISTINCT app_exe FROM activity_events WHERE is_afk=0 AND app_exe LIKE '%.%' ORDER BY app_exe;",
+                                   -1, &st, nullptr) == SQLITE_OK) {
+                while (sqlite3_step(st) == SQLITE_ROW) seen->push_back(col_text(st, 0));
+                sqlite3_finalize(st);
+            }
+        }
+
+        struct Row { std::string id, a, b; };
+        std::vector<Row> rows;
+        const std::string sel = std::string("SELECT id, ") + src.old_columns[0] +
+                                (src.old_columns.size() > 1 ? std::string(", ") + src.old_columns[1] : ", ''") + " FROM " + src.table + ";";
+        if (sqlite3_prepare_v2(db_, sel.c_str(), -1, &st, nullptr) != SQLITE_OK) continue;
+        while (sqlite3_step(st) == SQLITE_ROW) rows.push_back(Row{col_text(st, 0), col_text(st, 1), col_text(st, 2)});
+        sqlite3_finalize(st);
+
+        exec_sql_locked("BEGIN IMMEDIATE;");
+        std::string upd = std::string("UPDATE ") + src.table + " SET ";
+        for (size_t i = 0; i < 8; ++i) upd += std::string(i ? ", " : "") + kRuleColumns[i] + "=?";
+        upd += " WHERE id=?;";
+        bool ok = sqlite3_prepare_v2(db_, upd.c_str(), -1, &st, nullptr) == SQLITE_OK;
+        if (ok) {
+            for (const Row& r : rows) {
+                sqlite3_reset(st);
+                bind_rules(st, 1, src.convert(r.a, r.b, *seen));
+                bind_text(st, 9, r.id);
+                ok = ok && sqlite3_step(st) == SQLITE_DONE;
+            }
+            sqlite3_finalize(st);
+        }
+        for (const char* col : src.old_columns) {
+            if (std::strcmp(col, "name") == 0) continue; // a service's name stays
+            const std::string drop = std::string("ALTER TABLE ") + src.table + " DROP COLUMN " + col + ";";
+            ok = ok && exec_sql_locked(drop.c_str());
+        }
+        exec_sql_locked(ok ? "COMMIT;" : "ROLLBACK;");
+    }
 }
 
 // Weekday masks become weekly RRULEs, and every one-off block gets the date it would next run:
@@ -524,12 +678,12 @@ void SqliteStore::seed_defaults_locked() {
         ('s8', 3, 'Guitar Chord Changes', 15, 'Low', 'Day 6', 'https://www.justinguitar.com', 'Play 1 chord (2m)');
 
         INSERT OR IGNORE INTO service_groups (
-            id, name, links_summary, daily_limit_sec, sitting_limit_sec, cooldown_sec, reset_hour_local, exempt_when_on_task
+            id, name, match_url, match_package, daily_limit_sec, sitting_limit_sec, cooldown_sec, reset_hour_local, exempt_when_on_task
         ) VALUES
-        ('svc_x', 'X / Twitter', 'x.com · com.twitter.android', 900, 300, 1800, 4, 0),
-        ('svc_shorts', 'Short-Form Video', 'tiktok · yt/shorts · ig/reels', 1200, 300, 1800, 4, 0),
-        ('svc_yt', 'YouTube Drift', 'youtube.com · android yt (on-task free)', 1800, 900, 1200, 4, 1),
-        ('svc_reddit', 'Reddit', 'reddit.com · com.reddit.frontpage', 900, 300, 1800, 4, 0);
+        ('svc_x', 'X / Twitter', '^https://(www\.)?x\.com/', '^com\.twitter\.android$', 900, 300, 1800, 4, 0),
+        ('svc_shorts', 'Short-Form Video', '^https://(www\.)?(tiktok\.com|youtube\.com/shorts|instagram\.com/reels)', '', 1200, 300, 1800, 4, 0),
+        ('svc_yt', 'YouTube Drift', '^https://(www\.)?youtube\.com/', '^com\.google\.android\.youtube$', 1800, 900, 1200, 4, 1),
+        ('svc_reddit', 'Reddit', '^https://(www\.)?reddit\.com/', '^com\.reddit\.frontpage$', 900, 300, 1800, 4, 0);
     )SQL";
     exec_sql_locked(seed_tasks);
 }
@@ -545,8 +699,8 @@ std::vector<TaskBlock> SqliteStore::list_tasks() const {
         "local_presence_check, in_todays_three, snooze_count, completed, active, status, "
         "scheduled_epoch_s, pad_seed, pad_timbre, pad_min_hz, pad_max_hz, pad_step_sec, "
         "pad_notes, pad_attack, pad_release, pad_warmth_hz, "
-        "repeat_days_mask, last_completed_day, allowed_apps, active_tiny, start_date, repeat_rule "
-        "FROM tasks ORDER BY start_time ASC, id ASC;";
+        "repeat_days_mask, last_completed_day, active_tiny, start_date, repeat_rule, " LUCENT_RULE_COLS
+        " FROM tasks ORDER BY start_time ASC, id ASC;";
 
     std::unordered_map<std::string, std::vector<TaskException>> exceptions;
     sqlite3_stmt* st = nullptr;
@@ -590,10 +744,10 @@ std::vector<TaskBlock> SqliteStore::list_tasks() const {
         t.scheduled_epoch_s = sqlite3_column_int64(st, 18);
         t.pad = pad_from_cols(st, 19);
         t.last_completed_day = col_text(st, 29);
-        t.allowed_apps = col_text(st, 30);
-        t.active_tiny = sqlite3_column_int(st, 31) != 0;
-        t.start_date = col_text(st, 32);
-        if (!parse_rrule(col_text(st, 33), t.repeat)) t.repeat = RepeatRule{};
+        t.active_tiny = sqlite3_column_int(st, 30) != 0;
+        t.start_date = col_text(st, 31);
+        if (!parse_rrule(col_text(st, 32), t.repeat)) t.repeat = RepeatRule{};
+        t.allowed = rules_from_cols(st, 33);
         if (auto it = exceptions.find(t.id); it != exceptions.end()) t.exceptions = std::move(it->second);
         out.push_back(std::move(t));
     }
@@ -622,8 +776,8 @@ bool SqliteStore::upsert_task(const TaskBlock& task) {
         "local_presence_check, in_todays_three, snooze_count, completed, active, status, "
         "scheduled_epoch_s, pad_seed, pad_timbre, pad_min_hz, pad_max_hz, pad_step_sec, "
         "pad_notes, pad_attack, pad_release, pad_warmth_hz, "
-        "repeat_days_mask, last_completed_day, allowed_apps, start_date, repeat_rule"
-        ") VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) "
+        "repeat_days_mask, last_completed_day, start_date, repeat_rule, " LUCENT_RULE_COLS
+        ") VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?," LUCENT_RULE_PARAMS ") "
         "ON CONFLICT(id) DO UPDATE SET "
         "start_time=excluded.start_time, end_time=excluded.end_time, duration_minutes=excluded.duration_minutes, "
         "title=excluded.title, definition_of_done=excluded.definition_of_done, context_cluster=excluded.context_cluster, "
@@ -636,7 +790,7 @@ bool SqliteStore::upsert_task(const TaskBlock& task) {
         "pad_max_hz=excluded.pad_max_hz, pad_step_sec=excluded.pad_step_sec, pad_notes=excluded.pad_notes, "
         "pad_attack=excluded.pad_attack, pad_release=excluded.pad_release, pad_warmth_hz=excluded.pad_warmth_hz, "
         "repeat_days_mask=excluded.repeat_days_mask, last_completed_day=excluded.last_completed_day, "
-        "allowed_apps=excluded.allowed_apps, start_date=excluded.start_date, repeat_rule=excluded.repeat_rule;";
+        "start_date=excluded.start_date, repeat_rule=excluded.repeat_rule, " LUCENT_RULE_UPSERT ";";
 
     sqlite3_stmt* st = nullptr;
     if (sqlite3_prepare_v2(db_, sql, -1, &st, nullptr) != SQLITE_OK) {
@@ -675,9 +829,9 @@ bool SqliteStore::upsert_task(const TaskBlock& task) {
     sqlite3_bind_double(st, 28, p.warmth_hz);
     sqlite3_bind_int(st, 29, 0); // repeat_days_mask: superseded by repeat_rule
     bind_text(st, 30, task.last_completed_day);
-    bind_text(st, 31, task.allowed_apps);
-    bind_text(st, 32, task.start_date);
-    bind_text(st, 33, format_rrule(task.repeat, task_first_day(task)));
+    bind_text(st, 31, task.start_date);
+    bind_text(st, 32, format_rrule(task.repeat, task_first_day(task)));
+    bind_rules(st, 33, task.allowed);
 
     bool ok = sqlite3_step(st) == SQLITE_DONE;
     if (!ok) last_error_ = sqlite3_errmsg(db_);
@@ -783,70 +937,28 @@ bool SqliteStore::mark_task_completed_for_day(const std::string& id, const std::
     return ok;
 }
 
-bool SqliteStore::add_task_allowed_app(const std::string& id, const std::string& app_token) {
-    if (id.empty() || app_token.empty()) return false;
-    std::string tok = app_token;
-    while (!tok.empty() && std::isspace(static_cast<unsigned char>(tok.front()))) tok.erase(tok.begin());
-    while (!tok.empty() && std::isspace(static_cast<unsigned char>(tok.back()))) tok.pop_back();
-    if (tok.empty()) return false;
-
-    auto lower_copy = [](std::string s) {
-        for (char& c : s) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
-        return s;
-    };
-    const std::string tok_low = lower_copy(tok);
-
+bool SqliteStore::add_task_allowed_app(const std::string& id, const std::string& app) {
+    if (id.empty() || app.empty()) return false;
     std::lock_guard<std::mutex> lock(mu_);
     if (!db_) return false;
 
-    std::string existing;
-    {
-        sqlite3_stmt* sel = nullptr;
-        if (sqlite3_prepare_v2(db_, "SELECT allowed_apps FROM tasks WHERE id=?;", -1, &sel, nullptr) != SQLITE_OK) {
-            return false;
-        }
-        bind_text(sel, 1, id);
-        if (sqlite3_step(sel) != SQLITE_ROW) {
-            sqlite3_finalize(sel);
-            return false;
-        }
-        existing = col_text(sel, 0);
-        sqlite3_finalize(sel);
-    }
+    sqlite3_stmt* st = nullptr;
+    if (sqlite3_prepare_v2(db_, "SELECT " LUCENT_RULE_COLS " FROM tasks WHERE id=?;", -1, &st, nullptr) != SQLITE_OK) return false;
+    bind_text(st, 1, id);
+    const bool found = sqlite3_step(st) == SQLITE_ROW;
+    const MatchRules before = found ? rules_from_cols(st, 0) : MatchRules{};
+    sqlite3_finalize(st);
+    if (!found) return false;
 
-    // Deduplicate case-insensitively against existing comma/semicolon/pipe-separated entries
-    std::string cur;
-    auto check_dup = [&](const std::string& piece) -> bool {
-        std::string p = piece;
-        while (!p.empty() && std::isspace(static_cast<unsigned char>(p.front()))) p.erase(p.begin());
-        while (!p.empty() && std::isspace(static_cast<unsigned char>(p.back()))) p.pop_back();
-        return !p.empty() && lower_copy(p) == tok_low;
-    };
-    for (char c : existing) {
-        if (c == ',' || c == ';' || c == '|') {
-            if (check_dup(cur)) return true; // Already whitelisted
-            cur.clear();
-        } else {
-            cur.push_back(c);
-        }
-    }
-    if (check_dup(cur)) return true;
-
-    std::string updated = existing;
-    while (!updated.empty() && (std::isspace(static_cast<unsigned char>(updated.back())) || updated.back() == ',')) {
-        updated.pop_back();
-    }
-    if (!updated.empty()) updated += ", ";
-    updated += tok;
-
-    sqlite3_stmt* upd = nullptr;
-    if (sqlite3_prepare_v2(db_, "UPDATE tasks SET allowed_apps=? WHERE id=?;", -1, &upd, nullptr) != SQLITE_OK) {
-        return false;
-    }
-    bind_text(upd, 1, updated);
-    bind_text(upd, 2, id);
-    const bool ok = sqlite3_step(upd) == SQLITE_DONE;
-    sqlite3_finalize(upd);
+    MatchRules after = before;
+    rule_match::add_app(after, app);
+    if (after == before) return true; // already allowed
+    if (sqlite3_prepare_v2(db_, "UPDATE tasks SET match_exe=?, match_package=? WHERE id=?;", -1, &st, nullptr) != SQLITE_OK) return false;
+    bind_text(st, 1, after.exe);
+    bind_text(st, 2, after.package);
+    bind_text(st, 3, id);
+    const bool ok = sqlite3_step(st) == SQLITE_DONE;
+    sqlite3_finalize(st);
     return ok;
 }
 
@@ -1117,21 +1229,21 @@ std::vector<ServiceGroup> SqliteStore::list_service_groups() const {
     if (!db_) return out;
 
     const char* sql =
-        "SELECT id, name, links_summary, daily_limit_sec, sitting_limit_sec, cooldown_sec, "
-        "reset_hour_local, exempt_when_on_task, checkin_every_sec FROM service_groups ORDER BY id ASC;";
+        "SELECT id, name, daily_limit_sec, sitting_limit_sec, cooldown_sec, reset_hour_local, exempt_when_on_task, "
+        "checkin_every_sec, " LUCENT_RULE_COLS " FROM service_groups ORDER BY id ASC;";
     sqlite3_stmt* st = nullptr;
     if (sqlite3_prepare_v2(db_, sql, -1, &st, nullptr) != SQLITE_OK) return out;
     while (sqlite3_step(st) == SQLITE_ROW) {
         ServiceGroup g{};
         g.id = col_text(st, 0);
         g.name = col_text(st, 1);
-        g.links_summary = col_text(st, 2);
-        g.daily_limit_sec = sqlite3_column_int(st, 3);
-        g.sitting_limit_sec = sqlite3_column_int(st, 4);
-        g.cooldown_sec = sqlite3_column_int(st, 5);
-        g.reset_hour_local = sqlite3_column_int(st, 6);
-        g.exempt_when_on_task = sqlite3_column_int(st, 7) != 0;
-        g.checkin_every_sec = std::max(0, sqlite3_column_int(st, 8));
+        g.daily_limit_sec = sqlite3_column_int(st, 2);
+        g.sitting_limit_sec = sqlite3_column_int(st, 3);
+        g.cooldown_sec = sqlite3_column_int(st, 4);
+        g.reset_hour_local = sqlite3_column_int(st, 5);
+        g.exempt_when_on_task = sqlite3_column_int(st, 6) != 0;
+        g.checkin_every_sec = std::max(0, sqlite3_column_int(st, 7));
+        g.rules = rules_from_cols(st, 8);
         out.push_back(std::move(g));
     }
     sqlite3_finalize(st);
@@ -1142,23 +1254,25 @@ bool SqliteStore::upsert_service_group(const ServiceGroup& grp) {
     std::lock_guard<std::mutex> lock(mu_);
     if (!db_) return false;
     const char* sql =
-        "INSERT INTO service_groups (id, name, links_summary, daily_limit_sec, sitting_limit_sec, cooldown_sec, reset_hour_local, exempt_when_on_task, checkin_every_sec) "
-        "VALUES (?,?,?,?,?,?,?,?,?) "
-        "ON CONFLICT(id) DO UPDATE SET name=excluded.name, links_summary=excluded.links_summary, "
+        "INSERT INTO service_groups (id, name, daily_limit_sec, sitting_limit_sec, cooldown_sec, reset_hour_local, "
+        "exempt_when_on_task, checkin_every_sec, " LUCENT_RULE_COLS ") "
+        "VALUES (?,?,?,?,?,?,?,?," LUCENT_RULE_PARAMS ") "
+        "ON CONFLICT(id) DO UPDATE SET name=excluded.name, "
         "daily_limit_sec=excluded.daily_limit_sec, sitting_limit_sec=excluded.sitting_limit_sec, "
         "cooldown_sec=excluded.cooldown_sec, reset_hour_local=excluded.reset_hour_local, "
-        "exempt_when_on_task=excluded.exempt_when_on_task, checkin_every_sec=excluded.checkin_every_sec;";
+        "exempt_when_on_task=excluded.exempt_when_on_task, checkin_every_sec=excluded.checkin_every_sec, "
+        LUCENT_RULE_UPSERT ";";
     sqlite3_stmt* st = nullptr;
     if (sqlite3_prepare_v2(db_, sql, -1, &st, nullptr) != SQLITE_OK) return false;
     bind_text(st, 1, grp.id);
     bind_text(st, 2, grp.name);
-    bind_text(st, 3, grp.links_summary);
-    sqlite3_bind_int(st, 4, grp.daily_limit_sec);
-    sqlite3_bind_int(st, 5, grp.sitting_limit_sec);
-    sqlite3_bind_int(st, 6, grp.cooldown_sec);
-    sqlite3_bind_int(st, 7, grp.reset_hour_local);
-    sqlite3_bind_int(st, 8, grp.exempt_when_on_task ? 1 : 0);
-    sqlite3_bind_int(st, 9, std::max(0, grp.checkin_every_sec));
+    sqlite3_bind_int(st, 3, grp.daily_limit_sec);
+    sqlite3_bind_int(st, 4, grp.sitting_limit_sec);
+    sqlite3_bind_int(st, 5, grp.cooldown_sec);
+    sqlite3_bind_int(st, 6, grp.reset_hour_local);
+    sqlite3_bind_int(st, 7, grp.exempt_when_on_task ? 1 : 0);
+    sqlite3_bind_int(st, 8, std::max(0, grp.checkin_every_sec));
+    bind_rules(st, 9, grp.rules);
     const bool ok = sqlite3_step(st) == SQLITE_DONE;
     sqlite3_finalize(st);
     return ok;
@@ -1185,8 +1299,9 @@ bool SqliteStore::add_usage_span_locked(const UsageSpan& span) {
     const std::string sid = span.span_id.empty() ? generate_id("sp") : span.span_id;
     const char* sql =
         "INSERT OR REPLACE INTO usage_spans "
-        "(span_id, service_id, device_id, day_bucket, start_epoch_s, end_epoch_s, contextual_exempt) "
-        "VALUES (?,?,?,?,?,?,?);";
+        "(span_id, service_id, device_id, day_bucket, start_epoch_s, end_epoch_s, contextual_exempt, "
+        "match_kind, match_text, match_app) "
+        "VALUES (?,?,?,?,?,?,?,?,?,?);";
     sqlite3_stmt* st = nullptr;
     if (sqlite3_prepare_v2(db_, sql, -1, &st, nullptr) != SQLITE_OK) return false;
     bind_text(st, 1, sid);
@@ -1196,6 +1311,9 @@ bool SqliteStore::add_usage_span_locked(const UsageSpan& span) {
     sqlite3_bind_int64(st, 5, span.start_epoch_s);
     sqlite3_bind_int64(st, 6, span.end_epoch_s);
     sqlite3_bind_int(st, 7, span.contextual_exempt ? 1 : 0);
+    bind_text(st, 8, span.match_kind);
+    bind_text(st, 9, span.match_text);
+    bind_text(st, 10, span.match_app);
     const bool ok = sqlite3_step(st) == SQLITE_DONE;
     sqlite3_finalize(st);
     return ok;
@@ -1212,8 +1330,8 @@ std::vector<UsageSpan> SqliteStore::list_usage_spans(const std::vector<std::stri
     if (!db_) return out;
 
     std::ostringstream sql;
-    sql << "SELECT span_id, service_id, device_id, day_bucket, start_epoch_s, end_epoch_s, contextual_exempt "
-        << "FROM usage_spans";
+    sql << "SELECT span_id, service_id, device_id, day_bucket, start_epoch_s, end_epoch_s, contextual_exempt, "
+        << "match_kind, match_text, match_app FROM usage_spans";
     if (!day_buckets.empty()) {
         sql << " WHERE day_bucket IN (";
         for (size_t i = 0; i < day_buckets.size(); ++i) {
@@ -1239,6 +1357,9 @@ std::vector<UsageSpan> SqliteStore::list_usage_spans(const std::vector<std::stri
         sp.start_epoch_s = sqlite3_column_int64(st, 4);
         sp.end_epoch_s = sqlite3_column_int64(st, 5);
         sp.contextual_exempt = sqlite3_column_int(st, 6) != 0;
+        sp.match_kind = col_text(st, 7);
+        sp.match_text = col_text(st, 8);
+        sp.match_app = col_text(st, 9);
         out.push_back(std::move(sp));
     }
     sqlite3_finalize(st);
@@ -1515,17 +1636,16 @@ std::vector<CategoryRule> SqliteStore::list_category_rules() const {
     std::lock_guard<std::mutex> lock(mu_);
     std::vector<CategoryRule> out;
     if (!db_) return out;
-    const char* sql = "SELECT id, pattern, match_field, category, bucket, priority FROM category_rules ORDER BY priority ASC, id ASC;";
+    const char* sql = "SELECT id, category, bucket, priority, " LUCENT_RULE_COLS " FROM category_rules ORDER BY priority ASC, id ASC;";
     sqlite3_stmt* st = nullptr;
     if (sqlite3_prepare_v2(db_, sql, -1, &st, nullptr) != SQLITE_OK) return out;
     while (sqlite3_step(st) == SQLITE_ROW) {
         CategoryRule r{};
         r.id = col_text(st, 0);
-        r.pattern = col_text(st, 1);
-        r.match_field = col_text(st, 2);
-        r.category = col_text(st, 3);
-        r.bucket = static_cast<LifeBucket>(sqlite3_column_int(st, 4));
-        r.priority = sqlite3_column_int(st, 5);
+        r.category = col_text(st, 1);
+        r.bucket = static_cast<LifeBucket>(sqlite3_column_int(st, 2));
+        r.priority = sqlite3_column_int(st, 3);
+        r.rules = rules_from_cols(st, 4);
         out.push_back(std::move(r));
     }
     sqlite3_finalize(st);
@@ -1534,20 +1654,19 @@ std::vector<CategoryRule> SqliteStore::list_category_rules() const {
 
 bool SqliteStore::upsert_category_rule(const CategoryRule& rule) {
     std::lock_guard<std::mutex> lock(mu_);
-    if (!db_ || rule.pattern.empty()) return false;
+    if (!db_ || !rule_match::has_rules(rule.rules)) return false;
     const std::string id = rule.id.empty() ? generate_id("cr") : rule.id;
     const char* sql =
-        "INSERT INTO category_rules (id, pattern, match_field, category, bucket, priority) VALUES (?,?,?,?,?,?) "
-        "ON CONFLICT(id) DO UPDATE SET pattern=excluded.pattern, match_field=excluded.match_field, "
-        "category=excluded.category, bucket=excluded.bucket, priority=excluded.priority;";
+        "INSERT INTO category_rules (id, category, bucket, priority, " LUCENT_RULE_COLS ") VALUES (?,?,?,?," LUCENT_RULE_PARAMS ") "
+        "ON CONFLICT(id) DO UPDATE SET category=excluded.category, bucket=excluded.bucket, priority=excluded.priority, "
+        LUCENT_RULE_UPSERT ";";
     sqlite3_stmt* st = nullptr;
     if (sqlite3_prepare_v2(db_, sql, -1, &st, nullptr) != SQLITE_OK) return false;
     bind_text(st, 1, id);
-    bind_text(st, 2, rule.pattern);
-    bind_text(st, 3, rule.match_field.empty() ? "any" : rule.match_field);
-    bind_text(st, 4, rule.category.empty() ? "Work" : rule.category);
-    sqlite3_bind_int(st, 5, static_cast<int>(rule.bucket));
-    sqlite3_bind_int(st, 6, rule.priority);
+    bind_text(st, 2, rule.category.empty() ? "Work" : rule.category);
+    sqlite3_bind_int(st, 3, static_cast<int>(rule.bucket));
+    sqlite3_bind_int(st, 4, rule.priority);
+    bind_rules(st, 5, rule.rules);
     const bool ok = sqlite3_step(st) == SQLITE_DONE;
     sqlite3_finalize(st);
     return ok;
@@ -1604,9 +1723,13 @@ int SqliteStore::reclassify_activity_events(const std::vector<CategoryRule>& use
         return 0;
     }
 
+    // History repeats the same windows many times: each distinct one is matched once
+    std::unordered_map<std::string, ClassifiedActivity> seen;
     int updated = 0;
     for (const auto& r : rows) {
-        const auto cls = ActivityTracker::classify(r.app_exe, r.window_title, r.domain, r.url, false, user_rules);
+        auto [it, fresh] = seen.try_emplace(r.app_exe + '\x1F' + r.window_title + '\x1F' + r.domain + '\x1F' + r.url);
+        if (fresh) it->second = ActivityTracker::classify(r.app_exe, r.window_title, r.domain, r.url, false, user_rules);
+        const ClassifiedActivity& cls = it->second;
         if (cls.category != r.old_cat || static_cast<int>(cls.bucket) != r.old_bucket) {
             sqlite3_reset(upd);
             sqlite3_clear_bindings(upd);
@@ -1787,7 +1910,7 @@ SqliteStore::PersistedTelemetry SqliteStore::load_telemetry(const std::string& t
     const char* sql =
         "SELECT day_bucket, mouse_meters_today, mouse_meters_total, keystrokes_today, "
         "keystrokes_total, clicks_today, shipped_blocks_total, focus_seconds_today, "
-        "key_heat_csv, move_grid_blob, click_grid_blob FROM telemetry_state WHERE id=1;";
+        "key_heat_csv, move_grid_blob, click_grid_blob, clicks_total FROM telemetry_state WHERE id=1;";
     sqlite3_stmt* st = nullptr;
     if (sqlite3_prepare_v2(db_, sql, -1, &st, nullptr) != SQLITE_OK) return out;
     if (sqlite3_step(st) == SQLITE_ROW) {
@@ -1799,6 +1922,7 @@ SqliteStore::PersistedTelemetry SqliteStore::load_telemetry(const std::string& t
         out.keystrokes_today = same_day ? static_cast<uint64_t>(std::max<int64_t>(0, sqlite3_column_int64(st, 3))) : 0;
         out.keystrokes_total = static_cast<uint64_t>(std::max<int64_t>(0, sqlite3_column_int64(st, 4)));
         out.clicks_today = same_day ? static_cast<uint64_t>(std::max<int64_t>(0, sqlite3_column_int64(st, 5))) : 0;
+        out.clicks_total = static_cast<uint64_t>(std::max<int64_t>(0, sqlite3_column_int64(st, 11)));
         out.shipped_blocks_total = sqlite3_column_int(st, 6);
         out.focus_seconds_today = same_day ? sqlite3_column_int(st, 7) : 0;
 
@@ -1837,8 +1961,8 @@ bool SqliteStore::save_telemetry_locked(const PersistedTelemetry& t) {
         "INSERT OR REPLACE INTO telemetry_state ("
         "id, day_bucket, mouse_meters_today, mouse_meters_total, keystrokes_today, "
         "keystrokes_total, clicks_today, shipped_blocks_total, focus_seconds_today, "
-        "key_heat_csv, mouse_grid_csv, move_grid_blob, click_grid_blob"
-        ") VALUES (1,?,?,?,?,?,?,?,?,?,'',?,?);";
+        "key_heat_csv, mouse_grid_csv, move_grid_blob, click_grid_blob, clicks_total"
+        ") VALUES (1,?,?,?,?,?,?,?,?,?,'',?,?,?);";
     sqlite3_stmt* st = nullptr;
     if (sqlite3_prepare_v2(db_, sql, -1, &st, nullptr) != SQLITE_OK) return false;
     bind_text(st, 1, t.day_bucket);
@@ -1853,6 +1977,7 @@ bool SqliteStore::save_telemetry_locked(const PersistedTelemetry& t) {
     const int blob_bytes = static_cast<int>(sizeof(float) * PersistedTelemetry::kHeatCells);
     sqlite3_bind_blob(st, 10, t.move_grid.data(), blob_bytes, SQLITE_TRANSIENT);
     sqlite3_bind_blob(st, 11, t.click_grid.data(), blob_bytes, SQLITE_TRANSIENT);
+    sqlite3_bind_int64(st, 12, static_cast<int64_t>(t.clicks_total));
     const bool ok = sqlite3_step(st) == SQLITE_DONE;
     sqlite3_finalize(st);
     return ok;
@@ -1950,7 +2075,7 @@ bool SqliteStore::clear_all_user_data() {
         "DELETE FROM activity_events; DELETE FROM category_rules; DELETE FROM session_logs; "
         "DELETE FROM milestone_events; DELETE FROM emergency_exits; DELETE FROM fired_reminders; "
         "UPDATE telemetry_state SET mouse_meters_today=0, mouse_meters_total=0, keystrokes_today=0, "
-        "keystrokes_total=0, clicks_today=0, shipped_blocks_total=0, focus_seconds_today=0, "
+        "keystrokes_total=0, clicks_today=0, clicks_total=0, shipped_blocks_total=0, focus_seconds_today=0, "
         "key_heat_csv='', mouse_grid_csv='', move_grid_blob=NULL, click_grid_blob=NULL WHERE id=1;"
     );
 }

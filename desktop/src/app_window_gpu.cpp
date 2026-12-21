@@ -150,7 +150,7 @@ bool AppWindow::ensure_gpu_resources() {
         desc.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
         desc.SampleDesc.Count = 1;
         desc.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
-        desc.BufferCount = 2;
+        desc.BufferCount = 3;
         desc.Scaling = DXGI_SCALING_STRETCH;
         desc.SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD;
         desc.AlphaMode = DXGI_ALPHA_MODE_IGNORE;
@@ -187,6 +187,10 @@ bool AppWindow::resize_swapchain(UINT w_px, UINT h_px) {
     dc_->SetTarget(nullptr);
     target_bmp_.Reset();
     backdrop_bmp_.Reset();
+    modal_page_bmp_.Reset();
+    modal_page_key_.valid = false;
+    cal_month_bmp_.Reset();
+    cal_month_key_.valid = false;
     if (d3d_ctx_) d3d_ctx_->Flush();
 
     const UINT flags = allow_tearing_ ? DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING : 0;
@@ -200,8 +204,13 @@ bool AppWindow::resize_swapchain(UINT w_px, UINT h_px) {
 }
 
 void AppWindow::discard_gpu_resources() {
+    text_cache_.clear();
     if (dc_) dc_->SetTarget(nullptr);
     backdrop_bmp_.Reset();
+    modal_page_bmp_.Reset();
+    modal_page_key_.valid = false;
+    cal_month_bmp_.Reset();
+    cal_month_key_.valid = false;
     move_heat_bmp_.Reset();
     click_heat_bmp_.Reset();
     move_heat_dirty_ = true;
@@ -235,11 +244,15 @@ void AppWindow::rebuild_backdrop_bitmap(float w_dip, float h_dip) {
     }
 
     backdrop_bmp_.Reset();
+    modal_page_bmp_.Reset();
+    modal_page_key_.valid = false;
+    cal_month_bmp_.Reset();
+    cal_month_key_.valid = false;
     const UINT32 pw = std::max<UINT32>(1, swap_w_);
     const UINT32 ph = std::max<UINT32>(1, swap_h_);
     D2D1_BITMAP_PROPERTIES1 props = D2D1::BitmapProperties1(
         D2D1_BITMAP_OPTIONS_TARGET,
-        D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED),
+        D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_IGNORE),
         dpi_, dpi_);
     if (FAILED(dc_->CreateBitmap(D2D1::SizeU(pw, ph), nullptr, 0, &props, backdrop_bmp_.GetAddressOf()))) return;
 
@@ -275,6 +288,18 @@ void AppWindow::rebuild_backdrop_bitmap(float w_dip, float h_dip) {
     bake_bloom(w_dip * 0.24f, h_dip * 0.14f, 340.0f, 220.0f, settings_.off_duty ? rgba(44, 198, 166, 0.20f) : rgba(46, 134, 232, 0.19f));
     bake_bloom(w_dip * 0.86f, h_dip * 0.24f, 290.0f, 200.0f, rgba(138, 96, 224, 0.13f));
     bake_bloom(w_dip * 0.65f, h_dip * 0.88f, 310.0f, 190.0f, rgba(36, 168, 174, 0.12f));
+    // Pre-bake static sidebar backdrop tint, vertical divider, and footer separator into VRAM
+    if (brush_) {
+        const float sb_w = (w_dip < 860.0f) ? 148.0f : 182.0f;
+        brush_->SetColor(kSidebarBg);
+        dc_->FillRectangle(D2D1::RectF(0.0f, 0.0f, sb_w, h_dip), brush_.Get());
+        brush_->SetColor(kSidebarBorder);
+        dc_->DrawLine(D2D1::Point2F(sb_w, 0.0f), D2D1::Point2F(sb_w, h_dip), brush_.Get(), 1.0f);
+        const float exit_top = h_dip - 12.0f - kButtonH;
+        const float park_top = exit_top - kMediumSpacing - kButtonH;
+        const float bot = park_top - 12.0f;
+        dc_->DrawLine(D2D1::Point2F(12.0f, bot), D2D1::Point2F(sb_w - 12.0f, bot), brush_.Get(), 1.0f);
+    }
 
     dc_->EndDraw();
     dc_->SetTarget(target_bmp_.Get());

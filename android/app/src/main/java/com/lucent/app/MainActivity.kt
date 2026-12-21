@@ -145,6 +145,7 @@ class MainActivity : Activity() {
     /** Re-arms the next reminder, the block-end alarm and the sightline after any change. */
     fun syncSystem() {
         if (LucentCore.qaMode) return
+        Reminders.dropStarted(this)
         ExactAlarmScheduler.scheduleNext(this)
         ExactAlarmScheduler.scheduleBlockEnd(this)
         ExactAlarmScheduler.updateSightlineNotification(this)

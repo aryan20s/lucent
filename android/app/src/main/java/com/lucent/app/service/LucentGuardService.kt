@@ -8,13 +8,18 @@ import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
 import android.graphics.PixelFormat
+import android.graphics.Point
+import android.graphics.Rect
 import android.media.AudioAttributes
 import android.media.AudioFocusRequest
 import android.media.AudioManager
+import android.net.Uri
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
+import android.provider.AlarmClock
 import android.provider.Settings
+import android.telecom.TelecomManager
 import android.view.Gravity
 import android.view.View
 import android.view.ViewGroup
@@ -64,9 +69,13 @@ class LucentGuardService : AccessibilityService() {
     private var lastUrlRead = 0L
     private var screenOn = true
     private var screenOffAt = 0L
-    private var homePackages = emptySet<String>()
+    private var essential = emptySet<String>()
+    private var essentialAt = 0L
 
     private var shield: View? = null
+    private var shieldTop = 0
+    private var shieldHeight = 0
+    private var shieldScreen = 0 // the screen height the full shield was measured on
     private var shieldKey = ""
     private var focusRequest: AudioFocusRequest? = null
 
@@ -85,6 +94,7 @@ class LucentGuardService : AccessibilityService() {
                     screenOn = false
                     screenOffAt = System.currentTimeMillis() / 1000
                     handler.removeCallbacks(sampler)
+                    clearShield() // the lock screen is never covered
                     // Away from here on: close the open interval and save it
                     LucentCore.nGuardSample(JSONObject().put("afk", true).toString())
                     LucentCore.nGuardFlush(false)
@@ -96,7 +106,11 @@ class LucentGuardService : AccessibilityService() {
                     handler.removeCallbacks(sampler)
                     handler.post(sampler)
                 }
-                Intent.ACTION_USER_PRESENT -> unlocked()
+                Intent.ACTION_USER_PRESENT -> {
+                    unlocked()
+                    handler.removeCallbacks(sampleSoon)
+                    handler.postDelayed(sampleSoon, 500)
+                }
             }
         }
     }
@@ -105,7 +119,6 @@ class LucentGuardService : AccessibilityService() {
         super.onServiceConnected()
         instance = this
         LucentCore.ensureInit(this)
-        homePackages = queryHomePackages()
         val f = IntentFilter().apply {
             addAction(Intent.ACTION_SCREEN_OFF)
             addAction(Intent.ACTION_SCREEN_ON)
@@ -128,17 +141,24 @@ class LucentGuardService : AccessibilityService() {
 
     override fun onAccessibilityEvent(e: AccessibilityEvent?) {
         e ?: return
+        if (e.eventType == AccessibilityEvent.TYPE_WINDOWS_CHANGED) {
+            // A banner, the shade or another window came or went
+            placeShield()
+            val front = appInFront()
+            if (front != null && front != pkg) {
+                handler.removeCallbacks(sampleSoon)
+                handler.postDelayed(sampleSoon, 300)
+            }
+            return
+        }
         val p = e.packageName?.toString() ?: return
         if (runCatching { e.source?.window?.type == AccessibilityWindowInfo.TYPE_INPUT_METHOD }.getOrDefault(false)) return
         when (e.eventType) {
             AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED -> {
                 // Our own shield is not an app the user switched to
                 if (p == packageName && shield != null) return
-                if (p != pkg) {
-                    pkg = p
-                    url = ""
-                    lastUrlRead = 0
-                }
+                // System UI draws over apps without replacing them, so ask which app is still there
+                if (p == "com.android.systemui" || p == "android") switchTo(appInFront() ?: return) else switchTo(p)
                 readUrl(force = true)
                 handler.removeCallbacks(sampleSoon)
                 handler.postDelayed(sampleSoon, 300)
@@ -150,6 +170,33 @@ class LucentGuardService : AccessibilityService() {
                 }
             }
         }
+    }
+
+    private fun switchTo(p: String) {
+        if (p == pkg) return
+        pkg = p
+        url = ""
+        lastUrlRead = 0
+    }
+
+    /** The app window filling the screen, as Android lists them; null when that cannot be told. */
+    private fun appInFront(): String? {
+        val screen = screenSize()
+        val r = Rect()
+        val top = runCatching { windows }.getOrNull().orEmpty().filter { w ->
+            if (w.type != AccessibilityWindowInfo.TYPE_APPLICATION) return@filter false
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && w.isInPictureInPictureMode) return@filter false
+            w.getBoundsInScreen(r)
+            r.width().toLong() * r.height() > screen.x.toLong() * screen.y / 2
+        }.maxByOrNull { it.layer } ?: return null
+        return runCatching { top.root?.packageName?.toString() }.getOrNull()
+    }
+
+    private fun screenSize(): Point {
+        val size = Point()
+        @Suppress("DEPRECATION")
+        (getSystemService(Context.WINDOW_SERVICE) as WindowManager).defaultDisplay.getRealSize(size)
+        return size
     }
 
     /** Reads the browser's address bar; true when the page changed. */
@@ -174,11 +221,50 @@ class LucentGuardService : AccessibilityService() {
         return true
     }
 
-    private fun isSystem(p: String): Boolean =
-        p == packageName || p == "com.android.systemui" || p in homePackages || p == "android"
+    private fun isSystem(p: String): Boolean {
+        val now = System.currentTimeMillis()
+        if (now - essentialAt > 60_000) {
+            essential = essentialApps()
+            essentialAt = now
+        }
+        return p in essential
+    }
+
+    /**
+     * Apps that are never blocked, whatever a limit or block says. Without them a rule that matches
+     * too much could stop calls and alarms, or keep the user from turning the guard off or removing
+     * Lucent.
+     */
+    private fun essentialApps(): Set<String> {
+        val out = hashSetOf(
+            packageName, "android", "com.android.systemui", "com.android.settings",
+            "com.android.phone", "com.android.server.telecom", "com.android.emergency",
+            "com.android.dialer", "com.google.android.dialer", "com.samsung.android.dialer",
+            "com.android.incallui", "com.samsung.android.incallui",
+            "com.android.cellbroadcastreceiver", "com.google.android.cellbroadcastreceiver",
+            "com.android.permissioncontroller", "com.google.android.permissioncontroller",
+            "com.android.packageinstaller", "com.google.android.packageinstaller"
+        )
+        val handlers = { i: Intent ->
+            @Suppress("DEPRECATION")
+            runCatching { packageManager.queryIntentActivities(i, 0).map { it.activityInfo.packageName } }.getOrDefault(emptyList())
+        }
+        out += handlers(Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_HOME))
+        out += handlers(Intent(Settings.ACTION_SETTINGS))
+        out += handlers(Intent(AlarmClock.ACTION_SHOW_ALARMS))
+        out += handlers(Intent(Intent.ACTION_DELETE, Uri.parse("package:$packageName")))
+        runCatching { (getSystemService(Context.TELECOM_SERVICE) as TelecomManager).defaultDialerPackage }.getOrNull()?.let { out += it }
+        return out
+    }
 
     private fun sample() {
-        if (!screenOn || pkg.isEmpty()) return
+        if (!screenOn) return
+        if ((getSystemService(Context.KEYGUARD_SERVICE) as KeyguardManager).isKeyguardLocked) {
+            clearShield()
+            return
+        }
+        appInFront()?.let { switchTo(it) }
+        if (pkg.isEmpty()) return
         val set = LucentCore.settings
         if (!set.tracking && !set.enforcement) {
             clearShield()
@@ -196,6 +282,12 @@ class LucentGuardService : AccessibilityService() {
             .put("ai", Ai.available(this))
         val res = runCatching { JSONObject(LucentCore.nGuardSample(req.toString())) }.getOrNull() ?: return
         res.optJSONObject("ai")?.let { ai -> Ai.tier3(this, ai) { sample() } }
+        Reminders.dispatch(this, ReminderData.list(LucentCore.nTakeDue()))
+        // A call that is ringing or in progress is never covered
+        if ((getSystemService(Context.AUDIO_SERVICE) as AudioManager).mode != AudioManager.MODE_NORMAL) {
+            clearShield()
+            return
+        }
         when (res.optString("action")) {
             "block" -> showShield(res, checkin = false, browser = browser, label = label)
             "checkin" -> showShield(res, checkin = true, browser = browser, label = label)
@@ -211,12 +303,6 @@ class LucentGuardService : AccessibilityService() {
         if (screenOffAt > 0 && now - screenOffAt >= IDLE_HABIT_SEC) due += ReminderData.list(LucentCore.nFireAnchor(2, false))
         screenOffAt = 0
         Reminders.dispatch(this, due)
-    }
-
-    private fun queryHomePackages(): Set<String> {
-        val i = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_HOME)
-        @Suppress("DEPRECATION")
-        return runCatching { packageManager.queryIntentActivities(i, 0).map { it.activityInfo.packageName }.toSet() }.getOrDefault(emptySet())
     }
 
     // ---- Shield --------------------------------------------------------------------------------
@@ -290,14 +376,59 @@ class LucentGuardService : AccessibilityService() {
         val lp = WindowManager.LayoutParams(
             WindowManager.LayoutParams.MATCH_PARENT, WindowManager.LayoutParams.MATCH_PARENT,
             WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
-            WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
+            // Not touch-modal: taps outside its bounds (a banner above it) go to what is there
+            WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL,
             PixelFormat.TRANSLUCENT
         )
         val wm = getSystemService(Context.WINDOW_SERVICE) as WindowManager
         if (runCatching { wm.addView(root, lp) }.isSuccess) {
             shield = root
+            shieldHeight = 0
             pauseMedia()
+            root.post { placeShield() }
         }
+    }
+
+    /** Pixels from the top of the screen that a banner, the shade or the power menu is using. */
+    private fun systemCover(): Int {
+        val screen = screenSize()
+        val r = Rect()
+        return runCatching { windows }.getOrNull().orEmpty().maxOfOrNull { w ->
+            if (w.type != AccessibilityWindowInfo.TYPE_SYSTEM) return@maxOfOrNull 0
+            w.getBoundsInScreen(r)
+            if (r.top < screen.y / 20 && r.height() > screen.y / 8 && r.width() > screen.x / 2) r.bottom else 0
+        } ?: 0
+    }
+
+    /**
+     * The shield is drawn above everything, so it makes way for the system: below a banner (an
+     * incoming call, a ringing alarm), and gone while the shade or power menu fills the screen.
+     */
+    private fun placeShield() {
+        val v = shield ?: return
+        val lp = v.layoutParams as? WindowManager.LayoutParams ?: return
+        val screen = screenSize().y
+        if ((shieldHeight == 0 || shieldScreen != screen) && lp.height == WindowManager.LayoutParams.MATCH_PARENT &&
+            v.visibility == View.VISIBLE && v.height > 0) {
+            val at = IntArray(2)
+            v.getLocationOnScreen(at)
+            shieldTop = at[1]
+            shieldHeight = v.height
+            shieldScreen = screen
+        }
+        val cover = systemCover()
+        val inset = (cover - shieldTop).coerceAtLeast(0)
+        val hide = cover > 0 && (shieldHeight == 0 || inset > shieldHeight / 2)
+        val visibility = if (hide) View.GONE else View.VISIBLE
+        val gravity = if (hide || inset == 0) Gravity.NO_GRAVITY else Gravity.TOP
+        val y = if (hide) 0 else inset
+        val height = if (hide || inset == 0) WindowManager.LayoutParams.MATCH_PARENT else shieldHeight - inset
+        if (v.visibility == visibility && lp.gravity == gravity && lp.y == y && lp.height == height) return
+        v.visibility = visibility
+        lp.gravity = gravity
+        lp.y = y
+        lp.height = height
+        runCatching { (getSystemService(Context.WINDOW_SERVICE) as WindowManager).updateViewLayout(v, lp) }
     }
 
     /** Removes the shield (appeal approved, utility access, guard turned off, app left). */

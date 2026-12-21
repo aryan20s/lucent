@@ -34,7 +34,7 @@ struct ActiveSession {
     std::string definition_of_done;
     std::string tiny_action;
     std::string launch_target;
-    std::string allowed_apps;          // Per-block whitelist synced from TaskBlock::allowed_apps
+    MatchRules allowed;                // Per-block whitelist synced from TaskBlock::allowed
     LifeBucket bucket = LifeBucket::Work;
     Strictness strictness = Strictness::L1_Gentle;
     PadConfig pad{};

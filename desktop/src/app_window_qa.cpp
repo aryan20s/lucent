@@ -46,7 +46,7 @@ bool AppWindow::run_gpu_benchmark(const std::wstring& out_file) {
     };
 
     auto r_today = bench_scene("Today", NavPage::Today, ModalKind::None, 500);
-    auto r_stats = bench_scene("Stats (30-key heatmap)", NavPage::Stats, ModalKind::None, 500);
+    auto r_stats = bench_scene("Stats (Progress)", NavPage::Stats, ModalKind::None, 500);
     auto r_modal = bench_scene("New Block Modal", NavPage::Schedule, ModalKind::NewBlock, 500);
     // A busy week in the calendar (benchmark :memory: DB only): repeating, one-off and overlapping blocks
     {
@@ -68,6 +68,17 @@ bool AppWindow::run_gpu_benchmark(const std::wstring& out_file) {
         reload_cache();
     }
     auto r_sched = bench_scene("Schedule Week", NavPage::Schedule, ModalKind::None, 500);
+    cal_view_ = 2;
+    auto r_sched_m = bench_scene("Schedule Month", NavPage::Schedule, ModalKind::None, 500);
+    cal_view_ = 1;
+    auto r_shelves = bench_scene("Shelves", NavPage::Shelves, ModalKind::None, 500);
+    stats_mode_ = 1;
+    auto r_stats_act = bench_scene("Stats Activity", NavPage::Stats, ModalKind::None, 500);
+    stats_mode_ = 2; stats_tab_ = 0;
+    auto r_stats_keys = bench_scene("Stats Input Keys", NavPage::Stats, ModalKind::None, 500);
+    stats_mode_ = 0;
+    auto r_guard = bench_scene("Guard", NavPage::Guard, ModalKind::None, 500);
+    auto r_settings = bench_scene("Settings", NavPage::Settings, ModalKind::None, 500);
 
     // Maximized window benchmark (full monitor resolution!)
     ShowWindow(hwnd_, SW_SHOWMAXIMIZED);
@@ -81,6 +92,17 @@ bool AppWindow::run_gpu_benchmark(const std::wstring& out_file) {
     auto r_max_stats = bench_scene("Maximized Stats", NavPage::Stats, ModalKind::None, 500);
     auto r_max_modal = bench_scene("Maximized Modal", NavPage::Schedule, ModalKind::NewBlock, 500);
     auto r_max_sched = bench_scene("Maximized Schedule", NavPage::Schedule, ModalKind::None, 500);
+    cal_view_ = 2;
+    auto r_max_sched_m = bench_scene("Maximized Schedule Month", NavPage::Schedule, ModalKind::None, 500);
+    cal_view_ = 1;
+    auto r_max_shelves = bench_scene("Maximized Shelves", NavPage::Shelves, ModalKind::None, 500);
+    stats_mode_ = 1;
+    auto r_max_stats_act = bench_scene("Maximized Stats Activity", NavPage::Stats, ModalKind::None, 500);
+    stats_mode_ = 2; stats_tab_ = 0;
+    auto r_max_stats_keys = bench_scene("Maximized Stats Input Keys", NavPage::Stats, ModalKind::None, 500);
+    stats_mode_ = 0;
+    auto r_max_guard = bench_scene("Maximized Guard", NavPage::Guard, ModalKind::None, 500);
+    auto r_max_settings = bench_scene("Maximized Settings", NavPage::Settings, ModalKind::None, 500);
 
     // Also verify tray hide releases GPU swapchain cleanly
     hide_to_tray();
@@ -93,13 +115,25 @@ bool AppWindow::run_gpu_benchmark(const std::wstring& out_file) {
         ofs << "allow_tearing=" << (allow_tearing_ ? "true" : "false") << "\n"
             << "normal_1060x700_today_fps=" << r_today.first << " (" << r_today.second << " ms/frame)\n"
             << "normal_1060x700_stats_fps=" << r_stats.first << " (" << r_stats.second << " ms/frame)\n"
+            << "normal_1060x700_stats_activity_fps=" << r_stats_act.first << " (" << r_stats_act.second << " ms/frame)\n"
+            << "normal_1060x700_stats_keys_fps=" << r_stats_keys.first << " (" << r_stats_keys.second << " ms/frame)\n"
             << "normal_1060x700_modal_fps=" << r_modal.first << " (" << r_modal.second << " ms/frame)\n"
             << "normal_1060x700_schedule_week_fps=" << r_sched.first << " (" << r_sched.second << " ms/frame)\n"
+            << "normal_1060x700_schedule_month_fps=" << r_sched_m.first << " (" << r_sched_m.second << " ms/frame)\n"
+            << "normal_1060x700_shelves_fps=" << r_shelves.first << " (" << r_shelves.second << " ms/frame)\n"
+            << "normal_1060x700_guard_fps=" << r_guard.first << " (" << r_guard.second << " ms/frame)\n"
+            << "normal_1060x700_settings_fps=" << r_settings.first << " (" << r_settings.second << " ms/frame)\n"
             << "maximized_res=" << mw_px << "x" << mh_px << "\n"
             << "maximized_today_fps=" << r_max_today.first << " (" << r_max_today.second << " ms/frame)\n"
             << "maximized_stats_fps=" << r_max_stats.first << " (" << r_max_stats.second << " ms/frame)\n"
+            << "maximized_stats_activity_fps=" << r_max_stats_act.first << " (" << r_max_stats_act.second << " ms/frame)\n"
+            << "maximized_stats_keys_fps=" << r_max_stats_keys.first << " (" << r_max_stats_keys.second << " ms/frame)\n"
             << "maximized_modal_fps=" << r_max_modal.first << " (" << r_max_modal.second << " ms/frame)\n"
             << "maximized_schedule_week_fps=" << r_max_sched.first << " (" << r_max_sched.second << " ms/frame)\n"
+            << "maximized_schedule_month_fps=" << r_max_sched_m.first << " (" << r_max_sched_m.second << " ms/frame)\n"
+            << "maximized_shelves_fps=" << r_max_shelves.first << " (" << r_max_shelves.second << " ms/frame)\n"
+            << "maximized_guard_fps=" << r_max_guard.first << " (" << r_max_guard.second << " ms/frame)\n"
+            << "maximized_settings_fps=" << r_max_settings.first << " (" << r_max_settings.second << " ms/frame)\n"
             << "tray_gpu_released=" << (tray_released_gpu ? "true" : "false") << "\n"
             << "tray_restored_ok=" << (restored_ok ? "true" : "false") << "\n";
     }
@@ -242,7 +276,7 @@ bool AppWindow::run_visual_qa(const std::wstring& out_dir) {
         qa_t1.title = "Study Physics, Ch.4 Dynamics"; qa_t1.tiny_action = "Write Problem 1 variables";
         qa_t1.launch_target = "https://ocw.mit.edu"; qa_t1.bucket = LifeBucket::Work; qa_t1.strictness = Strictness::L2_Focused;
         qa_t1.repeat = RepeatRule::weekly(0x3Eu); // Weekdays
-        qa_t1.allowed_apps = "code.exe, obsidian.exe";
+        qa_t1.allowed.exe = "Code.exe, Obsidian.exe";
         qa_t1.pad = settings_.default_pad;
         db_.upsert_task(qa_t1);
 
@@ -299,26 +333,32 @@ bool AppWindow::run_visual_qa(const std::wstring& out_dir) {
         db_.upsert_shelf_item(qa_s);
 
         ServiceGroup qa_g{};
-        qa_g.id = "qa_g1"; qa_g.name = "Short-Form Video"; qa_g.links_summary = "youtube.com/shorts, tiktok.com";
+        qa_g.id = "qa_g1"; qa_g.name = "Short-Form Video";
+        qa_g.rules.url = "^https://(www\\.)?(youtube\\.com/shorts|tiktok\\.com)";
         qa_g.daily_limit_sec = 900; qa_g.reset_hour_local = 4;
         db_.upsert_service_group(qa_g);
 
         ServiceGroup qa_g0{};
         qa_g0.id = "qa_g0";
         qa_g0.name = "X / Twitter";
-        qa_g0.links_summary = "x.com, twitter.com";
+        qa_g0.rules.url = "^https://(www\\.)?(x|twitter)\\.com/";
         qa_g0.daily_limit_sec = 0; // 0 min = always blocked
         db_.upsert_service_group(qa_g0);
 
+        // Discord by its exe and, to show a title match being explained, by "Discord" in a title
         ServiceGroup qa_gd{};
-        qa_gd.id = "qa_gd"; qa_gd.name = "Discord"; qa_gd.links_summary = "discord.exe, discord.com";
+        qa_gd.id = "qa_gd"; qa_gd.name = "Discord"; qa_gd.rules.exe = "Discord.exe"; qa_gd.rules.title = "Discord";
         qa_gd.daily_limit_sec = 3600; qa_gd.checkin_every_sec = 600; qa_gd.reset_hour_local = 4;
         db_.upsert_service_group(qa_gd);
 
         const int64_t tnow = now_epoch();
         const std::string qday = sched_.day_bucket(tnow);
-        db_.add_usage_span(UsageSpan{"qa_sp1", "qa_g1", "windows-pc", qday, tnow - 720, tnow - 120, false}); // 10m used
-        db_.add_usage_span(UsageSpan{"qa_sp2", "qa_gd", "windows-pc", qday, tnow - 1500, tnow - 120, false}); // 23m used
+        db_.add_usage_span(UsageSpan{"qa_sp1", "qa_g1", "windows-pc", qday, tnow - 720, tnow - 120, false,
+                                     "url", "https://www.youtube.com/shorts", "chrome.exe"}); // 10m used
+        db_.add_usage_span(UsageSpan{"qa_sp2", "qa_gd", "windows-pc", qday, tnow - 1500, tnow - 360, false,
+                                     "exe", "Discord.exe", "Discord.exe"}); // 19m
+        db_.add_usage_span(UsageSpan{"qa_sp3", "qa_gd", "windows-pc", qday, tnow - 360, tnow - 120, false,
+                                     "title", "Discord", "alacritty.exe"}); // 4m
 
         std::vector<ActivityEvent> qa_evs{
             ActivityEvent{0, qday, tnow - 7200, tnow - 4200, "Code.exe", "app_window_pages.cpp - Visual Studio Code", "", "", "Work", LifeBucket::Work, false},
@@ -326,7 +366,8 @@ bool AppWindow::run_visual_qa(const std::wstring& out_dir) {
             ActivityEvent{0, qday, tnow - 3000, tnow - 2400, "AFK", "Away from keyboard", "", "", "AFK", LifeBucket::Rest, true},
             ActivityEvent{0, qday, tnow - 2400, tnow - 1200, "blender.exe", "donut_pt4.blend - Blender", "", "", "Hobby", LifeBucket::Hobby, false},
             ActivityEvent{0, qday, tnow - 1200, tnow - 600, "chrome.exe", "Home / X - Google Chrome", "x.com", "https://x.com/home", "Mindless Drift", LifeBucket::Fun, false},
-            ActivityEvent{0, qday, tnow - 600, tnow - 120, "Discord.exe", "#general - Discord", "", "", "Communication", LifeBucket::Work, false}
+            ActivityEvent{0, qday, tnow - 600, tnow - 360, "Discord.exe", "#general - Discord", "", "", "Communication", LifeBucket::Work, false},
+            ActivityEvent{0, qday, tnow - 360, tnow - 120, "alacritty.exe", "Discord bot logs", "", "", "Work", LifeBucket::Work, false}
         };
         db_.insert_activity_events_bulk(qa_evs);
 
@@ -371,7 +412,9 @@ bool AppWindow::run_visual_qa(const std::wstring& out_dir) {
         }
         db_.add_milestone_event(MilestoneEvent{0, qday, tnow - 500, "shelf_progress", "Frieren", "Ep 13"});
         db_.add_milestone_event(MilestoneEvent{0, qday, tnow - 400, "off_duty", "Off-Duty Mode", ""});
-        db_.upsert_category_rule(CategoryRule{"qa_cr1", "Discord.exe", "exe", "Fun", LifeBucket::Fun, 50});
+        db_.upsert_category_rule(CategoryRule{"qa_cr1", MatchRules{"Discord.exe", "", "", "", "", "", "", ""}, "Fun", LifeBucket::Fun, 50});
+        db_.upsert_category_rule(CategoryRule{"qa_cr2", MatchRules{"", "", rule_match::site_pattern("ocw.mit.edu"), "", "", "Archive", "", ""},
+                                              "Study", LifeBucket::Work, 50});
         db_.reclassify_activity_events(db_.list_category_rules());
 
         sched_.start_task("qa_t1", false, tnow);
@@ -531,6 +574,15 @@ bool AppWindow::run_visual_qa(const std::wstring& out_dir) {
     page_ = NavPage::Guard;
     in_guard_test_ = L"x.com";
     run_guard_rule_tester();
+    {
+        // A terminal whose title names Discord: the Active Window card says why it counts
+        live_fg_.exe_name = live_snap_.app_exe = "alacritty.exe";
+        live_fg_.window_title = live_snap_.window_title = "Discord bot logs";
+        GuardTarget qt{};
+        qt.app_exe = live_snap_.app_exe;
+        qt.window_title = live_snap_.window_title;
+        live_match_ = GuardEngine::find_matching_service(services_, qt);
+    }
     settle_and_snap(L"14_guard_populated");
     in_guard_test_.clear(); guard_test_result_.clear();
 
@@ -538,23 +590,60 @@ bool AppWindow::run_visual_qa(const std::wstring& out_dir) {
         // The limit with check-ins, when there is one
         const auto with_checkins = std::find_if(services_.begin(), services_.end(),
                                                 [](const ServiceGroup& g) { return g.checkin_every_sec > 0; });
+        toast_until_ms_ = 0; toast_msg_.clear(); toast_has_undo_ = false;
         open_edit_quota(with_checkins != services_.end() ? *with_checkins : services_.front());
         settle_and_snap(L"14b_modal_edit_quota");
+        const auto field = [this](TextFieldId id) -> std::wstring& { return *rule_field_buffer(id); };
+        // An exclusion: its time is listed apart
+        field(TextFieldId::RuleNotTitle) = L"bot logs";
+        settle_and_snap(L"14b1_modal_quota_excluded");
+        // A pattern that does not compile is told under its kind, live
+        field(TextFieldId::RuleNotTitle) = L"bot (";
+        settle_and_snap(L"14b2_modal_quota_bad_regex");
+        // An exe that is not a full file name
+        field(TextFieldId::RuleNotTitle).clear();
+        field(TextFieldId::RuleExe) = L"Discord";
+        settle_and_snap(L"14b3_modal_quota_bad_exe");
+        // Recent apps: opened from the chevron, then narrowed by typing
+        field(TextFieldId::RuleExe) = L"Discord.exe";
+        focused_field_ = TextFieldId::RuleExe;
+        open_app_suggestions(TextFieldId::RuleExe, /*typing=*/false);
+        settle_and_snap(L"14b5_modal_quota_suggestions");
+        for (const wchar_t c : std::wstring(L", ch")) on_char(c);
+        settle_and_snap(L"14b6_modal_quota_suggestions_typed");
+        on_key_down(VK_RETURN); // takes "chrome.exe" and leaves the dialog open
+        settle_and_snap(L"14b7_modal_quota_suggestion_taken");
+        // Every kind added, then the end of the scrolled dialog
+        rule_rows_ = 0b1111;
+        field(TextFieldId::RuleUrl) = L"^https://discord\\.com/";
+        field(TextFieldId::RulePackage) = L"^com\\.discord$";
+        settle_and_snap(L"14b4_modal_quota_all_rows");
+        on_mouse_wheel(-4000);
+        modal_scroll_y_ = modal_scroll_target_; // settled
+        settle_and_snap(L"14b8_modal_quota_all_rows_scrolled");
         close_modal();
     }
     if (!tasks_.empty()) {
         page_ = NavPage::Schedule;
         open_edit_task(tasks_.front());
         settle_and_snap(L"12b_modal_edit_block");
+        close_modal();
         // A browser in Allowed apps is rejected inline (pages are judged one by one instead)
+        if (const auto focused = db_.get_task("qa_t1")) open_edit_task(*focused);
+        toast_until_ms_ = 0; toast_msg_.clear(); toast_has_undo_ = false;
         if (comp_strict_ != Strictness::L1_Gentle) {
-            in_block_allowed_ = L"zen.exe";
+            in_rules_[0] = L"zen.exe";
             modal_submit_attempted_ = true;
             render(true); // measure the form, then scroll to the inline message at its end
             modal_scroll_y_ = modal_scroll_target_ = std::max(0.0f, modal_content_h_ - modal_viewport_h_);
             settle_and_snap(L"12c_modal_edit_block_browser_allowed");
             modal_scroll_y_ = modal_scroll_target_ = 0.0f;
             modal_submit_attempted_ = false;
+            // With an exclusion it is fine, and the message goes
+            in_rules_[1] = L""; in_rules_[2] = L""; in_rules_[3] = L"YouTube"; rule_rows_ = 0b0011;
+            render(true);
+            modal_scroll_y_ = modal_scroll_target_ = std::max(0.0f, modal_content_h_ - modal_viewport_h_);
+            settle_and_snap(L"12c2_modal_edit_block_browser_except");
         }
         close_modal();
     }
@@ -645,7 +734,7 @@ bool AppWindow::run_visual_qa(const std::wstring& out_dir) {
 
         // Usage check-in at 20 of 60 minutes (every 10), then the limit it leads to
         ServiceGroup qa_disc{};
-        qa_disc.id = "qa_gd"; qa_disc.name = "Discord"; qa_disc.links_summary = "discord.exe, discord.com";
+        qa_disc.id = "qa_gd"; qa_disc.name = "Discord"; qa_disc.rules.exe = "Discord.exe";
         qa_disc.daily_limit_sec = 3600; qa_disc.checkin_every_sec = 600;
         GuardShieldEvent cev{};
         cev.blocked_hwnd = hwnd_;
@@ -664,6 +753,15 @@ bool AppWindow::run_visual_qa(const std::wstring& out_dir) {
         lev.prompt = GuardEngine::block_prompt(reached, "Discord", qa_idle, 600, "Sound is muted.");
         guard_overlay_.show_shield(lev, /*immediate_anim=*/true);
         snap_overlay(L"14h_guard_limit_overlay");
+
+        // The same limit reached in another app through a title rule: the card says so
+        GuardDecision by_title = reached;
+        by_title.service_match = RuleMatch{MatchKind::Title, "Discord"};
+        GuardShieldEvent tev = gsev;
+        tev.app_exe = "alacritty.exe";
+        tev.prompt = GuardEngine::block_prompt(by_title, "Discord", qa_idle, 600, "");
+        guard_overlay_.show_shield(tev, /*immediate_anim=*/true);
+        snap_overlay(L"14i_guard_limit_by_title_overlay");
 
         // Capture Tier 4 Guard Appeal modal (desktop app scope)
         GuardShieldEvent aev{};
@@ -702,8 +800,11 @@ bool AppWindow::run_visual_qa(const std::wstring& out_dir) {
     settle_and_snap(L"18c_modal_categories");
     close_modal();
 
-    open_quick_categorize("Discord.exe", "exe", "Fun", LifeBucket::Fun);
+    open_quick_categorize("Discord.exe", /*is_site=*/false, "Fun", LifeBucket::Fun);
     settle_and_snap(L"18d_modal_categorize");
+    close_modal();
+    open_quick_categorize("x.com", /*is_site=*/true, "Mindless Drift", LifeBucket::Fun);
+    settle_and_snap(L"18d2_modal_categorize_site");
     close_modal();
 
     ShowWindow(hwnd_, SW_SHOWMAXIMIZED);

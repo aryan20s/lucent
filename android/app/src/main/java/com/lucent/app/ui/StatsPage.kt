@@ -124,7 +124,7 @@ class StatsPage(host: MainActivity) : Page(host) {
                 pct / 100f, if (target > 0) target / 100f else -1f, if (goalMet) R.color.accent_mint else R.color.accent_cyan),
             Kpi("Focus time", Ui.hm(ps.optLong("focus")), R.color.accent_cyan,
                 if (partial > 0 && tinyWins > 0) "+$partial partial" else ""),
-            Kpi("Sessions", ps.optInt("blocks").toString(), R.color.accent_mint,
+            Kpi("Completed blocks", ps.optInt("blocks").toString(), R.color.accent_mint,
                 when { tinyWins > 0 -> "$tinyWins from 5 min"; partial > 0 -> "+$partial partial"; else -> "" },
                 if (tinyWins > 0) R.color.accent_mint else R.color.text_muted),
             Kpi("Intentional time", intentionalText, if (intentional >= 80) R.color.accent_mint else R.color.text_primary,
@@ -338,12 +338,12 @@ class StatsPage(host: MainActivity) : Page(host) {
             content.addView(cc)
         }
 
-        ranked(content, "Top Apps", a.optJSONArray("apps"), 1, "No app activity yet", "Switch between apps to record active time.", true)
-        ranked(content, "Top Websites", a.optJSONArray("domains"), 2, "No website activity yet", "Sites open in a supported browser appear here automatically.", false)
+        ranked(content, "Top Apps", a.optJSONArray("apps"), "No app activity yet", "Switch between apps to record active time.", true)
+        ranked(content, "Top Websites", a.optJSONArray("domains"), "No website activity yet", "Sites open in a supported browser appear here automatically.", false)
     }
 
     /** Ranked apps or sites; the category pill opens Categorize Activity for that item. */
-    private fun ranked(content: LinearLayout, title: String, items: JSONArray?, field: Int, emptyTitle: String, emptyBody: String, apps: Boolean) {
+    private fun ranked(content: LinearLayout, title: String, items: JSONArray?, emptyTitle: String, emptyBody: String, apps: Boolean) {
         val ctx = host
         val n = minOf(8, items?.length() ?: 0)
         val card = Ui.card(ctx, title, trailing = if (n > 0) Ui.text(ctx, "Tap category to edit", TextType.Small, R.color.text_muted) else null)
@@ -370,7 +370,12 @@ class StatsPage(host: MainActivity) : Page(host) {
             top.addView(Ui.line(ctx, name, TextType.Small), Ui.lp(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
             top.addView(Ui.pill(ctx, shown(cat), color).apply {
                 background = Ui.ripple(ctx, Ui.round(ctx, (color and 0x00FFFFFF) or 0x2E000000, (color and 0x00FFFFFF) or 0x4D000000, 11f), 11f)
-                setOnClickListener { Dialogs.categoryRule(host, null, raw to field) }
+                setOnClickListener {
+                    val rule = LucentCore.categoryRuleFor(raw, isSite = !apps)
+                    // A new rule starts from the category shown on the pill
+                    Dialogs.categoryRule(host, if (rule.id.isNotEmpty() || cat.isEmpty() || cat == "Uncategorized") rule
+                        else rule.copy(category = cat, bucket = e.optInt("bucket")))
+                }
                 contentDescription = "Category $cat for $name. Change"
                 minHeight = ctx.px(32)
                 gravity = Gravity.CENTER

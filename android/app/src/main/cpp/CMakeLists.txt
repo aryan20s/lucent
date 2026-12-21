@@ -24,6 +24,7 @@ add_library(lucent_jni SHARED
     lucent_jni.cpp
     "${LUCENT_CORE_DIR}/src/activity.cpp"
     "${LUCENT_CORE_DIR}/src/guard_engine.cpp"
+    "${LUCENT_CORE_DIR}/src/rule_match.cpp"
     "${LUCENT_CORE_DIR}/src/pad_synth.cpp"
     "${LUCENT_CORE_DIR}/src/decision_cache.cpp"
     "${LUCENT_CORE_DIR}/src/gemini_client.cpp"

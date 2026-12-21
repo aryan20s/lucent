@@ -11,6 +11,7 @@ import android.os.Build
 import android.os.PowerManager
 import com.lucent.app.LucentCore
 import com.lucent.app.MainActivity
+import com.lucent.app.PadAudioPlayer
 import com.lucent.app.ReminderData
 
 /**
@@ -35,6 +36,9 @@ object ExactAlarmScheduler {
     private const val NOTIF_ID_SIGHTLINE = 9002
     const val NOTIF_ID_BLOCK_END = 9003
     const val NOTIF_ID_GUARD = 9004
+
+    private const val KEY_SNOOZE_JSON = "json"
+    private const val KEY_SNOOZE_AT = "at"
 
     fun ensureChannels(ctx: Context) {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return
@@ -116,7 +120,41 @@ object ExactAlarmScheduler {
 
     /** A habit has no schedule of its own to move, so Delay 15 min re-shows the same reminder. */
     fun scheduleHabitSnooze(ctx: Context, r: ReminderData) {
-        setAt(ctx, System.currentTimeMillis() + 15L * 60L * 1000L, broadcast(ctx, REQ_HABIT_SNOOZE, ACTION_HABIT_SNOOZE, r.json))
+        val at = System.currentTimeMillis() + 15L * 60L * 1000L
+        // Alarms do not survive a restart, so the delayed habit is written down as well
+        snoozePrefs(ctx).edit().putString(KEY_SNOOZE_JSON, r.json).putLong(KEY_SNOOZE_AT, at).apply()
+        setAt(ctx, at, broadcast(ctx, REQ_HABIT_SNOOZE, ACTION_HABIT_SNOOZE, r.json))
+    }
+
+    fun habitSnoozeShown(ctx: Context) = snoozePrefs(ctx).edit().clear().apply()
+
+    /** After a restart: arms the delayed habit again, or returns it when its time went by. */
+    fun restoreHabitSnooze(ctx: Context): ReminderData? {
+        val p = snoozePrefs(ctx)
+        val r = ReminderData.parse(p.getString(KEY_SNOOZE_JSON, null)) ?: return null
+        val at = p.getLong(KEY_SNOOZE_AT, 0L)
+        val now = System.currentTimeMillis()
+        if (at > now) {
+            setAt(ctx, at, broadcast(ctx, REQ_HABIT_SNOOZE, ACTION_HABIT_SNOOZE, r.json))
+            return null
+        }
+        habitSnoozeShown(ctx)
+        return r.takeIf { now - at <= 60L * 60L * 1000L }
+    }
+
+    private fun snoozePrefs(ctx: Context) = ctx.getSharedPreferences("habit_snooze", Context.MODE_PRIVATE)
+
+    /** Blocks whose start went by too long ago to ring, found while the app was closed. */
+    fun showCarryover(ctx: Context, count: Int) {
+        ensureChannels(ctx)
+        val n = builder(ctx, CHANNEL_GUARD)
+            .setSmallIcon(android.R.drawable.ic_lock_idle_alarm)
+            .setContentTitle(if (count == 1) "1 earlier block moved to carryover" else "$count earlier blocks moved to carryover")
+            .setAutoCancel(true)
+            .setContentIntent(mainIntent(ctx, REQ_SHOW_MAIN))
+            .build()
+        val nm = ctx.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+        runCatching { nm.notify(NOTIF_ID_GUARD, n) }
     }
 
     /** Shows one reminder: a full-screen notification (over the lock screen) and the reminder screen. */
@@ -140,6 +178,8 @@ object ExactAlarmScheduler {
             if (LucentCore.settings.fullscreen) b.setFullScreenIntent(pi, true)
             val nm = ctx.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
             runCatching { nm.notify(NOTIF_ID_ALARM, b.build()) }
+            // Android may not let the screen open over another app, so the chime plays from here too
+            PadAudioPlayer.play(r.pad)
             // Opens directly when the app may start activities (app in front, or the screen is off)
             runCatching { ctx.startActivity(activity) }
         } finally {

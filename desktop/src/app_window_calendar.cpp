@@ -30,6 +30,24 @@ constexpr D2D1_COLOR_F kGridLine  = rgba(186, 224, 255, 0.075f);
 constexpr D2D1_COLOR_F kEventBase = rgba(14, 27, 48, 1.0f);
 constexpr int kWeekOrder[7] = {1, 2, 3, 4, 5, 6, 0}; // Monday first
 
+constexpr const wchar_t* kHourLabels[24] = {
+    L"00:00", L"01:00", L"02:00", L"03:00", L"04:00", L"05:00",
+    L"06:00", L"07:00", L"08:00", L"09:00", L"10:00", L"11:00",
+    L"12:00", L"13:00", L"14:00", L"15:00", L"16:00", L"17:00",
+    L"18:00", L"19:00", L"20:00", L"21:00", L"22:00", L"23:00"
+};
+constexpr const wchar_t* kDayNums[32] = {
+    L"0", L"1", L"2", L"3", L"4", L"5", L"6", L"7", L"8", L"9",
+    L"10", L"11", L"12", L"13", L"14", L"15", L"16", L"17", L"18", L"19",
+    L"20", L"21", L"22", L"23", L"24", L"25", L"26", L"27", L"28", L"29",
+    L"30", L"31"
+};
+constexpr const wchar_t* kWdLabels[3][7] = {
+    {L"Sun", L"Mon", L"Tue", L"Wed", L"Thu", L"Fri", L"Sat"},
+    {L"Sunday", L"Monday", L"Tuesday", L"Wednesday", L"Thursday", L"Friday", L"Saturday"},
+    {L"Su", L"Mo", L"Tu", L"We", L"Th", L"Fr", L"Sa"}
+};
+
 std::wstring W(const std::string& s) { return PlatformWin::to_wide(s); }
 
 // An opaque event fill: `p` of the bucket colour over the grid's base, like CSS color-mix.
@@ -128,36 +146,29 @@ int local_minute_now(int64_t now_s) noexcept {
 // Text measuring (layouts are made only where text must wrap or be measured)
 // ----------------------------------------------------------------------------
 
-float AppWindow::measure_text_w(const std::wstring& s, IDWriteTextFormat* fmt) {
-    Microsoft::WRL::ComPtr<IDWriteTextLayout> lay;
-    if (FAILED(dwrite_->CreateTextLayout(s.c_str(), static_cast<UINT32>(s.size()), fmt, 4000.0f, 200.0f, lay.GetAddressOf()))) {
-        return static_cast<float>(s.size()) * 7.5f;
+float AppWindow::measure_text_w(std::wstring_view s, IDWriteTextFormat* fmt) {
+    if (s.empty()) return 0.0f;
+    if (const auto* entry = text_cache_.lookup_or_create(dwrite_.Get(), fmt, s, 4000.0f, 200.0f, dpi_)) {
+        return entry->width_inc_ws;
     }
-    DWRITE_TEXT_METRICS m{};
-    lay->GetMetrics(&m);
-    return m.widthIncludingTrailingWhitespace;
+    return static_cast<float>(s.size()) * 7.5f;
 }
 
-float AppWindow::measure_text_wrapped(const std::wstring& s, float w, IDWriteTextFormat* fmt) {
-    Microsoft::WRL::ComPtr<IDWriteTextLayout> lay;
-    if (FAILED(dwrite_->CreateTextLayout(s.c_str(), static_cast<UINT32>(s.size()), fmt, std::max(1.0f, w), 4000.0f, lay.GetAddressOf()))) {
-        return 18.0f;
+float AppWindow::measure_text_wrapped(std::wstring_view s, float w, IDWriteTextFormat* fmt) {
+    if (s.empty()) return 0.0f;
+    if (const auto* entry = text_cache_.lookup_or_create(dwrite_.Get(), fmt, s, std::max(1.0f, w), 4000.0f, dpi_)) {
+        return std::ceil(entry->height);
     }
-    DWRITE_TEXT_METRICS m{};
-    lay->GetMetrics(&m);
-    return std::ceil(m.height);
+    return 18.0f;
 }
 
-float AppWindow::draw_text_wrapped(const std::wstring& s, float x, float y, float w, IDWriteTextFormat* fmt, D2D1_COLOR_F col) {
-    Microsoft::WRL::ComPtr<IDWriteTextLayout> lay;
-    if (FAILED(dwrite_->CreateTextLayout(s.c_str(), static_cast<UINT32>(s.size()), fmt, std::max(1.0f, w), 4000.0f, lay.GetAddressOf()))) {
-        return 0.0f;
-    }
-    DWRITE_TEXT_METRICS m{};
-    lay->GetMetrics(&m);
+float AppWindow::draw_text_wrapped(std::wstring_view s, float x, float y, float w, IDWriteTextFormat* fmt, D2D1_COLOR_F col) {
+    if (s.empty()) return 0.0f;
+    const auto* entry = text_cache_.lookup_or_create(dwrite_.Get(), fmt, s, std::max(1.0f, w), 4000.0f, dpi_);
+    if (!entry) return 0.0f;
     brush_->SetColor(col);
-    dc_->DrawTextLayout(D2D1::Point2F(x, y), lay.Get(), brush_.Get());
-    return std::ceil(m.height);
+    TextRunCache::draw_entry(dc_.Get(), *entry, x, y, brush_.Get(), dpi_);
+    return std::ceil(entry->height);
 }
 
 // ----------------------------------------------------------------------------
@@ -193,7 +204,13 @@ void AppWindow::cal_ensure_items(int64_t first, int n, int64_t now_s) {
                 const std::string logical = sched_.day_bucket(o.start_epoch_s);
                 it.done = (!repeating && t.completed) || t.last_completed_day == logical ||
                           done_keys.count(t.id + "|" + logical) > 0;
-                cal_items_[static_cast<size_t>(i)].push_back(it);
+                it.title_w = W(t.title);
+                if (it.done) it.title_w += L" ✓";
+                it.span_w = W(span_text(o.start_min, o.duration_min));
+                wchar_t sbuf[8]{};
+                std::swprintf(sbuf, 8, L"%02d:%02d", o.start_min / 60, o.start_min % 60);
+                it.start_w = sbuf;
+                cal_items_[static_cast<size_t>(i)].push_back(std::move(it));
             }
         }
     }
@@ -258,7 +275,8 @@ void AppWindow::cal_set_view(int view) {
 
 void AppWindow::cal_go_today() {
     cal_anchor_ = kNoDay;
-    cal_scroll_key_.clear();
+    cal_scroll_view_ = -1;
+    cal_scroll_first_ = kNoDay;
     cal_clear_selection();
     cal_close_popovers();
 }
@@ -461,11 +479,14 @@ float AppWindow::draw_page_schedule(D2D1_RECT_F view, float y) {
 
     const float bottom = std::max(y + 160.0f, view.bottom);
     const D2D1_RECT_F card = D2D1::RectF(view.left, y, docked ? (view.right - kPanelW - kSectionSpacing) : view.right, bottom);
-    draw_glass_card(card, 12.0f);
     cal_event_hits_.clear();
     cal_col_hits_.clear();
-    if (cal_view_ == 2) draw_cal_month(card, first, today, now_s);
-    else draw_cal_grid(card, first, n, today, now_s);
+    if (cal_view_ == 2) {
+        draw_cal_month(card, first, today, now_s);
+    } else {
+        draw_glass_card(card, 12.0f);
+        draw_cal_grid(card, first, n, today, now_s);
+    }
 
     // Empty range: say so over the grid (a month counts only its own days)
     bool any = false;
@@ -511,11 +532,15 @@ float AppWindow::draw_cal_toolbar(D2D1_RECT_F view, float y, bool docked) {
     draw_button(D2D1::RectF(x, y, x + kButtonH, y + kButtonH), L"›", "cal_next", 0, [this]() { cal_step(1); });
     x += kButtonH + kMediumSpacing;
 
-    const std::wstring label = cal_range_label();
-    if (label != cal_range_label_cache_) {
-        cal_range_label_cache_ = label;
-        cal_range_label_w_ = measure_text_w(label, fmt_h2_.Get());
+    const int64_t today = local_day_of(now_epoch());
+    if (cal_range_view_ != cal_view_ || cal_range_anchor_ != cal_anchor_ || cal_range_today_ != today) {
+        cal_range_view_ = cal_view_;
+        cal_range_anchor_ = cal_anchor_;
+        cal_range_today_ = today;
+        cal_range_label_cache_ = cal_range_label();
+        cal_range_label_w_ = measure_text_w(cal_range_label_cache_, fmt_h2_.Get());
     }
+    const std::wstring& label = cal_range_label_cache_;
     const float right_w = 68.0f * 3.0f + 6.0f * 2.0f + (docked ? 0.0f : 8.0f + 88.0f);
     const float title_w = std::min(cal_range_label_w_ + 40.0f, view.right - x);
     const bool wrap = x + title_w + kSectionSpacing + right_w > view.right;
@@ -587,9 +612,7 @@ void AppWindow::draw_cal_event(D2D1_RECT_F r, const CalItem& it, int64_t today, 
     const bool short_block = h < 33.0f;
     const float tx = r.left + 7.0f, txr = r.right - 5.0f;
     const float ty = r.top + (short_block ? 0.0f : 1.0f);
-    std::wstring title = W(t.title);
-    if (it.done) title += L" ✓";
-    draw_text(title, D2D1::RectF(tx, ty, txr, ty + std::min(16.0f, h)), fmt_mono_.Get(), past ? kTextMuted : kTextPrimary);
+    draw_text(it.title_w, D2D1::RectF(tx, ty, txr, ty + std::min(16.0f, h)), fmt_mono_.Get(), past ? kTextMuted : kTextPrimary);
     if (short_block) return;
 
     float mx = tx;
@@ -597,26 +620,23 @@ void AppWindow::draw_cal_event(D2D1_RECT_F r, const CalItem& it, int64_t today, 
         draw_text(L"Active", D2D1::RectF(mx, ty + 16.0f, txr, ty + 32.0f), fmt_mono_.Get(), kAccentCyan);
         mx += 44.0f;
     }
-    // Meta facts as columns with a fixed gap (day view has room for more than the time)
-    std::vector<std::wstring> meta;
-    if (!drag_label.empty()) {
-        meta.push_back(drag_label);
-    } else {
-        meta.push_back(W(span_text(it.o.start_min, it.o.duration_min)));
-        if (cal_view_ == 0) {
-            meta.push_back(W(bucket_label(t.bucket)));
-            meta.push_back(W(strictness_label(t.strictness)));
-            if (task_is_repeating(t)) {
-                if (!it.o.moved) meta.push_back(W(repeat_rule_label(t.repeat, task_first_day(t), today)));
-                else if (it.o.series_day == it.o.day) meta.push_back(L"Changed on this day only");
-                else meta.push_back(W("Moved from " + short_date(it.o.series_day, today)));
-            }
-        }
-    }
     const D2D1_COLOR_F meta_col = past ? kTextMuted : kTextSecondary;
-    if (meta.size() == 1) {
-        draw_text(meta.front(), D2D1::RectF(mx, ty + 16.0f, txr, ty + 32.0f), fmt_small_.Get(), meta_col);
+    if (!drag_label.empty()) {
+        draw_text(drag_label, D2D1::RectF(mx, ty + 16.0f, txr, ty + 32.0f), fmt_small_.Get(), meta_col);
+    } else if (cal_view_ != 0) {
+        draw_text(it.span_w, D2D1::RectF(mx, ty + 16.0f, txr, ty + 32.0f), fmt_small_.Get(), meta_col);
     } else {
+        // Meta facts as columns with a fixed gap (day view has room for more than the time)
+        std::vector<std::wstring> meta;
+        meta.reserve(4);
+        meta.push_back(it.span_w);
+        meta.push_back(W(bucket_label(t.bucket)));
+        meta.push_back(W(strictness_label(t.strictness)));
+        if (task_is_repeating(t)) {
+            if (!it.o.moved) meta.push_back(W(repeat_rule_label(t.repeat, task_first_day(t), today)));
+            else if (it.o.series_day == it.o.day) meta.push_back(L"Changed on this day only");
+            else meta.push_back(W("Moved from " + short_date(it.o.series_day, today)));
+        }
         for (const auto& part : meta) {
             if (mx >= txr) break;
             const float pw = std::ceil(measure_text_w(part, fmt_small_.Get()));
@@ -648,9 +668,8 @@ void AppWindow::draw_cal_grid(D2D1_RECT_F card, int64_t first, int n, int64_t to
         cal_num_w_[0] = measure_text_w(L"8", fmt_h2_.Get());
         cal_num_w_[1] = measure_text_w(L"28", fmt_h2_.Get());
     }
-    const auto wd_label = [](int set, int wdi) {
-        const std::string s = set == 1 ? weekday_name(wdi) : weekday_short(wdi);
-        return W(set == 2 ? s.substr(0, 2) : s);
+    const auto wd_label = [](int set, int wdi) -> std::wstring_view {
+        return kWdLabels[set][wdi % 7];
     };
     const auto wd_width = [&](int set, int wdi) {
         float& w = cal_wd_w_[set][wdi];
@@ -678,7 +697,7 @@ void AppWindow::draw_cal_grid(D2D1_RECT_F card, int64_t first, int n, int64_t to
         civil_from_days(d, yy, mm, dd);
         const bool is_today = (d == today);
         const int wdi = weekday_of(d);
-        const std::wstring wd = wd_label(name_set, wdi);
+        const std::wstring_view wd = wd_label(name_set, wdi);
         const float wd_w = wd_width(name_set, wdi);
         const float num_w = cal_num_w_[dd >= 10 ? 1 : 0];
         const float num_box = is_today ? num_w + 16.0f : num_w;
@@ -689,7 +708,7 @@ void AppWindow::draw_cal_grid(D2D1_RECT_F card, int64_t first, int n, int64_t to
             draw_text(wd, D2D1::RectF(x, ty, x + wd_w + 2.0f, tb), fmt_small_.Get(), is_today ? kAccentCyan : kTextMuted);
             x += wd_w + 5.0f;
         }
-        const std::wstring num = std::to_wstring(dd);
+        const std::wstring_view num = (dd >= 0 && dd <= 31) ? std::wstring_view(kDayNums[dd]) : std::wstring_view(L"1");
         if (is_today) {
             const float cy = std::floor((ty + tb) * 0.5f);
             const D2D1_RECT_F pr = D2D1::RectF(x, cy - 11.0f, x + num_box, cy + 11.0f);
@@ -707,9 +726,9 @@ void AppWindow::draw_cal_grid(D2D1_RECT_F card, int64_t first, int n, int64_t to
     const float max_scroll = std::max(0.0f, cal_content_h_ - cal_viewport_h_);
 
     // A new range opens at its first block (30 min before), else at 08:00
-    const std::string key = std::to_string(cal_view_) + ":" + std::to_string(first);
-    if (key != cal_scroll_key_) {
-        cal_scroll_key_ = key;
+    if (cal_view_ != cal_scroll_view_ || first != cal_scroll_first_) {
+        cal_scroll_view_ = cal_view_;
+        cal_scroll_first_ = first;
         int m = 8 * 60;
         bool found = false;
         for (const auto& day : cal_items_) {
@@ -754,7 +773,7 @@ void AppWindow::draw_cal_grid(D2D1_RECT_F card, int64_t first, int n, int64_t to
         if (any_today && std::abs(h * 60 - nm) < 14) continue; // the clock label takes this place
         const float ly = top + static_cast<float>(h) * H;
         if (ly - 8.0f < vis_top || ly + 8.0f > vis_bot) continue; // only whole labels
-        draw_text(W(hhmm_of(h * 60)), D2D1::RectF(card.left, ly - 8.0f, cols_l - 8.0f, ly + 8.0f), fmt_small_right_.Get(), kTextMuted);
+        draw_text(kHourLabels[h], D2D1::RectF(card.left, ly - 8.0f, cols_l - 8.0f, ly + 8.0f), fmt_small_right_.Get(), kTextMuted);
     }
 
     const auto event_rect = [&](const CalItem& it, float cl, float cr) {
@@ -783,8 +802,23 @@ void AppWindow::draw_cal_grid(D2D1_RECT_F card, int64_t first, int n, int64_t to
                it.o.day == cal_drag_.o.day;
     };
 
+    // Two-pass batching for lane-0 events (all fills/borders together, then all text together)
+    // eliminates D2D geometry<->glyph shader switches while preserving exact Z-order for overlapping lanes!
+    struct VisEvent {
+        D2D1_RECT_F r{};
+        int day_idx = 0;
+        int item_idx = 0;
+        bool active = false;
+        bool past = false;
+        bool hover = false;
+    };
+    std::vector<VisEvent> lane0;
+    std::vector<VisEvent> upper;
+    lane0.reserve(32);
     int sel_day = -1, sel_item = -1;
     D2D1_RECT_F sel_rect{};
+    const auto& sess = sched_.session();
+    const bool mouse_in_body = cal_drag_.mode == CalDragMode::None && pt_in_rect(mouse_x_, mouse_y_, cal_body_clip_);
     for (int i = 0; i < n; ++i) {
         const float cl = cols_l + col_w * static_cast<float>(i);
         const float cr = cl + col_w;
@@ -798,9 +832,77 @@ void AppWindow::draw_cal_grid(D2D1_RECT_F card, int64_t first, int n, int64_t to
             const bool selected = cal_has_sel_ && tasks_[it.task].id == cal_sel_.task_id && it.o.series_day == cal_sel_.series_day &&
                                   it.o.day == cal_sel_.day;
             if (selected) { sel_day = i; sel_item = static_cast<int>(k); sel_rect = r; continue; } // drawn last, on top
-            draw_cal_event(r, it, today, now_s, false, false, {});
+            const TaskBlock& t = tasks_[it.task];
+            const bool active = sess.active && sess.task_id == t.id && it.o.day == today;
+            const bool past = !active && (it.o.start_epoch_s + static_cast<int64_t>(it.o.duration_min) * 60) < now_s;
+            const bool hover = mouse_in_body && pt_in_rect(mouse_x_, mouse_y_, r);
+            VisEvent ve{r, i, static_cast<int>(k), active, past, hover};
+            if (it.lane == 0) lane0.push_back(ve);
+            else upper.push_back(ve);
             cal_event_hits_.push_back(CalEventHit{clipped(r), r, i, static_cast<int>(k)});
         }
+    }
+    // Pass 1a: all lane-0 event fills consecutively
+    constexpr float kEvRad = 6.0f;
+    for (const auto& ve : lane0) {
+        const CalItem& it = cal_items_[static_cast<size_t>(ve.day_idx)][static_cast<size_t>(ve.item_idx)];
+        const D2D1_COLOR_F c = bucket_color(tasks_[it.task].bucket);
+        float p = ve.past ? 0.08f : 0.18f;
+        if (ve.active) p = 0.32f;
+        else if (ve.hover) p += 0.08f;
+        brush_->SetColor(mix_over_base(c, p));
+        dc_->FillRoundedRectangle(D2D1::RoundedRect(ve.r, kEvRad, kEvRad), brush_.Get());
+    }
+    // Pass 1b: all lane-0 event borders consecutively
+    for (const auto& ve : lane0) {
+        const CalItem& it = cal_items_[static_cast<size_t>(ve.day_idx)][static_cast<size_t>(ve.item_idx)];
+        const D2D1_COLOR_F c = bucket_color(tasks_[it.task].bucket);
+        brush_->SetColor(ve.active ? kFocusRing : with_alpha(c, ve.past ? 0.24f : 0.5f));
+        dc_->DrawRoundedRectangle(inset_rrect(ve.r, kEvRad, 1.0f), brush_.Get(), 1.0f);
+    }
+    // Pass 2: all lane-0 event text consecutively
+    for (const auto& ve : lane0) {
+        const CalItem& it = cal_items_[static_cast<size_t>(ve.day_idx)][static_cast<size_t>(ve.item_idx)];
+        const TaskBlock& t = tasks_[it.task];
+        const float h = ve.r.bottom - ve.r.top;
+        const bool short_block = h < 33.0f;
+        const float tx = ve.r.left + 7.0f, txr = ve.r.right - 5.0f;
+        const float ty = ve.r.top + (short_block ? 0.0f : 1.0f);
+        draw_text(it.title_w, D2D1::RectF(tx, ty, txr, ty + std::min(16.0f, h)), fmt_mono_.Get(), ve.past ? kTextMuted : kTextPrimary);
+        if (short_block) continue;
+        float mx = tx;
+        if (ve.active) {
+            draw_text(L"Active", D2D1::RectF(mx, ty + 16.0f, txr, ty + 32.0f), fmt_mono_.Get(), kAccentCyan);
+            mx += 44.0f;
+        }
+        const D2D1_COLOR_F meta_col = ve.past ? kTextMuted : kTextSecondary;
+        if (cal_view_ != 0) {
+            draw_text(it.span_w, D2D1::RectF(mx, ty + 16.0f, txr, ty + 32.0f), fmt_small_.Get(), meta_col);
+        } else {
+            std::vector<std::wstring> meta;
+            meta.reserve(4);
+            meta.push_back(it.span_w);
+            meta.push_back(W(bucket_label(t.bucket)));
+            meta.push_back(W(strictness_label(t.strictness)));
+            if (task_is_repeating(t)) {
+                if (!it.o.moved) meta.push_back(W(repeat_rule_label(t.repeat, task_first_day(t), today)));
+                else if (it.o.series_day == it.o.day) meta.push_back(L"Changed on this day only");
+                else meta.push_back(W("Moved from " + short_date(it.o.series_day, today)));
+            }
+            for (const auto& part : meta) {
+                if (mx >= txr) break;
+                const float pw = std::ceil(measure_text_w(part, fmt_small_.Get()));
+                draw_text(part, D2D1::RectF(mx, ty + 16.0f, std::min(txr, mx + pw), ty + 32.0f), fmt_small_.Get(), meta_col);
+                mx += pw + 18.0f;
+            }
+            if (!t.tiny_action.empty() && h >= 58.0f) {
+                draw_text(W("First step: " + t.tiny_action), D2D1::RectF(tx, ty + 32.0f, txr, ty + 48.0f), fmt_small_.Get(), kTextMuted);
+            }
+        }
+    }
+    // Pass 3: overlapping upper-lane events (exact Z-order on top of lane 0)
+    for (const auto& ve : upper) {
+        draw_cal_event(ve.r, cal_items_[static_cast<size_t>(ve.day_idx)][static_cast<size_t>(ve.item_idx)], today, now_s, false, false, {});
     }
     if (sel_day >= 0) {
         draw_cal_event(sel_rect, cal_items_[static_cast<size_t>(sel_day)][static_cast<size_t>(sel_item)], today, now_s, true, false, {});
@@ -816,7 +918,9 @@ void AppWindow::draw_cal_grid(D2D1_RECT_F card, int64_t first, int n, int64_t to
         dc_->FillEllipse(D2D1::Ellipse(D2D1::Point2F(cl, ly), 5.0f, 5.0f), brush_.Get());
         brush_->SetColor(rgba(15, 28, 50, 1.0f));
         dc_->FillRectangle(D2D1::RectF(card.left + 4.0f, ly - 9.0f, cols_l - 4.0f, ly + 9.0f), brush_.Get());
-        draw_text(W(hhmm_of(nm)), D2D1::RectF(card.left, ly - 9.0f, cols_l - 8.0f, ly + 9.0f), fmt_small_right_.Get(), kAccentCyan);
+        wchar_t nm_buf[8]{};
+        std::swprintf(nm_buf, 8, L"%02d:%02d", nm / 60, nm % 60);
+        draw_text(nm_buf, D2D1::RectF(card.left, ly - 9.0f, cols_l - 8.0f, ly + 9.0f), fmt_small_right_.Get(), kAccentCyan);
     }
 
     // A block being added: dashed, with its span
@@ -888,15 +992,118 @@ void AppWindow::draw_cal_month(D2D1_RECT_F card, int64_t first, int64_t today, i
     cal_content_h_ = 0.0f;
     cal_viewport_h_ = 0.0f;
 
+    bool any_cell_hover = false;
+    if (!hover_anim_.empty()) {
+        char id[24]{};
+        for (int i = 0; i < 42; ++i) {
+            std::snprintf(id, sizeof(id), "mc_%d", i);
+            if (hover_amount(hash_cstr(id)) > 0.01f) { any_cell_hover = true; break; }
+        }
+    }
+
+    if (!any_cell_hover && page_anim_ >= 0.999f && backdrop_bmp_) {
+        CalMonthKey cur{};
+        cur.valid = true;
+        cur.w_px = swap_w_;
+        cur.h_px = swap_h_;
+        cur.left = card.left;
+        cur.top = card.top;
+        cur.right = card.right;
+        cur.bottom = card.bottom;
+        cur.data_gen = data_gen_;
+        cur.first = first;
+        cur.today = today;
+        cur.anchor = cal_anchor_;
+        cur.clock_min = now_s / 60;
+        cur.dpi = dpi_;
+        cur.off_duty = settings_.off_duty;
+
+        if (cal_month_bmp_ && cal_month_key_.valid && cur == cal_month_key_) {
+            dc_->SetPrimitiveBlend(D2D1_PRIMITIVE_BLEND_COPY);
+            dc_->DrawBitmap(cal_month_bmp_.Get(), cal_month_bmp_dip_, 1.0f, D2D1_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR);
+            dc_->SetPrimitiveBlend(D2D1_PRIMITIVE_BLEND_SOURCE_OVER);
+
+            constexpr float gap = 4.0f;
+            const float gl = card.left + 8.0f, gr = card.right - 8.0f;
+            const float cw = (gr - gl - gap * 6.0f) / 7.0f;
+            const float gt = card.top + 34.0f, gb = card.bottom - 8.0f;
+            const float ch = (gb - gt - gap * 5.0f) / 6.0f;
+            char id[24]{};
+            for (int i = 0; i < 42; ++i) {
+                const int64_t d = first + i;
+                const float x = gl + (cw + gap) * static_cast<float>(i % 7);
+                const float y = gt + (ch + gap) * static_cast<float>(i / 7);
+                const D2D1_RECT_F cell = D2D1::RectF(std::floor(x), std::floor(y), std::floor(x + cw), std::floor(y + ch));
+                std::snprintf(id, sizeof(id), "mc_%d", i);
+                const D2D1_RECT_F hit = clip_hit_rect(cell);
+                if (hit.right > hit.left) {
+                    buttons_.push_back(HitButton{hit, hash_cstr(id), [this, d]() { cal_anchor_ = d; cal_set_view(0); }, true});
+                }
+            }
+            return;
+        }
+        cal_month_pending_bake_ = true;
+        cal_month_pending_key_ = cur;
+        cal_month_pending_card_ = card;
+        cal_month_pending_now_s_ = now_s;
+    }
+
+    draw_glass_card(card, 12.0f);
+    draw_cal_month_direct(card, first, today, now_s, /*register_hits=*/true);
+}
+
+void AppWindow::bake_cal_month_cache() {
+    cal_month_pending_bake_ = false;
+    if (!dc_ || !backdrop_bmp_ || !target_bmp_ || swap_w_ == 0 || swap_h_ == 0) return;
+
+    const D2D1_RECT_F card = cal_month_pending_card_;
+    const float scale = dpi_ / 96.0f;
+    const float inv_scale = 96.0f / dpi_;
+    const int32_t px0 = std::clamp(static_cast<int32_t>(std::floor(card.left * scale)), 0, static_cast<int32_t>(swap_w_));
+    const int32_t py0 = std::clamp(static_cast<int32_t>(std::floor(card.top * scale)), 0, static_cast<int32_t>(swap_h_));
+    const int32_t px1 = std::clamp(static_cast<int32_t>(std::ceil(card.right * scale)), px0, static_cast<int32_t>(swap_w_));
+    const int32_t py1 = std::clamp(static_cast<int32_t>(std::ceil(card.bottom * scale)), py0, static_cast<int32_t>(swap_h_));
+    const UINT32 bw = static_cast<UINT32>(std::max<int32_t>(0, px1 - px0));
+    const UINT32 bh = static_cast<UINT32>(std::max<int32_t>(0, py1 - py0));
+    if (bw == 0 || bh == 0) return;
+
+    if (!cal_month_bmp_ || cal_month_bmp_->GetPixelSize().width != bw || cal_month_bmp_->GetPixelSize().height != bh) {
+        cal_month_bmp_.Reset();
+        const D2D1_BITMAP_PROPERTIES1 props = D2D1::BitmapProperties1(
+            D2D1_BITMAP_OPTIONS_TARGET,
+            D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_IGNORE),
+            dpi_, dpi_);
+        if (FAILED(dc_->CreateBitmap(D2D1::SizeU(bw, bh), nullptr, 0, &props, cal_month_bmp_.GetAddressOf()))) return;
+    }
+
+    const D2D1_POINT_2U dst_pt{0, 0};
+    const D2D1_RECT_U src_rc{static_cast<UINT32>(px0), static_cast<UINT32>(py0), static_cast<UINT32>(px1), static_cast<UINT32>(py1)};
+    if (FAILED(cal_month_bmp_->CopyFromBitmap(&dst_pt, backdrop_bmp_.Get(), &src_rc))) return;
+
+    const float ox_dip = static_cast<float>(px0) * inv_scale;
+    const float oy_dip = static_cast<float>(py0) * inv_scale;
+    dc_->SetTarget(cal_month_bmp_.Get());
+    dc_->BeginDraw();
+    dc_->SetTransform(D2D1::Matrix3x2F::Translation(-ox_dip, -oy_dip));
+    draw_glass_card(card, 12.0f);
+    draw_cal_month_direct(card, cal_month_pending_key_.first, cal_month_pending_key_.today, cal_month_pending_now_s_, /*register_hits=*/false);
+    dc_->SetTransform(D2D1::Matrix3x2F::Identity());
+    const HRESULT hr = dc_->EndDraw();
+    dc_->SetTarget(target_bmp_.Get());
+    if (SUCCEEDED(hr)) {
+        cal_month_key_ = cal_month_pending_key_;
+        cal_month_bmp_dip_ = D2D1::RectF(ox_dip, oy_dip, static_cast<float>(px1) * inv_scale, static_cast<float>(py1) * inv_scale);
+    } else {
+        cal_month_key_.valid = false;
+    }
+}
+
+void AppWindow::draw_cal_month_direct(D2D1_RECT_F card, int64_t first, int64_t today, int64_t now_s, bool register_hits) {
     int ay = 0, am = 0, ad = 0;
     civil_from_days(cal_anchor_ == kNoDay ? today : cal_anchor_, ay, am, ad);
     constexpr float gap = 4.0f;
     const float gl = card.left + 8.0f, gr = card.right - 8.0f;
     const float cw = (gr - gl - gap * 6.0f) / 7.0f;
-    for (int c = 0; c < 7; ++c) {
-        const float x = gl + (cw + gap) * static_cast<float>(c);
-        draw_text(W(weekday_short(kWeekOrder[c])), D2D1::RectF(x, card.top + 8.0f, x + cw, card.top + 30.0f), fmt_small_mid_.Get(), kTextMuted);
-    }
     const float gt = card.top + 34.0f, gb = card.bottom - 8.0f;
     const float ch = (gb - gt - gap * 5.0f) / 6.0f;
     // Lines that fit under the day number. When a day has more, the last line says how many,
@@ -905,7 +1112,17 @@ void AppWindow::draw_cal_month(D2D1_RECT_F card, int64_t first, int64_t today, i
     const int max_items = std::max(1, static_cast<int>(std::floor((ch - 22.0f) / kLineH)));
     const bool show_time = cw >= 120.0f;
 
+    struct MonthCellMeta {
+        D2D1_RECT_F cell{};
+        int dd = 1;
+        bool is_today = false;
+        float fa = 1.0f;
+        float hv = 0.0f;
+    };
+    MonthCellMeta cells[42]{};
     char id[24]{};
+
+    // Pass 1a: ALL 42 cell fills consecutively (single D2D FillRoundedRectangle batch)
     for (int i = 0; i < 42; ++i) {
         const int64_t d = first + i;
         const float x = gl + (cw + gap) * static_cast<float>(i % 7);
@@ -917,16 +1134,57 @@ void AppWindow::draw_cal_month(D2D1_RECT_F card, int64_t first, int64_t today, i
         const bool is_today = (d == today);
         const float fa = in_month ? 1.0f : 0.42f;
         std::snprintf(id, sizeof(id), "mc_%d", i);
-        const uint64_t hk = hash_id(id, std::strlen(id));
-        const auto hv_it = hover_anim_.find(hk);
-        const float hv = (hv_it != hover_anim_.end()) ? hv_it->second : 0.0f;
+        const uint64_t hk = hash_cstr(id);
+        const float hv = hover_amount(hk);
+        cells[i] = MonthCellMeta{cell, dd, is_today, fa, hv};
 
         brush_->SetColor(faded(lerp_col(rgba(5, 12, 24, 0.34f), rgba(5, 12, 24, 0.50f), hv), fa));
         dc_->FillRoundedRectangle(D2D1::RoundedRect(cell, 8.0f, 8.0f), brush_.Get());
-        brush_->SetColor(is_today ? rgba(92, 212, 255, 0.55f) : faded(lerp_col(rgba(138, 192, 246, 0.12f), rgba(138, 192, 246, 0.34f), hv), fa));
-        dc_->DrawRoundedRectangle(inset_rrect(cell, 8.0f, 1.0f), brush_.Get(), 1.0f);
-        draw_text(std::to_wstring(dd), D2D1::RectF(cell.left + 6.0f, cell.top + 2.0f, cell.right - 6.0f, cell.top + 19.0f),
-                  fmt_mono_.Get(), is_today ? kAccentCyan : faded(kTextSecondary, fa));
+
+        if (register_hits) {
+            const D2D1_RECT_F hit = clip_hit_rect(cell);
+            if (hit.right > hit.left) {
+                buttons_.push_back(HitButton{hit, hk, [this, d]() { cal_anchor_ = d; cal_set_view(0); }, true});
+            }
+        }
+    }
+    // Pass 1b: ALL 42 cell borders consecutively
+    for (int i = 0; i < 42; ++i) {
+        const auto& cm = cells[i];
+        brush_->SetColor(cm.is_today ? rgba(92, 212, 255, 0.55f)
+                                     : faded(lerp_col(rgba(138, 192, 246, 0.12f), rgba(138, 192, 246, 0.34f), cm.hv), cm.fa));
+        dc_->DrawRoundedRectangle(inset_rrect(cm.cell, 8.0f, 1.0f), brush_.Get(), 1.0f);
+    }
+    // Pass 1c: ALL item dots consecutively
+    for (int i = 0; i < 42; ++i) {
+        const auto& cm = cells[i];
+        const auto& items = cal_items_[static_cast<size_t>(i)];
+        const int total = static_cast<int>(items.size());
+        const bool one_line = (max_items == 1 && total > 1);
+        const int shown = one_line ? 1 : ((total > max_items) ? max_items - 1 : total);
+        float iy = cm.cell.top + 19.0f;
+        for (int k = 0; k < shown; ++k) {
+            const CalItem& it = items[static_cast<size_t>(k)];
+            const TaskBlock& t = tasks_[it.task];
+            const bool past = (it.o.start_epoch_s + static_cast<int64_t>(it.o.duration_min) * 60) < now_s;
+            const float ia = cm.fa * (past ? 0.55f : 1.0f);
+            brush_->SetColor(faded(bucket_color(t.bucket), ia));
+            dc_->FillEllipse(D2D1::Ellipse(D2D1::Point2F(cm.cell.left + 9.5f, iy + 8.0f), 3.5f, 3.5f), brush_.Get());
+            iy += kLineH;
+        }
+    }
+
+    // Pass 2: ALL weekday headers, day numbers, and item text consecutively (single glyph shader pass!)
+    for (int c = 0; c < 7; ++c) {
+        const float x = gl + (cw + gap) * static_cast<float>(c);
+        draw_text(kWdLabels[0][kWeekOrder[c]], D2D1::RectF(x, card.top + 8.0f, x + cw, card.top + 30.0f), fmt_small_mid_.Get(), kTextMuted);
+    }
+    for (int i = 0; i < 42; ++i) {
+        const auto& cm = cells[i];
+        const D2D1_RECT_F& cell = cm.cell;
+        const std::wstring_view num = (cm.dd >= 0 && cm.dd <= 31) ? std::wstring_view(kDayNums[cm.dd]) : std::wstring_view(L"1");
+        draw_text(num, D2D1::RectF(cell.left + 6.0f, cell.top + 2.0f, cell.right - 6.0f, cell.top + 19.0f),
+                  fmt_mono_.Get(), cm.is_today ? kAccentCyan : faded(kTextSecondary, cm.fa));
 
         const auto& items = cal_items_[static_cast<size_t>(i)];
         const int total = static_cast<int>(items.size());
@@ -935,33 +1193,28 @@ void AppWindow::draw_cal_month(D2D1_RECT_F card, int64_t first, int64_t today, i
         float iy = cell.top + 19.0f;
         for (int k = 0; k < shown; ++k) {
             const CalItem& it = items[static_cast<size_t>(k)];
-            const TaskBlock& t = tasks_[it.task];
             const bool past = (it.o.start_epoch_s + static_cast<int64_t>(it.o.duration_min) * 60) < now_s;
-            const float ia = fa * (past ? 0.55f : 1.0f);
-            brush_->SetColor(faded(bucket_color(t.bucket), ia));
-            dc_->FillEllipse(D2D1::Ellipse(D2D1::Point2F(cell.left + 9.5f, iy + 8.0f), 3.5f, 3.5f), brush_.Get());
+            const float ia = cm.fa * (past ? 0.55f : 1.0f);
             float tx = cell.left + 17.0f;
             if (show_time) {
-                draw_text(W(hhmm_of(it.o.start_min)), D2D1::RectF(tx, iy, tx + 34.0f, iy + kLineH), fmt_small_.Get(), faded(kTextMuted, ia));
+                draw_text(it.start_w, D2D1::RectF(tx, iy, tx + 34.0f, iy + kLineH), fmt_small_.Get(), faded(kTextMuted, ia));
                 tx += 35.0f;
             }
-            std::wstring title = W(t.title);
-            if (it.done) title += L" ✓";
             const float tr = one_line ? cell.right - 30.0f : cell.right - 5.0f;
-            draw_text(title, D2D1::RectF(tx, iy, tr, iy + kLineH), fmt_small_.Get(), faded(kTextSecondary, ia));
+            draw_text(it.title_w, D2D1::RectF(tx, iy, tr, iy + kLineH), fmt_small_.Get(), faded(kTextSecondary, ia));
             if (one_line) {
-                draw_text(L"+" + std::to_wstring(total - 1), D2D1::RectF(tr, iy, cell.right - 5.0f, iy + kLineH),
-                          fmt_small_right_.Get(), faded(kTextMuted, fa));
+                wchar_t pb[16]{};
+                std::swprintf(pb, 16, L"+%d", total - 1);
+                draw_text(pb, D2D1::RectF(tr, iy, cell.right - 5.0f, iy + kLineH),
+                          fmt_small_right_.Get(), faded(kTextMuted, cm.fa));
             }
             iy += kLineH;
         }
         if (!one_line && total > shown) {
-            draw_text(std::to_wstring(total - shown) + L" more", D2D1::RectF(cell.left + 6.0f, iy, cell.right - 5.0f, iy + kLineH),
-                      fmt_small_.Get(), faded(kTextMuted, fa));
-        }
-        const D2D1_RECT_F hit = clip_hit_rect(cell);
-        if (hit.right > hit.left) {
-            buttons_.push_back(HitButton{hit, hk, [this, d]() { cal_anchor_ = d; cal_set_view(0); }, true});
+            wchar_t mb[24]{};
+            std::swprintf(mb, 24, L"%d more", total - shown);
+            draw_text(mb, D2D1::RectF(cell.left + 6.0f, iy, cell.right - 5.0f, iy + kLineH),
+                      fmt_small_.Get(), faded(kTextMuted, cm.fa));
         }
     }
 }
@@ -1036,19 +1289,32 @@ void AppWindow::draw_cal_panel(D2D1_RECT_F r, bool overlay, int64_t first, int n
 }
 
 float AppWindow::draw_cal_planned_card(D2D1_RECT_F r, int64_t first, int n) {
-    int totals[3] = {0, 0, 0};
-    int ay = 0, am = 0, ad = 0;
-    civil_from_days(cal_anchor_ == kNoDay ? local_day_of(now_epoch()) : cal_anchor_, ay, am, ad);
-    for (int i = 0; i < n; ++i) {
-        if (cal_view_ == 2) {
-            int y = 0, m = 0, d = 0;
-            civil_from_days(first + i, y, m, d);
-            if (m != am || y != ay) continue;
+    const int64_t eff_anchor = (cal_anchor_ == kNoDay) ? local_day_of(now_epoch()) : cal_anchor_;
+    if (cal_planned_gen_ != data_gen_ || cal_planned_first_ != first || cal_planned_n_ != n ||
+        cal_planned_view_ != cal_view_ || cal_planned_anchor_ != eff_anchor) {
+        cal_planned_gen_ = data_gen_;
+        cal_planned_first_ = first;
+        cal_planned_n_ = n;
+        cal_planned_view_ = cal_view_;
+        cal_planned_anchor_ = eff_anchor;
+        cal_planned_totals_[0] = cal_planned_totals_[1] = cal_planned_totals_[2] = 0;
+        int ay = 0, am = 0, ad = 0;
+        civil_from_days(eff_anchor, ay, am, ad);
+        for (int i = 0; i < n; ++i) {
+            if (cal_view_ == 2) {
+                int y = 0, m = 0, d = 0;
+                civil_from_days(first + i, y, m, d);
+                if (m != am || y != ay) continue;
+            }
+            for (const auto& it : cal_items_[static_cast<size_t>(i)]) {
+                cal_planned_totals_[bucket_index(tasks_[it.task].bucket)] += it.o.duration_min;
+            }
         }
-        for (const auto& it : cal_items_[static_cast<size_t>(i)]) {
-            totals[bucket_index(tasks_[it.task].bucket)] += it.o.duration_min;
-        }
+        const int sum = cal_planned_totals_[0] + cal_planned_totals_[1] + cal_planned_totals_[2];
+        cal_planned_sum_w_ = W(dur_text(sum));
+        for (int b = 0; b < 3; ++b) cal_planned_w_[b] = W(dur_text(cal_planned_totals_[b]));
     }
+    const int* totals = cal_planned_totals_;
     const int sum = totals[0] + totals[1] + totals[2];
     const float h = sum > 0 ? (44.0f + 3.0f * 26.0f - 8.0f + 16.0f) : (44.0f + 18.0f + 16.0f);
     const D2D1_RECT_F c = D2D1::RectF(r.left, r.top, r.right, r.top + h);
@@ -1059,9 +1325,9 @@ float AppWindow::draw_cal_planned_card(D2D1_RECT_F r, int64_t first, int n) {
         draw_text(L"Nothing planned in this range.", D2D1::RectF(l, c.top + 44.0f, rr, c.top + 62.0f), fmt_small_.Get(), kTextMuted);
         return c.bottom;
     }
-    draw_text(W(dur_text(sum)), D2D1::RectF(rr - 100.0f, c.top + 12.0f, rr, c.top + 36.0f), fmt_mono_right_.Get(), kTextPrimary);
-    const wchar_t* names[3] = {L"Work", L"Hobby", L"Fun"};
-    const LifeBucket buckets[3] = {LifeBucket::Work, LifeBucket::Hobby, LifeBucket::Fun};
+    draw_text(cal_planned_sum_w_, D2D1::RectF(rr - 100.0f, c.top + 12.0f, rr, c.top + 36.0f), fmt_mono_right_.Get(), kTextPrimary);
+    static constexpr const wchar_t* names[3] = {L"Work", L"Hobby", L"Fun"};
+    static constexpr LifeBucket buckets[3] = {LifeBucket::Work, LifeBucket::Hobby, LifeBucket::Fun};
     float y = c.top + 44.0f;
     for (int b = 0; b < 3; ++b) {
         draw_text(names[b], D2D1::RectF(l, y, l + 50.0f, y + 18.0f), fmt_small_.Get(), kTextSecondary);
@@ -1073,7 +1339,7 @@ float AppWindow::draw_cal_planned_card(D2D1_RECT_F r, int64_t first, int n) {
             brush_->SetColor(bucket_color(buckets[b]));
             dc_->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(track.left, track.top, track.left + fw, track.bottom), 3.0f, 3.0f), brush_.Get());
         }
-        draw_text(W(dur_text(totals[b])), D2D1::RectF(rr - 72.0f, y, rr, y + 18.0f), fmt_mono_right_.Get(), kTextPrimary);
+        draw_text(cal_planned_w_[b], D2D1::RectF(rr - 72.0f, y, rr, y + 18.0f), fmt_mono_right_.Get(), kTextPrimary);
         y += 26.0f;
     }
     return c.bottom;
@@ -1113,8 +1379,7 @@ float AppWindow::draw_cal_habits_card(D2D1_RECT_F r) {
             db_.upsert_habit(copy);
             reload_cache();
         });
-        const auto hv_it = hover_anim_.find(hk);
-        const float hv = (hv_it != hover_anim_.end()) ? hv_it->second : 0.0f;
+        const float hv = hover_amount(hk);
         if (hv > 0.01f) {
             brush_->SetColor(rgba(214, 238, 255, 0.05f * hv));
             dc_->FillRoundedRectangle(D2D1::RoundedRect(row, kCornerRadius, kCornerRadius), brush_.Get());
@@ -1148,7 +1413,7 @@ float AppWindow::draw_cal_details_card(D2D1_RECT_F r, const CalItem& it, int64_t
     rows.push_back({L"Strictness", strict_word(t.strictness), Extra::None, 0.0f});
     if (!t.tiny_action.empty()) rows.push_back({L"First step", W(t.tiny_action), Extra::None, 0.0f});
     if (!t.launch_target.empty()) rows.push_back({L"Opens", W(t.launch_target), Extra::None, 0.0f});
-    if (!t.allowed_apps.empty() && t.strictness != Strictness::L1_Gentle) rows.push_back({L"Allowed apps", W(t.allowed_apps), Extra::None, 0.0f});
+    if (rule_match::has_rules(t.allowed) && t.strictness != Strictness::L1_Gentle) rows.push_back({L"Allowed apps", W(rule_match::rules_summary(t.allowed)), Extra::None, 0.0f});
     rows.push_back({L"Sound", W(std::string(timbre_label(t.pad.timbre)) + " pad" + (pad_tuned(t.pad) ? ", tuned" : "")), Extra::Sound, 0.0f});
 
     constexpr float kKeyW = 84.0f;
@@ -1348,9 +1613,8 @@ void AppWindow::draw_mini_month(float w, float h) {
         const float ry = cy + (cell_h + gap) * static_cast<float>(i / 7);
         const D2D1_RECT_F cell = D2D1::RectF(std::floor(cx + 1.0f), ry, std::floor(cx + cw - 1.0f), ry + cell_h);
         std::snprintf(id, sizeof(id), "mm_d%d", i);
-        const uint64_t hk = hash_id(id, std::strlen(id));
-        const auto hv_it = hover_anim_.find(hk);
-        const float hv = (hv_it != hover_anim_.end()) ? hv_it->second : 0.0f;
+        const uint64_t hk = hash_cstr(id);
+        const float hv = hover_amount(hk);
         if (d == mm_.selected) {
             brush_->SetColor(kSegActiveBg);
             dc_->FillRoundedRectangle(D2D1::RoundedRect(cell, 6.0f, 6.0f), brush_.Get());

@@ -1,0 +1,435 @@
+#include "app_window_internal.hpp"
+#include "lucent/text_util.hpp"
+
+#include <cstring>
+
+// The match-rules editor shared by the limit dialog, the block composer and the category dialog:
+// one row per kind of rule, each with a match field and an "except" field, plus the recent-apps
+// list that app fields offer while they are typed in.
+
+namespace lucent::win {
+
+using namespace lucent::ui::theme;
+using namespace lucent::win::detail;
+
+namespace {
+
+// Rule fields are consecutive in TextFieldId: match and except of each kind, in dialog order.
+constexpr int kFirstRuleField = static_cast<int>(TextFieldId::RuleExe);
+
+constexpr TextFieldId rule_field(int kind, bool exclude) noexcept {
+    return static_cast<TextFieldId>(kFirstRuleField + kind * 2 + (exclude ? 1 : 0));
+}
+
+struct RuleKindRow {
+    MatchKind kind;
+    const wchar_t* label;
+    const wchar_t* allowed_label; // in a block's whitelist
+    const wchar_t* menu_label;
+    const wchar_t* placeholder;
+    const char* remove_id;
+};
+constexpr RuleKindRow kRuleKinds[4] = {
+    {MatchKind::Exe, L"Windows apps", L"Allowed Windows apps", L"Windows Apps", L"WhatsApp.Root.exe, Discord.exe", "mr_x0"},
+    {MatchKind::Title, L"Window titles", L"Allowed window titles", L"Window Titles", L"Regex, such as WhatsApp", "mr_x1"},
+    {MatchKind::Url, L"Website URLs", L"Allowed website URLs", L"Website URLs", L"Regex, such as ^https://web\\.whatsapp\\.com/", "mr_x2"},
+    {MatchKind::Package, L"Android packages", L"Allowed Android packages", L"Android Packages", L"Regex, such as ^com\\.whatsapp$", "mr_x3"},
+};
+
+int kind_index(MatchKind k) noexcept {
+    for (int i = 0; i < 4; ++i) if (kRuleKinds[i].kind == k) return i;
+    return -1;
+}
+
+std::string MatchRules::* const kRuleMembers[8] = {
+    &MatchRules::exe, &MatchRules::not_exe, &MatchRules::title, &MatchRules::not_title,
+    &MatchRules::url, &MatchRules::not_url, &MatchRules::package, &MatchRules::not_package};
+
+constexpr int kSuggestRows = 7;
+constexpr float kSuggestRowH = 28.0f;
+
+// What is being typed: the text after the last comma.
+std::string last_entry(const std::string& list) {
+    const size_t comma = list.rfind(',');
+    return text::trim_ascii(comma == std::string::npos ? list : list.substr(comma + 1));
+}
+
+} // namespace
+
+bool AppWindow::is_rule_field(TextFieldId id) noexcept {
+    const int i = static_cast<int>(id) - kFirstRuleField;
+    return i >= 0 && i < 8;
+}
+
+std::wstring* AppWindow::rule_field_buffer(TextFieldId id) {
+    return is_rule_field(id) ? &in_rules_[static_cast<size_t>(static_cast<int>(id) - kFirstRuleField)] : nullptr;
+}
+
+void AppWindow::set_rule_fields(const MatchRules& r) {
+    rule_rows_ = 0;
+    for (size_t i = 0; i < 8; ++i) {
+        in_rules_[i] = to_wide(r.*kRuleMembers[i]);
+        if (!in_rules_[i].empty()) rule_rows_ = static_cast<uint8_t>(rule_rows_ | (1u << (i / 2)));
+    }
+    if (rule_rows_ == 0) rule_rows_ = 0b0001; // nothing yet: start with the Windows apps row
+    rules_key_.clear();
+}
+
+MatchRules AppWindow::rule_fields() const {
+    MatchRules r;
+    for (size_t i = 0; i < 8; ++i) {
+        if (rule_rows_ & (1u << (i / 2))) r.*kRuleMembers[i] = PlatformWin::to_utf8(in_rules_[i]);
+    }
+    return rule_match::tidy(r);
+}
+
+std::vector<TextFieldId> AppWindow::shown_rule_fields() const {
+    std::vector<TextFieldId> out;
+    for (int k = 0; k < 4; ++k) {
+        if (!(rule_rows_ & (1u << k))) continue;
+        out.push_back(rule_field(k, false));
+        out.push_back(rule_field(k, true));
+    }
+    return out;
+}
+
+RulesProblem AppWindow::rule_fields_problem(TextFieldId* field) const {
+    const MatchRules r = rule_fields();
+    RulesProblem p = modal_ == ModalKind::NewBlock ? rule_match::allowed_problem(r) : rule_match::problem(r);
+    if (field && !p.message.empty()) {
+        const int k = kind_index(p.field);
+        const auto shown = shown_rule_fields();
+        *field = k >= 0 ? rule_field(k, p.exclude) : (shown.empty() ? TextFieldId::None : shown.front());
+    }
+    return p;
+}
+
+// Activity is read once per dialog, never while drawing.
+void AppWindow::load_rule_activity() {
+    if (rule_activity_loaded_) return;
+    rule_activity_loaded_ = true;
+    auto events = db_.list_activity_events(
+        SqliteStore::compute_recent_day_buckets(now_epoch(), 7, settings_.daily_reset_hour));
+    if (const ActivityEvent* live = activity_tracker_.current_event()) events.push_back(*live);
+    rule_windows_ = rule_match::window_times(events);
+    rule_apps_.clear();
+    for (auto& a : rule_match::recent_apps(rule_windows_)) {
+        const std::string lo = text::to_lower_ascii(a.app);
+        // The field takes exe names; Android packages from imported history have none
+        if (lo.size() > 4 && lo.compare(lo.size() - 4, 4, ".exe") == 0) rule_apps_.push_back(std::move(a));
+    }
+    rules_key_.clear();
+}
+
+void AppWindow::refresh_rules_state() {
+    std::string key(1, static_cast<char>('0' + static_cast<int>(modal_)));
+    for (size_t i = 0; i < 8; ++i) {
+        key += '\x1F';
+        if (rule_rows_ & (1u << (i / 2))) key += PlatformWin::to_utf8(in_rules_[i]);
+    }
+    if (key == rules_key_) return;
+    rules_key_ = key;
+    rules_problem_ = rule_fields_problem();
+    rules_preview_ = (modal_ == ModalKind::NewQuota && rules_problem_.message.empty())
+        ? rule_match::preview(rule_fields(), rule_windows_, 4) : MatchPreview{};
+}
+
+float AppWindow::draw_rules_editor(float l, float y, float r, const FormRhythm& m) {
+    refresh_rules_state();
+    const bool whitelist = modal_ == ModalKind::NewBlock;
+    // An app name still being typed, with suggestions showing, is not told off yet
+    const bool typing_app = suggest_.open && suggest_.typing && !app_suggestions().empty();
+    const auto problem_box = [&]() {
+        y += draw_inline_message_wrapped(l, y, r - l, to_wide(rules_problem_.message), 2) + m.gap;
+    };
+
+    for (int k = 0; k < 4; ++k) {
+        if (!(rule_rows_ & (1u << k))) continue;
+        const RuleKindRow& row = kRuleKinds[k];
+        draw_text(whitelist ? row.allowed_label : row.label, D2D1::RectF(l, y, r - 28.0f, y + m.label_h), fmt_small_.Get(), kTextSecondary);
+        draw_button(D2D1::RectF(r - 20.0f, y - 2.0f, r, y + m.label_h + 1.0f), L"×", row.remove_id, 0, [this, k]() {
+            rule_rows_ = static_cast<uint8_t>(rule_rows_ & ~(1u << k));
+            in_rules_[static_cast<size_t>(k * 2)].clear();
+            in_rules_[static_cast<size_t>(k * 2 + 1)].clear();
+            close_app_suggestions();
+        });
+        y += m.label_step;
+        draw_rule_input(D2D1::RectF(l, y, r, y + m.field_h), rule_field(k, false), row.placeholder);
+        y += m.field_h + 6.0f;
+        draw_text(L"except", D2D1::RectF(l + 16.0f, y, l + 80.0f, y + m.field_h), fmt_small_.Get(), kTextMuted);
+        draw_rule_input(D2D1::RectF(l + 80.0f, y, r, y + m.field_h), rule_field(k, true), L"None");
+        y += m.field_h + m.gap;
+        if (!rules_problem_.message.empty() && rules_problem_.field == row.kind && !(typing_app && row.kind == MatchKind::Exe)) problem_box();
+    }
+    if (rule_rows_ != 0b1111) {
+        if (whitelist && rule_rows_ == 0) {
+            draw_text(L"Allowed apps and sites", D2D1::RectF(l, y, r, y + m.label_h), fmt_small_.Get(), kTextSecondary);
+            y += m.label_step;
+        }
+        const D2D1_RECT_F ar = D2D1::RectF(l, y, l + 124.0f, y + m.choice_h);
+        draw_button(ar, L"Add Rule ▾", "mr_add", 0, [this, ar]() { show_add_rule_menu(ar); });
+        y += m.choice_h + m.gap;
+    }
+    // An optional whitelist with only exclusions: told here, since nothing else in the dialog would
+    if (whitelist && !rules_problem_.message.empty() && rules_problem_.field == MatchKind::None) problem_box();
+    return y;
+}
+
+// What the rules would have counted in the last 7 days, and what the exclusions kept out.
+float AppWindow::draw_rules_preview(float l, float y, float r) {
+    if (!rules_problem_.message.empty()) return y;
+    const auto section = [&](const wchar_t* title, int64_t seconds, const std::vector<MatchPreviewRow>& rows) {
+        draw_text(title, D2D1::RectF(l, y, r - 120.0f, y + 17.0f), fmt_small_.Get(), kTextSecondary);
+        draw_text(seconds > 0 ? format_duration_hm(seconds) : L"", D2D1::RectF(r - 120.0f, y, r, y + 17.0f), fmt_small_right_.Get(), kTextSecondary);
+        y += 21.0f;
+        if (rows.empty()) {
+            draw_text(L"Nothing matched.", D2D1::RectF(l, y, r, y + 18.0f), fmt_small_.Get(), kTextMuted);
+            y += 20.0f;
+        }
+        for (const auto& row : rows) {
+            draw_text(to_wide(rule_match::describe(row.kind, row.app, row.text)), D2D1::RectF(l, y, r - 96.0f, y + 18.0f), fmt_small_.Get(), kTextPrimary);
+            draw_text(format_duration_hm(row.seconds), D2D1::RectF(r - 96.0f, y, r, y + 18.0f), fmt_small_right_.Get(), kTextMuted);
+            y += 20.0f;
+        }
+    };
+    section(L"Last 7 days", rules_preview_.total_seconds, rules_preview_.rows);
+    if (rules_preview_.excluded_seconds > 0) {
+        y += 4.0f;
+        section(L"Excluded", rules_preview_.excluded_seconds, rules_preview_.excluded_rows);
+    }
+    return y + 10.0f;
+}
+
+// A rule's text field. App fields end in a chevron that opens the recent-apps list.
+void AppWindow::draw_rule_input(D2D1_RECT_F r, TextFieldId id, const wchar_t* placeholder) {
+    const bool apps = is_app_rule_field(id) && !rule_apps_.empty();
+    constexpr float kChevronW = 30.0f;
+    draw_text_input(r, id, *rule_field_buffer(id), placeholder, apps ? kChevronW : 0.0f);
+    if (!apps) return;
+    if (suggest_.open && suggest_.field == id) suggest_.anchor = r;
+
+    const char* bid = id == TextFieldId::RuleExe ? "mr_c0" : "mr_c1";
+    const uint64_t hk = hash_cstr(bid);
+    const float hv = hover_amount(hk);
+    const D2D1_RECT_F c = D2D1::RectF(r.right - kChevronW, r.top + 3.0f, r.right - 3.0f, r.bottom - 3.0f);
+    if (hv > 0.01f) {
+        brush_->SetColor(rgba(214, 238, 255, 0.10f * hv));
+        dc_->FillRoundedRectangle(D2D1::RoundedRect(c, 6.0f, 6.0f), brush_.Get());
+    }
+    draw_text(L"▾", c, fmt_small_center_.Get(), lerp_col(kTextMuted, kTextPrimary, hv));
+    const D2D1_RECT_F hr = clip_hit_rect(c);
+    if (hr.right <= hr.left) return;
+    buttons_.push_back(HitButton{hr, hk, [this, id]() {
+        const bool was_open = suggest_.open && suggest_.field == id;
+        focused_field_ = id;
+        field_all_selected_ = false;
+        if (was_open) close_app_suggestions();
+        else open_app_suggestions(id, /*typing=*/false);
+    }, true});
+}
+
+void AppWindow::show_add_rule_menu(D2D1_RECT_F anchor) {
+    HMENU menu = CreatePopupMenu();
+    if (!menu) return;
+    for (int k = 0; k < 4; ++k) {
+        if (!(rule_rows_ & (1u << k))) AppendMenuW(menu, MF_STRING, static_cast<UINT_PTR>(k + 1), kRuleKinds[k].menu_label);
+    }
+    const float px = dpi_ / 96.0f;
+    POINT pt{static_cast<LONG>(std::lround(anchor.left * px)), static_cast<LONG>(std::lround(anchor.bottom * px))};
+    ClientToScreen(hwnd_, &pt);
+    const int cmd = static_cast<int>(TrackPopupMenu(menu, TPM_RETURNCMD | TPM_LEFTALIGN | TPM_TOPALIGN, pt.x, pt.y, 0, hwnd_, nullptr));
+    DestroyMenu(menu);
+    if (cmd >= 1 && cmd <= 4) {
+        rule_rows_ = static_cast<uint8_t>(rule_rows_ | (1u << (cmd - 1)));
+        focused_field_ = rule_field(cmd - 1, false);
+        focused_btn_hash_ = 0;
+        field_all_selected_ = false;
+        reveal_focus_ = true;
+    }
+    request_redraw();
+}
+
+// ----------------------------------------------------------------------------
+// Recent apps: suggestions for an app field, which stays a text field throughout
+// ----------------------------------------------------------------------------
+
+bool AppWindow::is_app_rule_field(TextFieldId id) noexcept {
+    return id == TextFieldId::RuleExe || id == TextFieldId::RuleNotExe;
+}
+
+void AppWindow::open_app_suggestions(TextFieldId id, bool typing) {
+    if (rule_apps_.empty()) return;
+    suggest_ = AppSuggest{};
+    suggest_.open = true;
+    suggest_.field = id;
+    suggest_.typing = typing;
+    suggest_.highlighted = typing ? 0 : -1; // while typing, Enter takes the first suggestion
+    reveal_focus_ = true;
+    request_redraw();
+}
+
+void AppWindow::close_app_suggestions() {
+    suggest_ = AppSuggest{};
+    request_redraw();
+}
+
+// The list narrows to what is being typed, in any case: picking supplies the exact name.
+std::vector<const WindowTime*> AppWindow::app_suggestions() {
+    std::vector<const WindowTime*> out;
+    if (!suggest_.open) return out;
+    const std::string typed = suggest_.typing ? last_entry(PlatformWin::to_utf8(*rule_field_buffer(suggest_.field))) : std::string();
+    const std::string lower = text::to_lower_ascii(typed);
+    for (const auto& a : rule_apps_) {
+        if (!typed.empty() && a.app == typed) return {}; // already complete
+        if (typed.empty() || text::to_lower_ascii(a.app).find(lower) != std::string::npos) out.push_back(&a);
+    }
+    return out;
+}
+
+// Completes the entry being typed; from the open list, adds the app or takes a ticked one out.
+void AppWindow::pick_app_suggestion(const std::string& app) {
+    std::wstring& buf = *rule_field_buffer(suggest_.field);
+    std::string list = PlatformWin::to_utf8(buf);
+    if (suggest_.typing) {
+        const size_t comma = list.rfind(',');
+        list = comma == std::string::npos ? std::string() : list.substr(0, comma);
+    }
+    std::vector<std::string> names = rule_match::exe_names(list);
+    const auto at = std::find(names.begin(), names.end(), app);
+    if (at == names.end()) names.push_back(app);
+    else if (!suggest_.typing) names.erase(at);
+    std::string joined;
+    for (const auto& n : names) joined += (joined.empty() ? "" : ", ") + n;
+    buf = to_wide(joined);
+    field_all_selected_ = false;
+    focused_field_ = suggest_.field;
+    suggest_.typing = false;
+    request_redraw();
+}
+
+void AppWindow::rule_text_edited() {
+    if (!is_app_rule_field(focused_field_)) return;
+    open_app_suggestions(focused_field_, /*typing=*/true);
+}
+
+bool AppWindow::app_suggestions_key(WPARAM vk) {
+    if (!suggest_.open) {
+        if (vk != VK_DOWN || !is_app_rule_field(focused_field_) || rule_apps_.empty()) return false;
+        open_app_suggestions(focused_field_, /*typing=*/false);
+        suggest_.highlighted = 0;
+        return true;
+    }
+    const auto list = app_suggestions();
+    const int n = static_cast<int>(list.size());
+    if (vk == VK_TAB || n == 0) {
+        if (vk == VK_TAB || vk == VK_ESCAPE || vk == VK_RETURN) close_app_suggestions();
+        return false; // nothing was showing, or focus moves on: the key keeps its usual meaning
+    }
+    switch (vk) {
+    case VK_ESCAPE:
+        close_app_suggestions();
+        return true;
+    case VK_DOWN:
+    case VK_UP: {
+        int& hi = suggest_.highlighted;
+        hi = vk == VK_DOWN ? std::min(n - 1, hi + 1) : std::max(0, hi - 1);
+        suggest_.first = std::clamp(suggest_.first, std::max(0, hi - kSuggestRows + 1), hi);
+        request_redraw();
+        return true;
+    }
+    case VK_RETURN:
+        if (suggest_.highlighted < 0 || suggest_.highlighted >= n) { close_app_suggestions(); return false; }
+        pick_app_suggestion(list[static_cast<size_t>(suggest_.highlighted)]->app);
+        close_app_suggestions();
+        return true;
+    default:
+        return false;
+    }
+}
+
+bool AppWindow::app_suggestions_press(float x, float y) {
+    if (!suggest_.open) return false;
+    if (suggest_.rect.right > suggest_.rect.left && pt_in_rect(x, y, suggest_.rect)) {
+        // Fields under the list never take the press
+        for (auto it = buttons_.rbegin(); it != buttons_.rend(); ++it) {
+            if (!pt_in_rect(x, y, it->rect)) continue;
+            pressed_btn_hash_ = it->hash;
+            break;
+        }
+        request_redraw();
+        return true;
+    }
+    if (pt_in_rect(x, y, suggest_.anchor)) return false;
+    close_app_suggestions();
+    return !pt_in_rect(x, y, modal_rect_); // outside the dialog, the first press only closes the list
+}
+
+bool AppWindow::app_suggestions_wheel(int delta) {
+    if (!suggest_.open || !pt_in_rect(mouse_x_, mouse_y_, suggest_.rect)) return false;
+    suggest_.first += delta > 0 ? -2 : 2; // clamped while drawing
+    request_redraw();
+    return true;
+}
+
+void AppWindow::draw_app_suggestions(float h) {
+    suggest_.rect = D2D1::RectF(0, 0, 0, 0);
+    const D2D1_RECT_F a = suggest_.anchor;
+    // Follows its field while the dialog scrolls, and hides with it
+    if (a.right <= a.left || a.top < modal_body_clip_.top - 4.0f || a.bottom > modal_body_clip_.bottom + 4.0f) return;
+    const auto list = app_suggestions();
+    const int n = static_cast<int>(list.size());
+    if (n == 0) return;
+
+    constexpr float kPad = 6.0f, kHead = 24.0f;
+    const int shown = std::min(n, kSuggestRows);
+    suggest_.first = std::clamp(suggest_.first, 0, n - shown);
+    const float ph = kPad + kHead + kSuggestRowH * static_cast<float>(shown) + kPad;
+    float top = a.bottom + 4.0f;
+    if (top + ph > h - 8.0f) top = std::max(8.0f, a.top - ph - 4.0f);
+    const D2D1_RECT_F p = D2D1::RectF(a.left, std::floor(top), a.right, std::floor(top + ph));
+    suggest_.rect = p;
+
+    brush_->SetColor(rgba(2, 6, 14, 0.50f));
+    dc_->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(p.left + 2.0f, p.top + 6.0f, p.right + 2.0f, p.bottom + 8.0f), 10.0f, 10.0f), brush_.Get());
+    fill_cached_grad_rrect(p, 10.0f, grad_modal_.Get());
+    brush_->SetColor(rgba(186, 224, 255, 0.34f));
+    dc_->DrawRoundedRectangle(inset_rrect(p, 10.0f, 1.1f), brush_.Get(), 1.1f);
+    buttons_.push_back(HitButton{p, hash_id("sg_eat", 6), []() {}, true});
+
+    const float l = p.left + kPad, r = p.right - kPad;
+    float y = p.top + kPad;
+    draw_text(L"Recent apps", D2D1::RectF(l + 8.0f, y, r - 100.0f, y + kHead), fmt_small_.Get(), kTextMuted);
+    draw_text(L"Last 7 days", D2D1::RectF(r - 100.0f, y, r - 8.0f, y + kHead), fmt_small_right_.Get(), kTextMuted);
+    y += kHead;
+
+    const std::vector<std::string> added = rule_match::exe_names(PlatformWin::to_utf8(*rule_field_buffer(suggest_.field)));
+    char id[24]{};
+    for (int i = suggest_.first; i < suggest_.first + shown; ++i) {
+        const WindowTime& app = *list[static_cast<size_t>(i)];
+        const D2D1_RECT_F row = D2D1::RectF(l, y, r, y + kSuggestRowH);
+        std::snprintf(id, sizeof(id), "sg_%d", i);
+        const uint64_t hk = hash_cstr(id);
+        const float hv = hover_amount(hk);
+        if (i == suggest_.highlighted || hv > 0.01f) {
+            brush_->SetColor(i == suggest_.highlighted ? kSegActiveBg : rgba(214, 238, 255, 0.10f * hv));
+            dc_->FillRoundedRectangle(D2D1::RoundedRect(row, 6.0f, 6.0f), brush_.Get());
+        }
+        if (std::find(added.begin(), added.end(), app.app) != added.end()) {
+            draw_text(L"✓", D2D1::RectF(l + 8.0f, y, l + 26.0f, row.bottom), fmt_small_.Get(), kAccentMint);
+        }
+        draw_text(to_wide(app.app), D2D1::RectF(l + 28.0f, y, r - 96.0f, row.bottom), fmt_small_.Get(), kTextPrimary);
+        draw_text(format_duration_hm(app.seconds), D2D1::RectF(r - 92.0f, y, r - 8.0f, row.bottom), fmt_small_right_.Get(), kTextMuted);
+        buttons_.push_back(HitButton{row, hk, [this, name = app.app]() { pick_app_suggestion(name); }, true});
+        y += kSuggestRowH;
+    }
+    if (n > shown) {
+        // A quiet thumb: there is more below
+        const float track = kSuggestRowH * static_cast<float>(shown);
+        const float th = std::max(20.0f, track * static_cast<float>(shown) / static_cast<float>(n));
+        const float ty = y - track + (track - th) * static_cast<float>(suggest_.first) / static_cast<float>(n - shown);
+        brush_->SetColor(rgba(190, 220, 250, 0.30f));
+        dc_->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(p.right - 5.0f, ty, p.right - 2.0f, ty + th), 1.5f, 1.5f), brush_.Get());
+    }
+}
+
+} // namespace lucent::win

@@ -124,19 +124,6 @@ inline bool pad_tuned(const PadConfig& p) noexcept {
            p.attack_sec != d.attack_sec || p.release_sec != d.release_sec || p.warmth_hz != d.warmth_hz;
 }
 
-// Why an Allowed apps list cannot be saved (a whole browser), or empty.
-inline std::wstring allowed_apps_problem(const std::string& list) {
-    for (const auto& tok : GuardEngine::parse_token_list(list)) {
-        const bool has_exe = tok.size() > 4 && tok.compare(tok.size() - 4, 4, ".exe") == 0;
-        const std::string stem = has_exe ? tok.substr(0, tok.size() - 4) : tok;
-        if (stem.find_first_of("./") != std::string::npos) continue; // sites and paths are fine
-        if (ActivityTracker::is_browser_exe(stem + ".exe")) {
-            return L"Browsers can't be allowed as a whole. Add sites instead, like wikipedia.org.";
-        }
-    }
-    return {};
-}
-
 inline std::wstring format_duration_hm(int64_t secs) {
     const int64_t s = std::max<int64_t>(0, secs);
     wchar_t buf[32]{};
@@ -158,7 +145,7 @@ inline std::wstring format_duration_hm(int64_t secs) {
 namespace lucent::win {
 
 template <class OnSelect>
-void AppWindow::draw_segmented(D2D1_RECT_F row, std::initializer_list<std::wstring> labels, int selected,
+void AppWindow::draw_segmented(D2D1_RECT_F row, std::initializer_list<std::wstring_view> labels, int selected,
                                const char* id_prefix, OnSelect on_select, float gap,
                                std::initializer_list<float> widths) {
     const int n = static_cast<int>(labels.size());
@@ -175,7 +162,7 @@ void AppWindow::draw_segmented(D2D1_RECT_F row, std::initializer_list<std::wstri
     char id[32]{};
     float x = row.left;
     int i = 0;
-    for (const std::wstring& label : labels) {
+    for (std::wstring_view label : labels) {
         const float wi = (i < static_cast<int>(widths.size()) && widths.begin()[i] > 0.0f) ? widths.begin()[i] : flex_w;
         std::snprintf(id, sizeof(id), "%s%d", id_prefix, i);
         draw_button(D2D1::RectF(x, row.top, x + wi, row.bottom), label, id, selected == i ? 5 : 0,

@@ -8,38 +8,49 @@ namespace lucent::win {
 
 using namespace lucent::ui::theme;
 using namespace lucent::win::detail;
+
+namespace {
+
+constexpr size_t kMaxText = 120;
+constexpr size_t kMaxRuleText = 500; // regexes and app lists run longer than names
+
+} // namespace
+
 std::wstring* AppWindow::active_field_buffer() {
     switch (focused_field_) {
     case TextFieldId::BlockTitle:     return &in_block_title_;
     case TextFieldId::BlockTime:      return &in_block_time_;
     case TextFieldId::BlockTiny:      return &in_block_tiny_;
     case TextFieldId::BlockLaunch:    return &in_block_launch_;
-    case TextFieldId::BlockAllowedApps: return &in_block_allowed_;
     case TextFieldId::ShelfTitle:     return &in_shelf_title_;
     case TextFieldId::ShelfTiny:      return &in_shelf_tiny_;
     case TextFieldId::ShelfLaunch:    return &in_shelf_launch_;
     case TextFieldId::ShelfProgress:  return &in_shelf_progress_;
     case TextFieldId::QuotaName:      return &in_quota_name_;
-    case TextFieldId::QuotaLinks:     return &in_quota_links_;
     case TextFieldId::QuotaMins:      return &in_quota_mins_;
     case TextFieldId::GuardTestInput: return &in_guard_test_;
     case TextFieldId::ExitReason:     return &in_exit_reason_;
     case TextFieldId::MouseCpiInput:  return &in_mouse_cpi_;
     case TextFieldId::ActivityFilter: return &in_activity_filter_;
-    case TextFieldId::CatPattern:     return &in_cat_pattern_;
     case TextFieldId::CatName:        return &in_cat_name_;
     case TextFieldId::AppealReason:   return &in_appeal_reason_;
     case TextFieldId::BlockDuration:  return &in_block_dur_;
     case TextFieldId::RepeatEvery:    return &in_rep_every_;
     case TextFieldId::RepeatCount:    return &in_rep_count_;
     case TextFieldId::QuickTitle:     return &in_quick_title_;
-    default: return nullptr;
+    default: return rule_field_buffer(focused_field_);
     }
+}
+
+void AppWindow::field_text_changed() {
+    if (focused_field_ == TextFieldId::ActivityFilter) refresh_activity_summary();
+    rule_text_edited();
 }
 
 void AppWindow::cycle_modal_field(bool reverse) {
     field_all_selected_ = false;
     std::vector<TextFieldId> order;
+    const auto add_rules = [&]() { for (const TextFieldId id : shown_rule_fields()) order.push_back(id); };
     if (modal_ == ModalKind::NewBlock) {
         // Top to bottom, as the composer shows them
         order = {TextFieldId::BlockTitle};
@@ -50,20 +61,23 @@ void AppWindow::cycle_modal_field(bool reverse) {
         order.push_back(TextFieldId::BlockTiny);
         if (comp_more_open_) {
             order.push_back(TextFieldId::BlockLaunch);
-            if (comp_strict_ != Strictness::L1_Gentle) order.push_back(TextFieldId::BlockAllowedApps);
+            if (comp_strict_ != Strictness::L1_Gentle) add_rules();
         }
     } else if (modal_ == ModalKind::NewHabit) {
         order = {TextFieldId::BlockTitle, TextFieldId::BlockTiny, TextFieldId::BlockLaunch};
     } else if (modal_ == ModalKind::NewShelfItem) {
         order = {TextFieldId::ShelfTitle, TextFieldId::ShelfProgress, TextFieldId::ShelfTiny, TextFieldId::ShelfLaunch};
     } else if (modal_ == ModalKind::NewQuota) {
-        order = {TextFieldId::QuotaName, TextFieldId::QuotaLinks, TextFieldId::QuotaMins};
+        order = {TextFieldId::QuotaName};
+        add_rules();
+        order.push_back(TextFieldId::QuotaMins);
     } else if (modal_ == ModalKind::EmergencyExit && exit_tab_ == 1) {
         order = {TextFieldId::ExitReason};
     } else if (modal_ == ModalKind::CalibrateMouse) {
         order = {TextFieldId::MouseCpiInput};
     } else if (modal_ == ModalKind::EditCategoryRule) {
-        order = {TextFieldId::CatPattern, TextFieldId::CatName};
+        add_rules();
+        order.push_back(TextFieldId::CatName);
     } else if (modal_ == ModalKind::GuardAppeal) {
         order = {TextFieldId::AppealReason};
     }
@@ -83,6 +97,7 @@ void AppWindow::cycle_modal_field(bool reverse) {
     if (next < order.size()) {
         focused_field_ = order[next];
         focused_btn_hash_ = 0;
+        reveal_focus_ = true;
     } else {
         focused_field_ = TextFieldId::None;
         focused_btn_hash_ = footer_btn_hashes_[next - order.size()];
@@ -119,7 +134,11 @@ std::wstring AppWindow::validate_active_modal(TextFieldId* field) const {
     at = TextFieldId::None;
     if (modal_ == ModalKind::NewBlock) {
         at = TextFieldId::BlockTitle;
-        if (text::trim_ascii(PlatformWin::to_utf8(in_block_title_)).empty()) return L"Enter a title for this block.";
+        bool title_non_blank = false;
+        for (wchar_t c : in_block_title_) {
+            if (c != L' ' && c != L'\t' && c != L'\r' && c != L'\n') { title_non_blank = true; break; }
+        }
+        if (!title_non_blank) return L"Enter a title for this block.";
         at = TextFieldId::BlockTime;
         if (composer_start_min() < 0) return L"Use 24-hour time for the start, for example 19:00.";
         at = comp_dur_custom_ ? TextFieldId::BlockDuration : TextFieldId::None;
@@ -128,9 +147,8 @@ std::wstring AppWindow::validate_active_modal(TextFieldId* field) const {
         const std::string rule_problem = repeat_rule_problem(composer_rule(), comp_date_);
         if (!rule_problem.empty()) return to_wide(rule_problem);
         if (comp_strict_ != Strictness::L1_Gentle) {
-            at = comp_more_open_ ? TextFieldId::BlockAllowedApps : TextFieldId::None;
-            const std::wstring apps = allowed_apps_problem(PlatformWin::to_utf8(in_block_allowed_));
-            if (!apps.empty()) return apps;
+            const RulesProblem rp = rule_fields_problem(&at);
+            if (!rp.message.empty()) return to_wide(rp.message);
         }
     } else if (modal_ == ModalKind::NewHabit) {
         at = TextFieldId::BlockTitle;
@@ -141,6 +159,8 @@ std::wstring AppWindow::validate_active_modal(TextFieldId* field) const {
     } else if (modal_ == ModalKind::NewQuota) {
         at = TextFieldId::QuotaName;
         if (PlatformWin::to_utf8(in_quota_name_).empty()) return L"Enter a service name.";
+        const RulesProblem rp = rule_fields_problem(&at);
+        if (!rp.message.empty()) return to_wide(rp.message);
         at = TextFieldId::QuotaMins;
         try {
             const int mins = std::stoi(PlatformWin::to_utf8(in_quota_mins_));
@@ -157,8 +177,8 @@ std::wstring AppWindow::validate_active_modal(TextFieldId* field) const {
             return L"Enter a numeric mouse sensitivity between 100 and 30000 DPI.";
         }
     } else if (modal_ == ModalKind::EditCategoryRule) {
-        at = TextFieldId::CatPattern;
-        if (PlatformWin::to_utf8(in_cat_pattern_).empty()) return L"Enter an app name, domain, or title keyword to match.";
+        const RulesProblem rp = rule_fields_problem(&at);
+        if (!rp.message.empty()) return to_wide(rp.message);
         at = TextFieldId::CatName;
         if (PlatformWin::to_utf8(in_cat_name_).empty()) return L"Enter a category name.";
     }
@@ -167,12 +187,15 @@ std::wstring AppWindow::validate_active_modal(TextFieldId* field) const {
 }
 
 void AppWindow::submit_active_modal() {
+    close_app_suggestions();
     TextFieldId bad = TextFieldId::None;
     const std::wstring err = validate_active_modal(&bad);
     if (!err.empty()) {
         // Save stays enabled: trying it shows the problem and moves focus to the field to fix
         modal_submit_attempted_ = true;
         if (bad != TextFieldId::None) {
+            if (modal_ == ModalKind::NewBlock && is_rule_field(bad)) { comp_more_open_ = true; load_rule_activity(); }
+            reveal_focus_ = true;
             focused_field_ = bad;
             focused_btn_hash_ = 0;
             field_all_selected_ = false;
@@ -220,7 +243,7 @@ void AppWindow::submit_active_modal() {
         t.strictness = comp_strict_;
         t.tiny_action = PlatformWin::to_utf8(in_block_tiny_);
         t.launch_target = PlatformWin::to_utf8(in_block_launch_);
-        t.allowed_apps = PlatformWin::to_utf8(in_block_allowed_);
+        t.allowed = rule_fields();
         t.pad = comp_pad_;
         db_.upsert_task(t);
         if (sched_.session().active && sched_.session().task_id == t.id) {
@@ -228,12 +251,12 @@ void AppWindow::submit_active_modal() {
             sched_.session().context_cluster = (!t.context_cluster.empty() && t.context_cluster != "general") ? t.context_cluster : t.title;
             sched_.session().tiny_action = t.tiny_action;
             sched_.session().launch_target = t.launch_target;
-            sched_.session().allowed_apps = t.allowed_apps;
+            sched_.session().allowed = t.allowed;
             sched_.session().strictness = t.strictness;
             sched_.session().bucket = t.bucket;
             sched_.session().pad = t.pad;
         }
-        in_block_title_.clear(); in_block_tiny_.clear(); in_block_launch_.clear(); in_block_allowed_.clear();
+        in_block_title_.clear(); in_block_tiny_.clear(); in_block_launch_.clear();
         comp_pad_.seed = PadSynth::random_seed();
         reload_cache();
         close_modal();
@@ -303,21 +326,18 @@ void AppWindow::submit_active_modal() {
             g.reset_hour_local = settings_.daily_reset_hour;
         }
         g.name = name;
-        g.links_summary = PlatformWin::to_utf8(in_quota_links_);
-        if (g.links_summary.empty()) g.links_summary = name;
+        g.rules = rule_fields();
         g.daily_limit_sec = mins * 60;
         g.checkin_every_sec = std::max(0, comp_quota_checkin_min_) * 60;
         db_.upsert_service_group(g);
-        in_quota_name_.clear(); in_quota_links_.clear(); in_quota_mins_ = L"15";
+        in_quota_name_.clear(); in_quota_mins_ = L"15";
         comp_quota_checkin_min_ = 0;
         reload_cache();
         close_modal();
     } else if (modal_ == ModalKind::EditCategoryRule) {
         CategoryRule r{};
         r.id = editing_id_.empty() ? SqliteStore::generate_id("cr") : editing_id_;
-        r.pattern = PlatformWin::to_utf8(in_cat_pattern_);
-        static constexpr const char* kFields[4] = {"any", "exe", "domain", "title"};
-        r.match_field = kFields[std::clamp(comp_cat_field_, 0, 3)];
+        r.rules = rule_fields();
         r.category = PlatformWin::to_utf8(in_cat_name_);
         if (comp_cat_bucket_ == 3) {
             r.bucket = LifeBucket::Fun;
@@ -328,7 +348,6 @@ void AppWindow::submit_active_modal() {
         }
         r.priority = 50;
         db_.upsert_category_rule(r);
-        in_cat_pattern_.clear();
         in_cat_name_ = L"Work";
         close_modal();
         reclassify_and_refresh();
@@ -428,7 +447,7 @@ std::string AppWindow::build_real_coach_digest() const {
     oss << buf;
     oss << "- Keystrokes: " << telemetry_.keystrokes_today << " today / " << telemetry_.keystrokes_total
         << " total (aggregate counts only)\n"
-        << "- Clicks today: " << telemetry_.clicks_today << "\n"
+        << "- Clicks: " << telemetry_.clicks_today << " today / " << telemetry_.clicks_total << " total\n"
         << "- Active focus today: " << (telemetry_.focus_seconds_today / 60) << " min | Blocks shipped: "
         << telemetry_.shipped_blocks_total << "\n\n";
 
@@ -546,7 +565,8 @@ D2D1_RECT_F AppWindow::clip_hit_rect(D2D1_RECT_F r) const noexcept {
 
 void AppWindow::on_mouse_wheel(int delta) {
     if (modal_ != ModalKind::None) {
-        if (modal_ == ModalKind::NewBlock || modal_ == ModalKind::NewHabit || modal_ == ModalKind::CategoryRules) {
+        if (app_suggestions_wheel(delta)) return;
+        if (modal_scrolls()) {
             modal_scroll_target_ -= static_cast<float>(delta) * 0.45f;
             const float max_ms = std::max(0.0f, modal_content_h_ - modal_viewport_h_);
             modal_scroll_target_ = std::clamp(modal_scroll_target_, 0.0f, max_ms);
@@ -583,6 +603,7 @@ void AppWindow::on_key_down(WPARAM vk) {
         return;
     }
 
+    if (app_suggestions_key(vk)) return; // the innermost layer first
     if (vk == VK_ESCAPE && mm_.open) {
         mm_.open = false; // the innermost layer first
         request_redraw();
@@ -612,15 +633,16 @@ void AppWindow::on_key_down(WPARAM vk) {
             PlatformWin::copy_to_clipboard(hwnd_, PlatformWin::to_utf8(*buf));
             buf->clear();
             field_all_selected_ = false;
-            if (focused_field_ == TextFieldId::ActivityFilter) refresh_activity_summary();
+            field_text_changed();
             request_redraw();
             return;
         }
         if (ctrl && vk == 'V' && buf) {
             if (field_all_selected_) { buf->clear(); field_all_selected_ = false; }
             const std::wstring clip = PlatformWin::paste_from_clipboard(hwnd_);
-            for (wchar_t c : clip) if (buf->size() < 120) buf->push_back(c);
-            if (focused_field_ == TextFieldId::ActivityFilter) refresh_activity_summary();
+            const size_t max_len = is_rule_field(focused_field_) ? kMaxRuleText : kMaxText;
+            for (wchar_t c : clip) if (buf->size() < max_len && c >= 32) buf->push_back(c);
+            field_text_changed();
             request_redraw();
             return;
         }
@@ -632,14 +654,14 @@ void AppWindow::on_key_down(WPARAM vk) {
                 while (!buf->empty() && buf->back() == L' ') buf->pop_back();
                 while (!buf->empty() && buf->back() != L' ') buf->pop_back();
             }
-            if (focused_field_ == TextFieldId::ActivityFilter) refresh_activity_summary();
+            field_text_changed();
             request_redraw();
             return;
         }
         if (vk == VK_BACK && buf && !buf->empty()) {
             if (field_all_selected_) { buf->clear(); field_all_selected_ = false; }
             else buf->pop_back();
-            if (focused_field_ == TextFieldId::ActivityFilter) refresh_activity_summary();
+            field_text_changed();
             request_redraw();
             return;
         }
@@ -698,7 +720,7 @@ void AppWindow::on_key_down(WPARAM vk) {
     if (modal_ != ModalKind::None) {
         if (vk == VK_TAB) { cycle_modal_field(shift); request_redraw(); }
         else if (vk == VK_RETURN) { submit_active_modal(); }
-        else if (modal_ == ModalKind::NewBlock || modal_ == ModalKind::NewHabit || modal_ == ModalKind::CategoryRules) {
+        else if (modal_scrolls()) {
             const float max_ms = std::max(0.0f, modal_content_h_ - modal_viewport_h_);
             if (vk == VK_NEXT) { modal_scroll_target_ = std::clamp(modal_scroll_target_ + modal_viewport_h_ * 0.8f, 0.0f, max_ms); animating_ = animations_enabled(); request_redraw(); }
             else if (vk == VK_PRIOR) { modal_scroll_target_ = std::clamp(modal_scroll_target_ - modal_viewport_h_ * 0.8f, 0.0f, max_ms); animating_ = animations_enabled(); request_redraw(); }
@@ -763,10 +785,10 @@ void AppWindow::on_key_down(WPARAM vk) {
 void AppWindow::on_char(wchar_t ch) {
     if (focused_field_ == TextFieldId::None || ch < 32 || ch == 127) return;
     // Counts take digits only, and no more than they can hold
-    size_t max_len = 120;
+    size_t max_len = is_rule_field(focused_field_) ? kMaxRuleText : kMaxText;
     if (focused_field_ == TextFieldId::RepeatEvery) max_len = 2;
     else if (focused_field_ == TextFieldId::RepeatCount || focused_field_ == TextFieldId::BlockDuration) max_len = 3;
-    if (max_len < 120 && (ch < L'0' || ch > L'9')) return;
+    if (max_len < kMaxText && (ch < L'0' || ch > L'9')) return;
     if (auto* buf = active_field_buffer(); buf) {
         if (field_all_selected_) {
             buf->clear();
@@ -774,7 +796,7 @@ void AppWindow::on_char(wchar_t ch) {
         }
         if (buf->size() < max_len) {
             buf->push_back(ch);
-            if (focused_field_ == TextFieldId::ActivityFilter) refresh_activity_summary();
+            field_text_changed();
             request_redraw();
         }
     }
@@ -943,6 +965,7 @@ void AppWindow::on_mouse_down(float x, float y) {
     pressed_btn_hash_ = 0;
     focused_btn_hash_ = 0; // the focus ring is for keyboard use only
 
+    if (app_suggestions_press(x, y)) return;
     // A press outside a popover closes it first; on the calendar it may start a drag
     if (popovers_take_press(x, y)) return;
     if (strict_help_pinned_ && modal_ != ModalKind::None) {
@@ -954,7 +977,7 @@ void AppWindow::on_mouse_down(float x, float y) {
     if (cal_mouse_down(x, y)) return;
 
     // Modal scrollbar thumb drag
-    if ((modal_ == ModalKind::NewBlock || modal_ == ModalKind::NewHabit || modal_ == ModalKind::CategoryRules) && modal_content_h_ > modal_viewport_h_ + 2.0f) {
+    if (modal_scrolls() && modal_content_h_ > modal_viewport_h_ + 2.0f) {
         D2D1_RECT_F sb_hit{modal_scrollbar_track_.left - 6.0f, modal_scrollbar_track_.top, modal_scrollbar_track_.right + 6.0f, modal_scrollbar_track_.bottom};
         if (pt_in_rect(x, y, sb_hit)) {
             const float track_h = std::max(1.0f, modal_scrollbar_track_.bottom - modal_scrollbar_track_.top);
@@ -987,6 +1010,7 @@ void AppWindow::on_mouse_down(float x, float y) {
         if (pt_in_rect(x, y, it->rect)) {
             focused_field_ = it->id;
             field_all_selected_ = false;
+            if (is_app_rule_field(it->id) && !(suggest_.open && suggest_.field == it->id)) open_app_suggestions(it->id, /*typing=*/false);
             request_redraw();
             return;
         }
