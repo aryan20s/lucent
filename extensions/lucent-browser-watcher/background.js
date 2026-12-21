@@ -2,7 +2,7 @@ const HEARTBEAT_URL = "http://127.0.0.1:56100/api/v1/browser-heartbeat";
 const ACTION_URL = "http://127.0.0.1:56100/api/v1/browser-action";
 const api = typeof browser !== "undefined" ? browser : chrome;
 
-const SITE_ORIGINS = ["http://*/*", "https://*/*"];
+const SITE_ORIGINS = ["*://*/*"];
 const PERMISSIONS_PAGE = "permissions.html";
 
 const lucentMutedTabs = new Set();
@@ -109,12 +109,12 @@ async function reportActiveTab() {
 }
 
 api.tabs.onActivated.addListener(() => {
-  reportActiveTab();
+  void reportActiveTab();
 });
 
 api.tabs.onUpdated.addListener((_tabId, changeInfo, tab) => {
   if (changeInfo.url || changeInfo.title || changeInfo.status === "complete") {
-    evaluateTab(tab, Boolean(tab.active));
+    void evaluateTab(tab, Boolean(tab.active));
   }
 });
 
@@ -124,7 +124,7 @@ api.tabs.onRemoved.addListener((tabId) => {
 
 api.windows.onFocusChanged.addListener((windowId) => {
   if (windowId !== api.windows.WINDOW_ID_NONE) {
-    reportActiveTab();
+    void reportActiveTab();
   }
 });
 
@@ -188,18 +188,18 @@ api.runtime.onMessage.addListener((msg, sender) => {
 });
 
 api.runtime.onInstalled.addListener(() => {
-  promptForSiteAccess();
+  void promptForSiteAccess();
 });
 
 api.permissions.onAdded.addListener(() => {
-  reportActiveTab();
+  void reportActiveTab();
 });
 
 api.alarms.create("lucent-heartbeat", { periodInMinutes: 0.08 });
 api.alarms.onAlarm.addListener((alarm) => {
   if (alarm.name === "lucent-heartbeat") {
-    reportActiveTab();
+    void reportActiveTab();
   }
 });
 
-reportActiveTab();
+void reportActiveTab();

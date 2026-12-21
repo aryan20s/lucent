@@ -2,6 +2,7 @@
 
 #include "lucent/types.hpp"
 
+#include <atomic>
 #include <optional>
 #include <string>
 #include <unordered_map>
@@ -29,8 +30,8 @@ public:
     std::vector<GuardEntry> list_entries(size_t max_count = 64) const;
 
     size_t size() const noexcept { return entries_.size(); }
-    uint64_t lookups() const noexcept { return lookups_; }
-    uint64_t hits() const noexcept { return hits_; }
+    uint64_t lookups() const noexcept { return lookups_.load(); }
+    uint64_t hits() const noexcept { return hits_.load(); }
     int hit_rate_percent() const noexcept;
 
     static std::string normalize_key(const std::string& context_cluster, const std::string& target);
@@ -38,8 +39,8 @@ public:
 private:
     std::unordered_map<std::string, GuardEntry> entries_;
     std::vector<std::string> insertion_order_;
-    mutable uint64_t lookups_ = 0;
-    mutable uint64_t hits_ = 0;
+    mutable std::atomic<uint64_t> lookups_{0};
+    mutable std::atomic<uint64_t> hits_{0};
 };
 
 } // namespace lucent

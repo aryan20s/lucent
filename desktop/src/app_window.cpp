@@ -27,9 +27,8 @@ uint64_t AppWindow::hash_id(const char* s, size_t len) noexcept {
 }
 
 AppWindow::AppWindow(bool use_memory_db) : sched_(db_) {
-    LARGE_INTEGER freq{};
-    QueryPerformanceFrequency(&freq);
-    qpc_freq_ = std::max<int64_t>(1, freq.QuadPart);
+    using P = std::chrono::steady_clock::period;
+    qpc_freq_ = std::max<int64_t>(1, static_cast<int64_t>(P::den / P::num));
     last_qpc_ = qpc_now();
 
     const std::string db_path = use_memory_db ? std::string(":memory:") : PlatformWin::default_db_path();
@@ -52,26 +51,30 @@ AppWindow::AppWindow(bool use_memory_db) : sched_(db_) {
 }
 
 AppWindow::~AppWindow() {
-    if (ai_alive_) ai_alive_->store(false);
-    audio_muter_.unmute_all();
-    flush_dirty_state(/*finalize_open_intervals=*/true);
-    activity_watcher_.stop();
-    win_tel_.stop();
-    remove_tray_icon();
-    if (tray_icon_) {
-        DestroyIcon(tray_icon_);
-        tray_icon_ = nullptr;
+    try {
+        if (ai_alive_) ai_alive_->store(false);
+        audio_muter_.unmute_all();
+        flush_dirty_state(/*finalize_open_intervals=*/true);
+        activity_watcher_.stop();
+        win_tel_.stop();
+        remove_tray_icon();
+        if (tray_icon_) {
+            DestroyIcon(tray_icon_);
+            tray_icon_ = nullptr;
+        }
+        if (wts_registered_ && hwnd_) {
+            WTSUnRegisterSessionNotification(hwnd_);
+            wts_registered_ = false;
+        }
+        guard_overlay_.destroy();
+        reminder_win_.destroy();
+        sightline_.destroy();
+        audio_.stop();
+        discard_gpu_resources();
+        db_.close();
+    } catch (...) {
+        // Destructors must never propagate exceptions.
     }
-    if (wts_registered_ && hwnd_) {
-        WTSUnRegisterSessionNotification(hwnd_);
-        wts_registered_ = false;
-    }
-    guard_overlay_.destroy();
-    reminder_win_.destroy();
-    sightline_.destroy();
-    audio_.stop();
-    discard_gpu_resources();
-    db_.close();
 }
 
 void AppWindow::reload_cache() {
@@ -303,10 +306,8 @@ std::wstring AppWindow::format_mmss(int secs) {
 }
 
 std::wstring AppWindow::format_meters(double m) {
-    wchar_t buf[32]{};
-    if (m >= 1000.0) std::swprintf(buf, 32, L"%.2f km", m / 1000.0);
-    else std::swprintf(buf, 32, L"%.1f m", m);
-    return std::wstring(buf);
+    return (m >= 1000.0) ? std::format(L"{:.2f} km", m / 1000.0)
+                         : std::format(L"{:.1f} m", m);
 }
 
 std::wstring AppWindow::format_count(uint64_t n) {

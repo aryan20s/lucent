@@ -40,6 +40,13 @@ struct BrowserGuardPolicy {
     std::unordered_set<std::string> offline_blocked;
     std::string checkin_service_id; // usage check-in waiting for an answer, shown in the service's tabs
     int checkin_mark = 0;
+
+    BrowserGuardPolicy() = default;
+    BrowserGuardPolicy(const BrowserGuardPolicy&) = default;
+    BrowserGuardPolicy& operator=(const BrowserGuardPolicy&) = default;
+    BrowserGuardPolicy(BrowserGuardPolicy&&) noexcept = default;
+    BrowserGuardPolicy& operator=(BrowserGuardPolicy&&) noexcept = default;
+    ~BrowserGuardPolicy() = default;
 };
 
 struct BrowserActionRequest {
@@ -75,8 +82,8 @@ public:
     bool start(HWND notify_hwnd, UINT notify_msg, UINT action_msg = 0, bool start_browser_listener = true);
     void stop();
 
-    bool is_running() const noexcept { return running_.load(std::memory_order_relaxed); }
-    bool browser_listener_active() const noexcept { return listener_active_.load(std::memory_order_relaxed); }
+    bool is_running() const noexcept { return running_.load(); }
+    bool browser_listener_active() const noexcept { return listener_active_.load(); }
     bool browser_extension_seen_recently(int64_t now_epoch_s) const;
 
     // Updates the thread-safe snapshot of Guard policy evaluated for incoming browser heartbeats.

@@ -392,9 +392,12 @@ std::string GeminiClient::parse_hydrogen_text(const std::string& json_body) {
                 if (i == std::string::npos) break;
             } else if (c == '[' || c == '{') {
                 ++depth;
-            } else if ((c == ']' || c == '}') && --depth == 0) {
-                end = i;
-                break;
+            } else if (c == ']' || c == '}') {
+                --depth;
+                if (depth == 0) {
+                    end = i;
+                    break;
+                }
             }
         }
         if (end != std::string::npos) {

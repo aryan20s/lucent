@@ -20,8 +20,8 @@ void DecisionCache::load_from_store(const SqliteStore& db, size_t limit) {
 void DecisionCache::clear() {
     entries_.clear();
     insertion_order_.clear();
-    lookups_ = 0;
-    hits_ = 0;
+    lookups_.store(0);
+    hits_.store(0);
 }
 
 
@@ -85,8 +85,9 @@ std::vector<GuardEntry> DecisionCache::list_entries(size_t max_count) const {
 }
 
 int DecisionCache::hit_rate_percent() const noexcept {
-    if (lookups_ == 0) return 0;
-    return static_cast<int>((hits_ * 100) / lookups_);
+    const uint64_t l = lookups_.load();
+    if (l == 0) return 0;
+    return static_cast<int>((hits_.load() * 100) / l);
 }
 
 } // namespace lucent

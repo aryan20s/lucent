@@ -14,7 +14,7 @@ AudioPlayer::~AudioPlayer() {
 }
 
 void AudioPlayer::stop() {
-    generation_.fetch_add(1, std::memory_order_relaxed);
+    generation_.fetch_add(1);
     std::lock_guard<std::mutex> lock(mu_);
     if (worker_.joinable()) {
         worker_.join();
@@ -22,7 +22,7 @@ void AudioPlayer::stop() {
 }
 
 void AudioPlayer::play_async(const PadConfig& cfg) {
-    const uint64_t my_gen = generation_.fetch_add(1, std::memory_order_relaxed) + 1;
+    const uint64_t my_gen = generation_.fetch_add(1) + 1;
     std::lock_guard<std::mutex> lock(mu_);
     if (worker_.joinable()) {
         worker_.join();
@@ -32,7 +32,7 @@ void AudioPlayer::play_async(const PadConfig& cfg) {
     worker_ = std::thread([this, copy, my_gen]() {
         constexpr int kSampleRate = 44100;
         std::vector<int16_t> pcm = PadSynth::synthesize_pcm16(copy, kSampleRate);
-        if (pcm.empty() || generation_.load(std::memory_order_relaxed) != my_gen) {
+        if (pcm.empty() || generation_.load() != my_gen) {
             return;
         }
 
@@ -56,7 +56,7 @@ void AudioPlayer::play_async(const PadConfig& cfg) {
         if (waveOutPrepareHeader(hwo, &hdr, sizeof(hdr)) == MMSYSERR_NOERROR) {
             waveOutWrite(hwo, &hdr, sizeof(hdr));
             while ((hdr.dwFlags & WHDR_DONE) == 0) {
-                if (generation_.load(std::memory_order_relaxed) != my_gen) {
+                if (generation_.load() != my_gen) {
                     waveOutReset(hwo);
                     break;
                 }

@@ -12,9 +12,8 @@
 
 #include <algorithm>
 #include <cctype>
-#include <cstring>
 #include <ctime>
-#include <sstream>
+#include <string_view>
 
 namespace lucent::win {
 
@@ -31,13 +30,19 @@ bool json_extract_bool(const std::string& body, const std::string& key, bool fal
 }
 
 // The card fields both the block shield and the check-in send, so content.js draws one layout
-void append_prompt_json(std::ostringstream& oss, const GuardPrompt& p) {
-    oss << ",\"title\":\"" << GeminiClient::json_escape(p.title) << "\""
-        << ",\"meta\":\"" << GeminiClient::json_escape(p.meta) << "\""
-        << ",\"message\":\"" << GeminiClient::json_escape(p.message) << "\""
-        << ",\"meterUsedSec\":" << p.meter_used_sec
-        << ",\"meterLimitSec\":" << p.meter_limit_sec
-        << ",\"meterStepSec\":" << p.meter_step_sec;
+void append_prompt_json(std::string& out, const GuardPrompt& p) {
+    out += ",\"title\":\"";
+    out += GeminiClient::json_escape(p.title);
+    out += "\",\"meta\":\"";
+    out += GeminiClient::json_escape(p.meta);
+    out += "\",\"message\":\"";
+    out += GeminiClient::json_escape(p.message);
+    out += "\",\"meterUsedSec\":";
+    out += std::to_string(p.meter_used_sec);
+    out += ",\"meterLimitSec\":";
+    out += std::to_string(p.meter_limit_sec);
+    out += ",\"meterStepSec\":";
+    out += std::to_string(p.meter_step_sec);
 }
 
 } // namespace
@@ -47,12 +52,12 @@ ActivityWatcherWin::~ActivityWatcherWin() {
 }
 
 bool ActivityWatcherWin::start(HWND notify_hwnd, UINT notify_msg, UINT action_msg, bool start_browser_listener) {
-    if (running_.load(std::memory_order_relaxed)) return true;
+    if (running_.load()) return true;
 
     notify_hwnd_ = notify_hwnd;
     notify_msg_ = notify_msg;
     action_msg_ = action_msg;
-    s_instance_.store(this, std::memory_order_release);
+    s_instance_.store(this);
 
     hook_fg_ = SetWinEventHook(
         EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND,
@@ -64,18 +69,18 @@ bool ActivityWatcherWin::start(HWND notify_hwnd, UINT notify_msg, UINT action_ms
         nullptr, &ActivityWatcherWin::win_event_proc,
         0, 0, WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS);
 
-    running_.store(true, std::memory_order_release);
+    running_.store(true);
 
     if (start_browser_listener) {
-        stop_listener_.store(false, std::memory_order_release);
+        stop_listener_.store(false);
         listener_thread_ = std::thread(&ActivityWatcherWin::listener_thread_main, this);
     }
     return true;
 }
 
 void ActivityWatcherWin::stop() {
-    running_.store(false, std::memory_order_release);
-    stop_listener_.store(true, std::memory_order_release);
+    running_.store(false);
+    stop_listener_.store(true);
 
     if (hook_fg_) {
         UnhookWinEvent(hook_fg_);
@@ -89,17 +94,17 @@ void ActivityWatcherWin::stop() {
     if (listener_thread_.joinable()) {
         listener_thread_.join();
     }
-    listener_active_.store(false, std::memory_order_relaxed);
+    listener_active_.store(false);
 
     ActivityWatcherWin* expected = this;
-    s_instance_.compare_exchange_strong(expected, nullptr, std::memory_order_acq_rel);
+    s_instance_.compare_exchange_strong(expected, nullptr);
 }
 
 void CALLBACK ActivityWatcherWin::win_event_proc(HWINEVENTHOOK /*hook*/, DWORD event, HWND hwnd,
                                                  LONG idObject, LONG idChild,
                                                  DWORD /*dwEventThread*/, DWORD /*dwmsEventTime*/) {
-    ActivityWatcherWin* self = s_instance_.load(std::memory_order_acquire);
-    if (!self || !self->notify_hwnd_ || !self->running_.load(std::memory_order_relaxed)) return;
+    ActivityWatcherWin* self = s_instance_.load();
+    if (!self || !self->notify_hwnd_ || !self->running_.load()) return;
 
     if (event == EVENT_SYSTEM_FOREGROUND) {
         PostMessageW(self->notify_hwnd_, self->notify_msg_, 0, 0);
@@ -139,7 +144,7 @@ void ActivityWatcherWin::ingest_browser_heartbeat(const std::string& url,
             browser_title_ = title;
         }
     }
-    if (notify_hwnd_ && running_.load(std::memory_order_relaxed)) {
+    if (notify_hwnd_ && running_.load()) {
         PostMessageW(notify_hwnd_, notify_msg_, 2, 0);
     }
 }
@@ -225,12 +230,14 @@ std::string ActivityWatcherWin::evaluate_browser_tab_json(const std::string& url
             const auto svc = std::find_if(policy_.services.begin(), policy_.services.end(),
                                           [&](const ServiceGroup& g) { return g.id == dec.matched_service_id; });
             if (svc != policy_.services.end()) {
-                std::ostringstream oss;
-                oss << "{\"ok\":true,\"blocked\":false,\"checkin\":true";
-                append_prompt_json(oss, GuardEngine::checkin_prompt(*svc, dec.quota_used_sec));
-                oss << ",\"serviceId\":\"" << GeminiClient::json_escape(svc->id) << "\""
-                    << ",\"mark\":" << policy_.checkin_mark << "}";
-                return oss.str();
+                std::string out = "{\"ok\":true,\"blocked\":false,\"checkin\":true";
+                append_prompt_json(out, GuardEngine::checkin_prompt(*svc, dec.quota_used_sec));
+                out += ",\"serviceId\":\"";
+                out += GeminiClient::json_escape(svc->id);
+                out += "\",\"mark\":";
+                out += std::to_string(policy_.checkin_mark);
+                out += "}";
+                return out;
             }
         }
         return "{\"ok\":true,\"blocked\":false}";
@@ -250,19 +257,29 @@ std::string ActivityWatcherWin::evaluate_browser_tab_json(const std::string& url
         : GuardEngine::build_cache_target(GuardEngine::enrich_target(tgt));
     const bool appeal_enabled = policy_.session.active || (dec.source == "quota");
 
-    std::ostringstream oss;
-    oss << "{\"ok\":true,\"blocked\":true";
+    std::string out;
+    out.reserve(512);
+    out += "{\"ok\":true,\"blocked\":true";
     // The extension mutes every blocked tab
-    append_prompt_json(oss, GuardEngine::block_prompt(dec, target_lbl, policy_.session, checkin_every, "Tab is muted."));
-    oss << ",\"target\":\"" << GeminiClient::json_escape(target_lbl) << "\""
-        << ",\"appealEnabled\":" << (appeal_enabled ? "true" : "false")
-        << ",\"context\":\"" << GeminiClient::json_escape(ctx) << "\""
-        << ",\"cacheTarget\":\"" << GeminiClient::json_escape(cache_tgt) << "\""
-        << ",\"url\":\"" << GeminiClient::json_escape(url) << "\""
-        << ",\"domain\":\"" << GeminiClient::json_escape(tgt.domain) << "\""
-        << ",\"windowTitle\":\"" << GeminiClient::json_escape(title) << "\""
-        << ",\"taskId\":\"" << GeminiClient::json_escape(policy_.session.task_id) << "\"}";
-    return oss.str();
+    append_prompt_json(out, GuardEngine::block_prompt(dec, target_lbl, policy_.session, checkin_every, "Tab is muted."));
+    out += ",\"target\":\"";
+    out += GeminiClient::json_escape(target_lbl);
+    out += "\",\"appealEnabled\":";
+    out += (appeal_enabled ? "true" : "false");
+    out += ",\"context\":\"";
+    out += GeminiClient::json_escape(ctx);
+    out += "\",\"cacheTarget\":\"";
+    out += GeminiClient::json_escape(cache_tgt);
+    out += "\",\"url\":\"";
+    out += GeminiClient::json_escape(url);
+    out += "\",\"domain\":\"";
+    out += GeminiClient::json_escape(tgt.domain);
+    out += "\",\"windowTitle\":\"";
+    out += GeminiClient::json_escape(title);
+    out += "\",\"taskId\":\"";
+    out += GeminiClient::json_escape(policy_.session.task_id);
+    out += "\"}";
+    return out;
 }
 
 std::string ActivityWatcherWin::handle_http_request(const std::string& req_text) {
@@ -318,7 +335,7 @@ std::string ActivityWatcherWin::handle_http_request(const std::string& req_text)
                 std::lock_guard<std::mutex> alock(action_mu_);
                 pending_actions_.push_back(std::move(act));
             }
-            if (notify_hwnd_ && action_msg_ != 0 && running_.load(std::memory_order_relaxed)) {
+            if (notify_hwnd_ && action_msg_ != 0 && running_.load()) {
                 PostMessageW(notify_hwnd_, action_msg_, 0, 0);
             }
         }
@@ -353,9 +370,9 @@ void ActivityWatcherWin::listener_thread_main() {
         return;
     }
 
-    listener_active_.store(true, std::memory_order_release);
+    listener_active_.store(true);
 
-    while (!stop_listener_.load(std::memory_order_acquire)) {
+    while (!stop_listener_.load()) {
         fd_set rfds;
         FD_ZERO(&rfds);
         FD_SET(srv, &rfds);
@@ -377,30 +394,31 @@ void ActivityWatcherWin::listener_thread_main() {
         if (n > 0) {
             std::string req(buf, static_cast<size_t>(n));
             if (req.rfind("OPTIONS ", 0) == 0) {
-                const char* resp =
+                static constexpr std::string_view kCorsResp =
                     "HTTP/1.1 204 No Content\r\n"
                     "Access-Control-Allow-Origin: *\r\n"
                     "Access-Control-Allow-Methods: POST, OPTIONS\r\n"
                     "Access-Control-Allow-Headers: Content-Type\r\n"
                     "Connection: close\r\n\r\n";
-                send(cli, resp, static_cast<int>(std::strlen(resp)), 0);
+                send(cli, kCorsResp.data(), static_cast<int>(kCorsResp.size()), 0);
             } else {
                 const std::string json_resp = handle_http_request(req);
-                std::ostringstream hdr;
-                hdr << "HTTP/1.1 200 OK\r\n"
-                    << "Content-Type: application/json\r\n"
-                    << "Content-Length: " << json_resp.size() << "\r\n"
-                    << "Access-Control-Allow-Origin: *\r\n"
-                    << "Connection: close\r\n\r\n"
-                    << json_resp;
-                const std::string full = hdr.str();
+                std::string full;
+                full.reserve(160 + json_resp.size());
+                full += "HTTP/1.1 200 OK\r\n"
+                        "Content-Type: application/json\r\n"
+                        "Content-Length: ";
+                full += std::to_string(json_resp.size());
+                full += "\r\nAccess-Control-Allow-Origin: *\r\n"
+                        "Connection: close\r\n\r\n";
+                full += json_resp;
                 send(cli, full.data(), static_cast<int>(full.size()), 0);
             }
         }
         closesocket(cli);
     }
 
-    listener_active_.store(false, std::memory_order_release);
+    listener_active_.store(false);
     closesocket(srv);
     WSACleanup();
 }

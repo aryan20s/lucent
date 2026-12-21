@@ -107,10 +107,10 @@ inline double triangle_wave(double phase_rad) noexcept {
 } // namespace
 
 std::string PadSynth::random_seed() {
-    static thread_local std::mt19937 rng{std::random_device{}()};
-    std::uniform_int_distribution<uint32_t> dist(0, 0xFFFFu);
+    std::random_device rd;
+    const uint32_t v = rd() & 0xFFFFu;
     char buf[16]{};
-    std::snprintf(buf, sizeof(buf), "PAD-%04X", dist(rng));
+    std::snprintf(buf, sizeof(buf), "PAD-%04X", v);
     return std::string(buf);
 }
 

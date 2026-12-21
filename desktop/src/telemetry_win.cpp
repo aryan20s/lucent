@@ -25,27 +25,27 @@ int WindowsTelemetry::vk_to_bucket(uint32_t vk) noexcept {
 }
 
 void WindowsTelemetry::set_mouse_cpi(double cpi) noexcept {
-    mouse_cpi_.store(std::clamp(cpi, 100.0, 30000.0), std::memory_order_relaxed);
+    mouse_cpi_.store(std::clamp(cpi, 100.0, 30000.0));
 }
 
 void WindowsTelemetry::start_calibration() noexcept {
-    cal_dx_.store(0, std::memory_order_relaxed);
-    cal_dy_.store(0, std::memory_order_relaxed);
-    cal_path_milli_.store(0, std::memory_order_relaxed);
-    calibrating_.store(true, std::memory_order_relaxed);
+    cal_dx_.store(0);
+    cal_dy_.store(0);
+    cal_path_milli_.store(0);
+    calibrating_.store(true);
 }
 
 void WindowsTelemetry::stop_calibration() noexcept {
-    calibrating_.store(false, std::memory_order_relaxed);
+    calibrating_.store(false);
 }
 
 double WindowsTelemetry::calibration_raw_counts() const noexcept {
-    return static_cast<double>(cal_path_milli_.load(std::memory_order_relaxed)) / 1000.0;
+    return static_cast<double>(cal_path_milli_.load()) / 1000.0;
 }
 
 double WindowsTelemetry::calibration_straight_counts() const noexcept {
-    const double dx = static_cast<double>(cal_dx_.load(std::memory_order_relaxed));
-    const double dy = static_cast<double>(cal_dy_.load(std::memory_order_relaxed));
+    const double dx = static_cast<double>(cal_dx_.load());
+    const double dy = static_cast<double>(cal_dy_.load());
     return std::hypot(dx, dy);
 }
 
@@ -121,7 +121,7 @@ void WindowsTelemetry::refresh_cached_state() {
 
     const ForegroundInfo fg = PlatformWin::active_foreground_info();
     const bool sensitive = ActivityTracker::is_sensitive_window(fg.exe_name, fg.window_title);
-    sensitive_fg_.store(sensitive, std::memory_order_relaxed);
+    sensitive_fg_.store(sensitive);
 }
 
 LRESULT CALLBACK WindowsTelemetry::wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
@@ -161,28 +161,28 @@ void WindowsTelemetry::handle_raw_input(HRAWINPUT hraw) {
 
         if (moved) {
             const double counts = std::hypot(static_cast<double>(m.lLastX), static_cast<double>(m.lLastY));
-            if (calibrating_.load(std::memory_order_relaxed)) {
-                cal_dx_.fetch_add(m.lLastX, std::memory_order_relaxed);
-                cal_dy_.fetch_add(m.lLastY, std::memory_order_relaxed);
-                cal_path_milli_.fetch_add(static_cast<uint64_t>(counts * 1000.0), std::memory_order_relaxed);
+            if (calibrating_.load()) {
+                cal_dx_.fetch_add(m.lLastX);
+                cal_dy_.fetch_add(m.lLastY);
+                cal_path_milli_.fetch_add(static_cast<uint64_t>(counts * 1000.0));
             }
-            const double cpi = mouse_cpi_.load(std::memory_order_relaxed);
+            const double cpi = mouse_cpi_.load();
             const double meters = (counts / std::max(100.0, cpi)) * 0.0254;
             if (meters > 0.0 && meters < 1.5) {
                 const uint64_t um = static_cast<uint64_t>(meters * 1000000.0);
-                mouse_micrometers_.fetch_add(um, std::memory_order_relaxed);
+                mouse_micrometers_.fetch_add(um);
             }
             if (has_pt) {
-                move_cells_[cell_idx].fetch_add(1, std::memory_order_relaxed);
-                dirty_move_.store(true, std::memory_order_relaxed);
+                move_cells_[cell_idx].fetch_add(1);
+                dirty_move_.store(true);
             }
         }
 
         if (clicked) {
-            clicks_.fetch_add(1, std::memory_order_relaxed);
+            clicks_.fetch_add(1);
             if (has_pt) {
-                click_cells_[cell_idx].fetch_add(1, std::memory_order_relaxed);
-                dirty_click_.store(true, std::memory_order_relaxed);
+                click_cells_[cell_idx].fetch_add(1);
+                dirty_click_.store(true);
             }
         }
     } else if (raw.header.dwType == RIM_TYPEKEYBOARD) {
@@ -201,11 +201,11 @@ void WindowsTelemetry::handle_raw_input(HRAWINPUT hraw) {
             fresh = key_down_ms_[key] == 0 || now_ms - key_down_ms_[key] > kRepeatGapMs;
             key_down_ms_[key] = now_ms;
         }
-        if (fresh && !sensitive_fg_.load(std::memory_order_relaxed)) {
-            total_keys_.fetch_add(1, std::memory_order_relaxed);
+        if (fresh && !sensitive_fg_.load()) {
+            total_keys_.fetch_add(1);
             const int b = vk_to_bucket(k.VKey);
             if (b >= 0 && b < 30) {
-                key_buckets_[static_cast<size_t>(b)].fetch_add(1, std::memory_order_relaxed);
+                key_buckets_[static_cast<size_t>(b)].fetch_add(1);
             }
         }
     }
@@ -213,23 +213,23 @@ void WindowsTelemetry::handle_raw_input(HRAWINPUT hraw) {
 
 TelemetryDelta WindowsTelemetry::drain() {
     TelemetryDelta out{};
-    const uint64_t um = mouse_micrometers_.exchange(0, std::memory_order_relaxed);
+    const uint64_t um = mouse_micrometers_.exchange(0);
     out.mouse_meters = static_cast<double>(um) / 1000000.0;
-    out.clicks = clicks_.exchange(0, std::memory_order_relaxed);
-    out.total_keys = total_keys_.exchange(0, std::memory_order_relaxed);
+    out.clicks = clicks_.exchange(0);
+    out.total_keys = total_keys_.exchange(0);
     for (size_t i = 0; i < 30; ++i) {
-        out.key_buckets[i] = key_buckets_[i].exchange(0, std::memory_order_relaxed);
+        out.key_buckets[i] = key_buckets_[i].exchange(0);
     }
-    if (dirty_move_.exchange(false, std::memory_order_relaxed)) {
+    if (dirty_move_.exchange(false)) {
         out.has_move_samples = true;
         for (size_t i = 0; i < TelemetryDelta::kGridCells; ++i) {
-            out.move_cells[i] = move_cells_[i].exchange(0, std::memory_order_relaxed);
+            out.move_cells[i] = move_cells_[i].exchange(0);
         }
     }
-    if (dirty_click_.exchange(false, std::memory_order_relaxed)) {
+    if (dirty_click_.exchange(false)) {
         out.has_click_samples = true;
         for (size_t i = 0; i < TelemetryDelta::kGridCells; ++i) {
-            out.click_cells[i] = click_cells_[i].exchange(0, std::memory_order_relaxed);
+            out.click_cells[i] = click_cells_[i].exchange(0);
         }
     }
     return out;

@@ -276,8 +276,7 @@ void AppWindow::draw_single_slider(D2D1_RECT_F r, SliderId id, std::wstring_view
 }
 
 void AppWindow::draw_dual_pitch_slider(D2D1_RECT_F r, const PadConfig& cfg) {
-    wchar_t vbuf[48]{};
-    std::swprintf(vbuf, 48, L"%d–%d Hz", static_cast<int>(cfg.min_hz), static_cast<int>(cfg.max_hz));
+    const std::wstring vbuf = std::format(L"{}\u2013{} Hz", static_cast<int>(cfg.min_hz), static_cast<int>(cfg.max_hz));
     draw_text(L"Pitch range", D2D1::RectF(r.left, r.top, r.right, r.top + 16.0f), fmt_small_.Get(), kTextMuted);
     draw_text(vbuf, D2D1::RectF(r.left, r.top, r.right, r.top + 16.0f), fmt_mono_right_.Get(), kAccentCyan);
 
@@ -690,17 +689,11 @@ void AppWindow::draw_tune_panel(D2D1_RECT_F r, PadConfig& target_cfg, bool is_co
     });
 
     draw_dual_pitch_slider(D2D1::RectF(l, r.top + 34.0f, rr, r.top + 68.0f), target_cfg);
-    wchar_t buf[32]{};
-    std::swprintf(buf, 32, L"%.2f s", target_cfg.step_sec);
-    draw_single_slider(D2D1::RectF(l, r.top + 72.0f, mid - 8.0f, r.top + 106.0f), SliderId::Speed, L"Note spacing", buf, target_cfg.step_sec, 0.14f, 0.85f);
-    std::swprintf(buf, 32, L"%d", target_cfg.note_count);
-    draw_single_slider(D2D1::RectF(mid + 8.0f, r.top + 72.0f, rr, r.top + 106.0f), SliderId::Notes, L"Notes", buf, static_cast<float>(target_cfg.note_count), 2.0f, 7.0f);
-    std::swprintf(buf, 32, L"%.2f s", target_cfg.attack_sec);
-    draw_single_slider(D2D1::RectF(l, r.top + 110.0f, mid - 8.0f, r.top + 144.0f), SliderId::Attack, L"Attack", buf, target_cfg.attack_sec, 0.03f, 0.55f);
-    std::swprintf(buf, 32, L"%.1f s", target_cfg.release_sec);
-    draw_single_slider(D2D1::RectF(mid + 8.0f, r.top + 110.0f, rr, r.top + 144.0f), SliderId::Tail, L"Tail", buf, target_cfg.release_sec, 0.6f, 3.5f);
-    std::swprintf(buf, 32, L"%d Hz", static_cast<int>(target_cfg.warmth_hz));
-    draw_single_slider(D2D1::RectF(l, r.top + 148.0f, rr, r.top + 182.0f), SliderId::Warmth, L"Warmth filter", buf, target_cfg.warmth_hz, 300.0f, 3200.0f);
+    draw_single_slider(D2D1::RectF(l, r.top + 72.0f, mid - 8.0f, r.top + 106.0f), SliderId::Speed, L"Note spacing", std::format(L"{:.2f} s", target_cfg.step_sec), target_cfg.step_sec, 0.14f, 0.85f);
+    draw_single_slider(D2D1::RectF(mid + 8.0f, r.top + 72.0f, rr, r.top + 106.0f), SliderId::Notes, L"Notes", std::format(L"{}", target_cfg.note_count), static_cast<float>(target_cfg.note_count), 2.0f, 7.0f);
+    draw_single_slider(D2D1::RectF(l, r.top + 110.0f, mid - 8.0f, r.top + 144.0f), SliderId::Attack, L"Attack", std::format(L"{:.2f} s", target_cfg.attack_sec), target_cfg.attack_sec, 0.03f, 0.55f);
+    draw_single_slider(D2D1::RectF(mid + 8.0f, r.top + 110.0f, rr, r.top + 144.0f), SliderId::Tail, L"Tail", std::format(L"{:.1f} s", target_cfg.release_sec), target_cfg.release_sec, 0.6f, 3.5f);
+    draw_single_slider(D2D1::RectF(l, r.top + 148.0f, rr, r.top + 182.0f), SliderId::Warmth, L"Warmth filter", std::format(L"{} Hz", static_cast<int>(target_cfg.warmth_hz)), target_cfg.warmth_hz, 300.0f, 3200.0f);
 }
 
 void AppWindow::draw_segments_right(const std::vector<std::wstring>& parts, D2D1_RECT_F band, IDWriteTextFormat* fmt, D2D1_COLOR_F col) {

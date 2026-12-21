@@ -478,7 +478,7 @@ bool AppWindow::run_visual_qa(const std::wstring& out_dir) {
         const auto min_y = [&](int minute) { return cal_body_top_ + static_cast<float>(minute) / 60.0f * cal_hour_h_; };
         const auto click_button = [&](const char* id) {
             render(true);
-            const uint64_t hk = hash_id(id, std::strlen(id));
+            const uint64_t hk = hash_cstr(id);
             for (auto it = buttons_.rbegin(); it != buttons_.rend(); ++it) {
                 if (it->hash == hk && it->on_click) { auto cb = it->on_click; cb(); return true; }
             }

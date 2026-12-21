@@ -87,13 +87,29 @@ class LucentGuardService : AccessibilityService() {
     }
     private val sampleSoon = Runnable { sample() }
 
+    // Android holds USER_PRESENT back from apps in the background, so the unlock is watched for
+    private val awaitUnlock = object : Runnable {
+        override fun run() {
+            if (!screenOn) return
+            if ((getSystemService(Context.KEYGUARD_SERVICE) as KeyguardManager).isKeyguardLocked) {
+                handler.postDelayed(this, 500)
+                return
+            }
+            unlocked()
+            handler.removeCallbacks(sampleSoon)
+            handler.post(sampleSoon)
+        }
+    }
+
     private val screen = object : BroadcastReceiver() {
         override fun onReceive(c: Context, i: Intent) {
             when (i.action) {
                 Intent.ACTION_SCREEN_OFF -> {
                     screenOn = false
-                    screenOffAt = System.currentTimeMillis() / 1000
+                    // A glance at the lock screen does not end the time away
+                    if (screenOffAt == 0L) screenOffAt = System.currentTimeMillis() / 1000
                     handler.removeCallbacks(sampler)
+                    handler.removeCallbacks(awaitUnlock)
                     clearShield() // the lock screen is never covered
                     // Away from here on: close the open interval and save it
                     LucentCore.nGuardSample(JSONObject().put("afk", true).toString())
@@ -101,15 +117,10 @@ class LucentGuardService : AccessibilityService() {
                 }
                 Intent.ACTION_SCREEN_ON -> {
                     screenOn = true
-                    val km = getSystemService(Context.KEYGUARD_SERVICE) as KeyguardManager
-                    if (!km.isKeyguardLocked) unlocked() // no lock screen: on is unlocked
+                    handler.removeCallbacks(awaitUnlock)
+                    handler.post(awaitUnlock) // at once when there is no lock screen
                     handler.removeCallbacks(sampler)
                     handler.post(sampler)
-                }
-                Intent.ACTION_USER_PRESENT -> {
-                    unlocked()
-                    handler.removeCallbacks(sampleSoon)
-                    handler.postDelayed(sampleSoon, 500)
                 }
             }
         }
@@ -122,7 +133,6 @@ class LucentGuardService : AccessibilityService() {
         val f = IntentFilter().apply {
             addAction(Intent.ACTION_SCREEN_OFF)
             addAction(Intent.ACTION_SCREEN_ON)
-            addAction(Intent.ACTION_USER_PRESENT)
         }
         if (Build.VERSION.SDK_INT >= 33) registerReceiver(screen, f, Context.RECEIVER_NOT_EXPORTED) else registerReceiver(screen, f)
         handler.post(sampler)
@@ -155,8 +165,8 @@ class LucentGuardService : AccessibilityService() {
         if (runCatching { e.source?.window?.type == AccessibilityWindowInfo.TYPE_INPUT_METHOD }.getOrDefault(false)) return
         when (e.eventType) {
             AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED -> {
-                // Our own shield is not an app the user switched to
-                if (p == packageName && shield != null) return
+                // Our own shield is not an app the user switched to; one of Lucent's screens is
+                if (p == packageName && shield != null && e.className?.toString()?.startsWith(packageName) != true) return
                 // System UI draws over apps without replacing them, so ask which app is still there
                 if (p == "com.android.systemui" || p == "android") switchTo(appInFront() ?: return) else switchTo(p)
                 readUrl(force = true)
@@ -179,16 +189,21 @@ class LucentGuardService : AccessibilityService() {
         lastUrlRead = 0
     }
 
-    /** The app window filling the screen, as Android lists them; null when that cannot be told. */
+    /**
+     * The app window filling the screen, as Android lists them; null when that cannot be told.
+     * Android lists only what can be touched, so behind a dialog the dialog is the lone app window.
+     */
     private fun appInFront(): String? {
         val screen = screenSize()
         val r = Rect()
-        val top = runCatching { windows }.getOrNull().orEmpty().filter { w ->
-            if (w.type != AccessibilityWindowInfo.TYPE_APPLICATION) return@filter false
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && w.isInPictureInPictureMode) return@filter false
+        val apps = runCatching { windows }.getOrNull().orEmpty().filter { w ->
+            w.type == AccessibilityWindowInfo.TYPE_APPLICATION &&
+                !(Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && w.isInPictureInPictureMode)
+        }
+        val top = apps.filter { w ->
             w.getBoundsInScreen(r)
             r.width().toLong() * r.height() > screen.x.toLong() * screen.y / 2
-        }.maxByOrNull { it.layer } ?: return null
+        }.maxByOrNull { it.layer } ?: apps.singleOrNull() ?: return null
         return runCatching { top.root?.packageName?.toString() }.getOrNull()
     }
 
@@ -359,14 +374,13 @@ class LucentGuardService : AccessibilityService() {
             }
         } else {
             btn("Return to Focus", Btn.Primary) {
-                clearShield()
-                performGlobalAction(GLOBAL_ACTION_HOME)
                 openLucent(null, null)
+                clearShield()
             }
             if (LucentCore.session().active || res.optString("source") == "quota") {
-                btn("Appeal…", Btn.Neutral) { clearShield(); performGlobalAction(GLOBAL_ACTION_HOME); openLucent("appeal", event.toString()) }
+                btn("Appeal…", Btn.Neutral) { openLucent("appeal", event.toString()); clearShield() }
             }
-            btn("Emergency Exit…", Btn.Neutral) { clearShield(); performGlobalAction(GLOBAL_ACTION_HOME); openLucent("exit", null) }
+            btn("Emergency Exit…", Btn.Neutral) { openLucent("exit", null); clearShield() }
         }
         buttons.forEachIndexed { i, b -> card.addView(b, Ui.lp().apply { topMargin = px(if (i == 0) 18 else 8) }) }
         root.addView(card, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.CENTER).apply {
@@ -440,11 +454,13 @@ class LucentGuardService : AccessibilityService() {
         resumeMedia()
     }
 
+    // Lucent takes the blocked app's place. Going Home first would race the launch and end on the
+    // home screen with nothing opened, so Home is only the fallback.
     private fun openLucent(action: String?, appeal: String?) {
         val i = Intent(this, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
         if (action != null) i.putExtra("action", action)
         if (appeal != null) i.putExtra("appeal", appeal)
-        runCatching { startActivity(i) }
+        runCatching { startActivity(i) }.onFailure { performGlobalAction(GLOBAL_ACTION_HOME) }
     }
 
     // Android cannot mute one app; taking audio focus pauses what was playing behind the shield.

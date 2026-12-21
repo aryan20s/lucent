@@ -2242,8 +2242,8 @@ std::vector<std::string> SqliteStore::compute_recent_day_buckets(int64_t epoch_s
 
 std::string SqliteStore::generate_id(const char* prefix) {
     static std::atomic<uint64_t> counter{1};
-    static thread_local std::mt19937_64 rng{std::random_device{}()};
-    const uint64_t r = (rng() ^ (counter.fetch_add(1) << 16)) & 0xFFFFFFULL;
+    std::random_device rd;
+    const uint64_t r = (static_cast<uint64_t>(rd()) ^ (counter.fetch_add(1) << 16)) & 0xFFFFFFULL;
     char buf[48]{};
     std::snprintf(buf, sizeof(buf), "%s_%06llx", prefix ? prefix : "id", static_cast<unsigned long long>(r));
     return std::string(buf);

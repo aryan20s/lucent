@@ -530,6 +530,7 @@ private:
     static uint64_t hash_id(const char* s, size_t len) noexcept;
     static uint64_t hash_cstr(const char* s) noexcept {
         uint64_t h = 14695981039346656037ULL;
+        if (!s) return h;
         for (; *s; ++s) {
             h ^= static_cast<uint8_t>(*s);
             h *= 1099511628211ULL;

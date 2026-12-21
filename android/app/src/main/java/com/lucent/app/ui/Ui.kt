@@ -331,7 +331,7 @@ object Ui {
         return String.format(java.util.Locale.US, "%02d:%02d", m / 60, m % 60)
     }
 
-    fun span(start: Int, dur: Int): String = "${hhmm(start)} – ${hhmm(min(start + dur, 1440))}"
+    fun span(start: Int, dur: Int): String = "${hhmm(start)} – ${hhmm(start + dur)}"
 
     fun parseHhmm(s: String): Int {
         val m = Regex("^\\s*(\\d{1,2}):(\\d{2})\\s*$").find(s) ?: return -1

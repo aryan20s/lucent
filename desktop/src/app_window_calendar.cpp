@@ -207,9 +207,7 @@ void AppWindow::cal_ensure_items(int64_t first, int n, int64_t now_s) {
                 it.title_w = W(t.title);
                 if (it.done) it.title_w += L" ✓";
                 it.span_w = W(span_text(o.start_min, o.duration_min));
-                wchar_t sbuf[8]{};
-                std::swprintf(sbuf, 8, L"%02d:%02d", o.start_min / 60, o.start_min % 60);
-                it.start_w = sbuf;
+                it.start_w = std::format(L"{:02d}:{:02d}", o.start_min / 60, o.start_min % 60);
                 cal_items_[static_cast<size_t>(i)].push_back(std::move(it));
             }
         }
@@ -1505,7 +1503,7 @@ void AppWindow::draw_cal_popovers(float w, float h) {
         fill_cached_grad_rrect(p, 12.0f, grad_modal_.Get());
         brush_->SetColor(rgba(186, 224, 255, 0.34f));
         dc_->DrawRoundedRectangle(inset_rrect(p, 12.0f, 1.1f), brush_.Get(), 1.1f);
-        buttons_.push_back(HitButton{p, hash_id(eat_id, std::strlen(eat_id)), []() {}, true});
+        buttons_.push_back(HitButton{p, hash_cstr(eat_id), []() {}, true});
     };
 
     if (cal_qa_.open) {

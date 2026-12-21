@@ -5,6 +5,7 @@
 #include <windowsx.h>
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 
 namespace lucent::win {
@@ -16,18 +17,12 @@ constexpr float kMaxFrameDt = 0.05f;  // longer stalls are treated as one 50 ms 
 constexpr float kSubstep = 0.004f;    // spring integration step, independent of timer rate
 
 int64_t qpc_now() noexcept {
-    LARGE_INTEGER li{};
-    QueryPerformanceCounter(&li);
-    return li.QuadPart;
+    return std::chrono::steady_clock::now().time_since_epoch().count();
 }
 
 int64_t qpc_freq() noexcept {
-    static const int64_t f = [] {
-        LARGE_INTEGER li{};
-        QueryPerformanceFrequency(&li);
-        return std::max<int64_t>(1, li.QuadPart);
-    }();
-    return f;
+    using P = std::chrono::steady_clock::period;
+    return static_cast<int64_t>(P::den / P::num);
 }
 
 } // namespace

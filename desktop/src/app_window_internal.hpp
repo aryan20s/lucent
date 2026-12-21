@@ -5,9 +5,11 @@
 #include "theme.hpp"
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <ctime>
+#include <format>
 #include <string>
 
 namespace lucent::win::detail {
@@ -67,9 +69,7 @@ inline int64_t now_epoch() noexcept {
 }
 
 inline int64_t qpc_now() noexcept {
-    LARGE_INTEGER li{};
-    QueryPerformanceCounter(&li);
-    return li.QuadPart;
+    return std::chrono::steady_clock::now().time_since_epoch().count();
 }
 
 inline float exp_lerp(float cur, float target, float speed, float dt) noexcept {

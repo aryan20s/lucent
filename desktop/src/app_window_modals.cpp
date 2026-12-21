@@ -85,7 +85,7 @@ void AppWindow::draw_dialog_footer(const DialogFrame& f, std::initializer_list<D
     float x = row.right - total;
     for (const auto& a : actions) {
         draw_button(D2D1::RectF(x, row.top, x + a.width, row.bottom), a.label, a.id, a.style, a.on_click, a.enabled);
-        if (a.enabled) footer_btn_hashes_.push_back(hash_id(a.id, std::strlen(a.id)));
+        if (a.enabled) footer_btn_hashes_.push_back(hash_cstr(a.id));
         x += a.width + kGap;
     }
 }
@@ -730,9 +730,7 @@ void AppWindow::draw_modal_composer(const DialogFrame& f) {
             std::wstring warn = comp_hint_overlap_;
             const int now_min = static_cast<int>((now_s - local_epoch_at(today, 0)) / 60);
             if (warn.empty() && comp_rep_kind_ == 0 && comp_date_ == today && st < now_min) {
-                wchar_t wbuf[48]{};
-                std::swprintf(wbuf, 48, L"%02d:%02d has already passed today.", st / 60, st % 60);
-                warn = wbuf;
+                warn = std::format(L"{:02d}:{:02d} has already passed today.", st / 60, st % 60);
             }
             if (!warn.empty()) cy += 4.0f + draw_inline_message_wrapped(ml, cy + 4.0f, br - ml, warn, 1);
             cy += gap;
@@ -1315,21 +1313,16 @@ void AppWindow::draw_modal_calibrate_mouse(const DialogFrame& f) {
     if (measuring) {
         draw_text(L"Slide mouse straight across the reference, then stop (or press Space).",
                   D2D1::RectF(rbox.left + kRowPadX, rbox.top + 10.0f, rbox.right - kRowPadX, rbox.top + 30.0f), fmt_small_.Get(), kAccentMint);
-        wchar_t cnt_buf[48]{};
-        wchar_t est_buf[48]{};
-        std::swprintf(cnt_buf, 48, L"Raw counts: %.0f", straight_cnt);
-        std::swprintf(est_buf, 48, L"Estimated: %.0f DPI", live_cpi);
+        const std::wstring cnt_buf = std::format(L"Raw counts: {:.0f}", straight_cnt);
+        const std::wstring est_buf = std::format(L"Estimated: {:.0f} DPI", live_cpi);
         draw_text(cnt_buf, D2D1::RectF(rbox.left + kRowPadX, rbox.top + 34.0f, (rbox.left + rbox.right) * 0.5f, rbox.bottom - 10.0f), fmt_h2_.Get(), kTextSecondary);
         draw_text(est_buf, D2D1::RectF((rbox.left + rbox.right) * 0.5f, rbox.top + 34.0f, rbox.right - kRowPadX, rbox.bottom - 10.0f), fmt_h2_.Get(), kTextPrimary);
     } else {
         draw_text(L"Place mouse at the start mark, select Start Measuring, slide straight, and stop.",
                   D2D1::RectF(rbox.left + kRowPadX, rbox.top + 10.0f, rbox.right - kRowPadX, rbox.top + 30.0f), fmt_small_.Get(), kTextSecondary);
-        wchar_t mbuf[96]{};
-        if (cal_measured_cpi_ >= 100.0) {
-            std::swprintf(mbuf, 96, L"Measured: %.0f DPI (select Save to apply)", cal_measured_cpi_);
-        } else {
-            std::swprintf(mbuf, 96, L"Active setting: %d DPI", static_cast<int>(std::round(settings_.mouse_cpi)));
-        }
+        const std::wstring mbuf = (cal_measured_cpi_ >= 100.0)
+            ? std::format(L"Measured: {:.0f} DPI (select Save to apply)", cal_measured_cpi_)
+            : std::format(L"Active setting: {} DPI", static_cast<int>(std::round(settings_.mouse_cpi)));
         draw_text(mbuf, D2D1::RectF(rbox.left + kRowPadX, rbox.top + 34.0f, rbox.right - kRowPadX, rbox.bottom - 10.0f), fmt_mono_.Get(), kAccentCyan);
     }
     cy += 68.0f + kFormGap;

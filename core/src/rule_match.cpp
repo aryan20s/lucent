@@ -184,8 +184,10 @@ std::vector<std::string> link_tokens(const std::string& raw) {
         std::string t = cur;
         cur.clear();
         const std::string lo = text::to_lower_ascii(t);
-        if (lo.rfind("https://", 0) == 0) t = t.substr(8);
-        else if (lo.rfind("http://", 0) == 0) t = t.substr(7);
+        if (const size_t sep = lo.find("://"); sep != std::string::npos) {
+            const std::string_view scheme(lo.data(), sep);
+            if (scheme == "https" || scheme == "http") t = t.substr(sep + 3);
+        }
         if (text::to_lower_ascii(t).rfind("www.", 0) == 0) t = t.substr(4);
         while (!t.empty() && std::strchr("/.(\"", t.front())) t.erase(t.begin());
         while (!t.empty() && std::strchr("/)\",;", t.back())) t.pop_back();

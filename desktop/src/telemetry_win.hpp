@@ -37,11 +37,11 @@ public:
     bool is_running() const noexcept { return hwnd_ != nullptr; }
 
     void set_mouse_cpi(double cpi) noexcept;
-    double mouse_cpi() const noexcept { return mouse_cpi_.load(std::memory_order_relaxed); }
+    double mouse_cpi() const noexcept { return mouse_cpi_.load(); }
 
     void start_calibration() noexcept;
     void stop_calibration() noexcept;
-    bool is_calibrating() const noexcept { return calibrating_.load(std::memory_order_relaxed); }
+    bool is_calibrating() const noexcept { return calibrating_.load(); }
     double calibration_raw_counts() const noexcept;
     double calibration_straight_counts() const noexcept;
 

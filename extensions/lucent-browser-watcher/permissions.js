@@ -1,5 +1,5 @@
 const api = typeof browser !== "undefined" ? browser : chrome;
-const SITE_ORIGINS = ["http://*/*", "https://*/*"];
+const SITE_ORIGINS = ["*://*/*"];
 
 const title = document.getElementById("title");
 const text = document.getElementById("text");
@@ -14,11 +14,11 @@ function showGranted() {
 
 api.permissions.contains({ origins: SITE_ORIGINS }).then((ok) => {
   if (ok) showGranted();
-});
+}).catch(() => {});
 
 grant.addEventListener("click", () => {
   // Must be called synchronously from the click so the browser treats it as a user action.
   api.permissions.request({ origins: SITE_ORIGINS }).then((ok) => {
     if (ok) showGranted();
-  });
+  }).catch(() => {});
 });
