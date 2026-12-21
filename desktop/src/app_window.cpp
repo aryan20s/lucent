@@ -26,7 +26,35 @@ uint64_t AppWindow::hash_id(const char* s, size_t len) noexcept {
     return h;
 }
 
-AppWindow::AppWindow(bool use_memory_db) : sched_(db_) {
+namespace {
+
+constexpr const wchar_t* kMainWindowClass = L"LucentV2MainWindow";
+constexpr LRESULT kActivateAccepted = 0x4C55;
+
+UINT activate_message() {
+    static const UINT msg = RegisterWindowMessageW(L"Lucent.ActivateRunningInstance");
+    return msg;
+}
+
+} // namespace
+
+bool AppWindow::activate_running_instance() {
+    const UINT msg = activate_message();
+    if (msg == 0) return false;
+    for (HWND h = nullptr; (h = FindWindowExW(nullptr, h, kMainWindowClass, nullptr)) != nullptr;) {
+        DWORD pid = 0;
+        GetWindowThreadProcessId(h, &pid);
+        AllowSetForegroundWindow(pid);
+        DWORD_PTR reply = 0;
+        if (SendMessageTimeoutW(h, msg, 0, 0, SMTO_ABORTIFHUNG, 1000, &reply) != 0 &&
+            reply == static_cast<DWORD_PTR>(kActivateAccepted)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+AppWindow::AppWindow(bool use_memory_db) : memory_db_(use_memory_db), sched_(db_) {
     using P = std::chrono::steady_clock::period;
     qpc_freq_ = std::max<int64_t>(1, static_cast<int64_t>(P::den / P::num));
     last_qpc_ = qpc_now();
@@ -477,7 +505,7 @@ bool AppWindow::create(HINSTANCE hInstance, int nCmdShow) {
     wc.hIcon = tray_icon_;
     wc.hIconSm = tray_icon_;
     wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
-    wc.lpszClassName = L"LucentV2MainWindow";
+    wc.lpszClassName = kMainWindowClass;
     RegisterClassExW(&wc);
 
     // Restore remembered window size and position (KDE HIG: Remember history)
@@ -1811,6 +1839,22 @@ LRESULT CALLBACK AppWindow::wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
 }
 
 LRESULT AppWindow::handle_message(UINT msg, WPARAM wp, LPARAM lp) {
+    // Broadcast by Explorer when it (re)creates the taskbar; every tray icon must be added again.
+    // Also sent on primary-display DPI changes, where the old icon may survive: remove it first.
+    static const UINT taskbar_created = RegisterWindowMessageW(L"TaskbarCreated");
+    if (taskbar_created != 0 && msg == taskbar_created) {
+        remove_tray_icon();
+        if (settings_.close_to_tray || in_tray_) init_tray_icon();
+        return 0;
+    }
+    // Lucent was launched again: show this window instead of starting a second copy.
+    if (const UINT activate = activate_message(); activate != 0 && msg == activate) {
+        if (memory_db_ || quitting_) return 0;
+        restore_from_tray();
+        PostMessageW(hwnd_, WM_NULL, 0, 0);  // A sent message alone does not wake the idle loop
+        return kActivateAccepted;
+    }
+
     switch (msg) {
     case WM_CLOSE:
         save_window_geometry();

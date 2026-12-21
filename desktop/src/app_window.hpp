@@ -132,6 +132,10 @@ struct HitField {
 
 class AppWindow {
 public:
+    // Shows the window of a Lucent already running on the real database.
+    // False when none answered (still starting, or already shutting down).
+    static bool activate_running_instance();
+
     explicit AppWindow(bool use_memory_db = false);
     ~AppWindow();
 
@@ -553,6 +557,7 @@ private:
     float dpi_ = 96.0f;
     bool wts_registered_ = false;
     bool qa_mode_ = false;
+    bool memory_db_ = false;  // QA and benchmark runs never answer for the real app
     std::wstring qa_capture_path_; // non-empty: render() saves the finished frame here before Present
     bool qa_capture_ok_ = false;
     bool in_tray_ = false;

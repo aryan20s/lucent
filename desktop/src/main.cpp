@@ -2,7 +2,49 @@
 
 #include <windows.h>
 
+#include <optional>
 #include <string>
+
+namespace {
+
+// Held for the life of the process, so two copies never write to the same database.
+class SingleInstance {
+public:
+    SingleInstance() : mutex_(CreateMutexW(nullptr, FALSE, L"Local\\Lucent.SingleInstance")) {
+        // Access denied means a copy with higher rights owns it; any other failure must not block startup.
+        if (!mutex_) {
+            primary_ = GetLastError() != ERROR_ACCESS_DENIED;
+            if (!primary_) lucent::win::AppWindow::activate_running_instance();
+            return;
+        }
+        // The other copy may still be starting (no window yet) or shutting down (mutex about to be freed).
+        constexpr int kAttempts = 50;
+        for (int i = 0; i < kAttempts; ++i) {
+            const DWORD r = WaitForSingleObject(mutex_, i == 0 ? 0 : 100);
+            if (r != WAIT_TIMEOUT) {
+                owned_ = r == WAIT_OBJECT_0 || r == WAIT_ABANDONED;
+                primary_ = true;
+                return;
+            }
+            if (lucent::win::AppWindow::activate_running_instance()) return;
+        }
+    }
+    ~SingleInstance() {
+        if (owned_) ReleaseMutex(mutex_);
+        if (mutex_) CloseHandle(mutex_);
+    }
+    SingleInstance(const SingleInstance&) = delete;
+    SingleInstance& operator=(const SingleInstance&) = delete;
+
+    bool primary() const noexcept { return primary_; }
+
+private:
+    HANDLE mutex_ = nullptr;
+    bool owned_ = false;
+    bool primary_ = false;
+};
+
+} // namespace
 
 int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE /*hPrevInstance*/, PWSTR pCmdLine, int nCmdShow) {
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
@@ -28,6 +70,10 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE /*hPrevInstance*/, PWSTR pCmd
         while (!qa_dir.empty() && (qa_dir.front() == L' ' || qa_dir.front() == L'"')) qa_dir.erase(qa_dir.begin());
         while (!qa_dir.empty() && (qa_dir.back() == L' ' || qa_dir.back() == L'"')) qa_dir.pop_back();
     }
+
+    // Declared before the app, so the mutex is released only after the database is closed.
+    std::optional<SingleInstance> instance;
+    if (qa_dir.empty() && !instance.emplace().primary()) return 0;
 
     lucent::win::AppWindow app(/*use_memory_db=*/!qa_dir.empty());
     if (!app.create(hInstance, qa_dir.empty() ? nCmdShow : SW_SHOWNORMAL)) {
