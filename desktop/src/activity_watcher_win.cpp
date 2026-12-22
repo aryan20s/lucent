@@ -220,16 +220,16 @@ std::string ActivityWatcherWin::evaluate_browser_tab_json(const std::string& url
     tgt.window_title = title;
 
     const GuardDecision dec = GuardEngine::evaluate(
-        tgt, policy_.session, policy_.services, policy_.used_sec_by_service,
-        policy_.category_rules, policy_cache_, policy_.utility_unlocked, &policy_.offline_blocked);
+        tgt, policy_.session, policy_.category_rules, policy_.used_sec_by_service,
+        policy_cache_, policy_.utility_unlocked, &policy_.offline_blocked);
 
     if (dec.verdict != GuardVerdict::Block) {
         // A usage check-in for this tab's service: shown in the tab, which keeps playing
         if (dec.verdict == GuardVerdict::Allow && dec.source == "quota" && policy_.checkin_mark > 0 &&
             !dec.matched_service_id.empty() && dec.matched_service_id == policy_.checkin_service_id) {
-            const auto svc = std::find_if(policy_.services.begin(), policy_.services.end(),
-                                          [&](const ServiceGroup& g) { return g.id == dec.matched_service_id; });
-            if (svc != policy_.services.end()) {
+            const auto svc = std::find_if(policy_.category_rules.begin(), policy_.category_rules.end(),
+                                          [&](const CategoryRule& g) { return g.id == dec.matched_service_id; });
+            if (svc != policy_.category_rules.end()) {
                 std::string out = "{\"ok\":true,\"blocked\":false,\"checkin\":true";
                 append_prompt_json(out, GuardEngine::checkin_prompt(*svc, dec.quota_used_sec));
                 out += ",\"serviceId\":\"";
@@ -244,7 +244,7 @@ std::string ActivityWatcherWin::evaluate_browser_tab_json(const std::string& url
     }
 
     int checkin_every = 0;
-    for (const auto& g : policy_.services) {
+    for (const auto& g : policy_.category_rules) {
         if (g.id == dec.matched_service_id) checkin_every = g.checkin_every_sec;
     }
     const std::string target_lbl = !dec.matched_service_name.empty()

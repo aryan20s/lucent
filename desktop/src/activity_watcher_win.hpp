@@ -33,9 +33,8 @@ struct BrowserGuardPolicy {
     bool enforcement_enabled = true;
     bool utility_unlocked = false;
     ActiveSession session{};
-    std::vector<ServiceGroup> services;
+    std::vector<CategoryRule> category_rules; // with their daily limits
     std::unordered_map<std::string, int64_t> used_sec_by_service;
-    std::vector<CategoryRule> category_rules;
     std::vector<GuardEntry> cache_entries;
     std::unordered_set<std::string> offline_blocked;
     std::string checkin_service_id; // usage check-in waiting for an answer, shown in the service's tabs

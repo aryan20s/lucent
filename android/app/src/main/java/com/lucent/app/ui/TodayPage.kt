@@ -212,14 +212,9 @@ class TodayPage(host: MainActivity) : Page(host) {
             Reminders.dispatch(host, com.lucent.app.ReminderData.list(after))
         }
 
-        /** Starts a shelf item as a session: Pending is Work, Hobbies Hobby, the rest Fun. */
+        /** Starts a shelf item as a session that counts as its shelf's life bucket. */
         fun startShelf(host: MainActivity, item: ShelfItem, tiny: Boolean) {
-            val bucket = when (item.kind) {
-                0 -> 0
-                3 -> 1
-                else -> 2
-            }
-            LucentCore.startAdHoc(item.title, item.tinyAction, item.launchTarget, bucket,
+            LucentCore.startAdHoc(item.title, item.tinyAction, item.launchTarget, item.bucket,
                 if (tiny) 5 else item.estMinutes, tiny, source = "shelf")
             if (item.launchTarget.isNotEmpty()) IntentLauncher.launch(host, item.launchTarget)
             host.selectTab(MainActivity.TAB_TODAY)

@@ -45,6 +45,17 @@ inline D2D1_COLOR_F bucket_color(LifeBucket b) noexcept {
     }
 }
 
+// The colour of a category wherever it shows: timeline, breakdown, badges and the rules list. A custom
+// category takes its life bucket's colour; time in no bucket stays grey.
+inline D2D1_COLOR_F category_color(const std::string& cat, LifeBucket b, bool afk) noexcept {
+    using namespace lucent::ui::theme;
+    if (afk) return rgba(120, 144, 174, 0.35f);
+    if (cat == "Mindless Drift") return kBucketDrift;
+    if (cat == "Communication") return kAccentAmber;
+    if (cat == "System" || b == LifeBucket::Rest) return rgba(154, 186, 224, 0.72f);
+    return bucket_color(b);
+}
+
 // Card title band from `left` to `right`, at the shared title offset of card `c`.
 inline D2D1_RECT_F card_title_band(D2D1_RECT_F c, float left, float right) noexcept {
     using namespace lucent::ui::theme;

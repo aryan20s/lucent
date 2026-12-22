@@ -1,5 +1,6 @@
 #pragma once
 
+#include "lucent/activity_files.hpp"
 #include "lucent/types.hpp"
 
 #include <mutex>
@@ -12,7 +13,8 @@ struct sqlite3;
 
 namespace lucent {
 
-// Embedded SQLite3 (WAL mode) persistence layer shared across Windows & Android.
+// Embedded SQLite3 (WAL mode) persistence layer shared across Windows & Android. The database holds what the
+// user makes and small records; activity and limit usage are in files of their own beside it (ActivityFiles).
 class SqliteStore {
 public:
     SqliteStore() = default;
@@ -27,6 +29,8 @@ public:
     void close();
     bool is_open() const noexcept;
     std::string last_error() const;
+    // Names this device's activity files: "desktop-3fa9c1", made once per database.
+    std::string device_id() const;
 
     // Tasks CRUD
     std::vector<TaskBlock> list_tasks() const;
@@ -51,20 +55,24 @@ public:
     bool delete_habit(const std::string& id);
     bool mark_habit_fired(const std::string& id, int64_t epoch_s);
 
-    // Personal Shelves (Pending, To-Watch, To-Play, Hobbies) CRUD
-    std::vector<ShelfItem> list_shelf_items(std::optional<ShelfKind> kind_filter = std::nullopt) const;
+    // Personal Shelves: the user's lists, in order, and the items on them
+    std::vector<Shelf> list_shelves() const;
+    // Adds or changes a list; returns its id, or -1 on failure.
+    int upsert_shelf(const Shelf& shelf);
+    bool delete_shelf(int id); // and its items
+    // What is wrong with a list's name, or empty: every list needs one of its own.
+    static std::string shelf_name_problem(const std::vector<Shelf>& shelves, int id, const std::string& name);
+    std::vector<ShelfItem> list_shelf_items() const;
     bool upsert_shelf_item(const ShelfItem& item);
     bool delete_shelf_item(const std::string& id);
     // Advances episode/part progress (e.g. "Ep 12" -> "Ep 13") and returns updated cursor.
     std::string advance_shelf_progress(const std::string& id);
 
-    // Unified Cross-Device Service Quotas + CRDT Interval-Union Usage Spans
-    std::vector<ServiceGroup> list_service_groups() const;
-    bool upsert_service_group(const ServiceGroup& grp);
-    bool delete_service_group(const std::string& id);
+    // Time spent toward the daily limits of category rules (service_id is the rule's id): CRDT interval-union spans
     bool add_usage_span(const UsageSpan& span);
     std::vector<UsageSpan> list_usage_spans(const std::vector<std::string>& day_buckets) const;
-    bool clear_usage_spans_for_day(const std::string& day_bucket);
+    // Use per limit and day, each as one span of that length: what Progress judges limits by.
+    std::vector<UsageSpan> list_limit_totals(const std::vector<std::string>& day_buckets) const;
     // Computes exact interval-union used seconds for a service on a given 4AM day bucket
     // (excludes contextual_exempt spans, never double-counts overlapping PC + phone spans).
     int64_t compute_used_seconds(const std::string& service_id, const std::string& day_bucket) const;
@@ -75,15 +83,23 @@ public:
     bool delete_decision_cache_entry(const std::string& context_cluster, const std::string& target);
     bool clear_decision_cache();
 
-    // Phase 4: Native ActivityWatch Replacement (coalesced activity events + category rules)
+    // Activity tracking (coalesced activity events + category rules)
     bool upsert_activity_event(ActivityEvent& ev);
     int insert_activity_events_bulk(const std::vector<ActivityEvent>& events);
     std::vector<ActivityEvent> list_activity_events(const std::vector<std::string>& day_buckets,
                                                     const std::string& filter_query = "") const;
+    // The same time added up: per window, and per hour and category. Each total is one event of that length.
+    std::vector<ActivityEvent> list_window_totals(const std::vector<std::string>& day_buckets) const;
+    std::vector<ActivityEvent> list_hour_totals(const std::vector<std::string>& day_buckets) const;
+    ActivitySummary activity_summary(const std::vector<std::string>& day_buckets, const std::string& filter_query = "",
+                                     size_t max_items = 12) const;
+    // Category rules with their optional daily limits, in matching order: the newest first.
     std::vector<CategoryRule> list_category_rules() const;
     bool upsert_category_rule(const CategoryRule& rule);
+    // Adds the built-in category rules once per database; true when it did, so history can be sorted again.
+    bool add_default_category_rules();
     bool delete_category_rule(const std::string& id);
-    // Re-runs ActivityTracker::classify on all stored non-AFK activity_events in one WAL transaction.
+    // Puts all recorded activity in the categories these rules give it; returns how many events changed.
     int reclassify_activity_events(const std::vector<CategoryRule>& user_rules);
 
     // Real Completed & Partial Focus Sessions (for Productivity & Progress statistics)
@@ -117,8 +133,7 @@ public:
     PersistedTelemetry load_telemetry(const std::string& today_bucket) const;
     bool save_telemetry(const PersistedTelemetry& t);
 
-    // Batched periodic flush: writes any dirty telemetry, open activity event, and open usage span
-    // inside a SINGLE SQLite WAL transaction to minimize disk I/O.
+    // Batched periodic flush: writes any dirty telemetry, open activity event, and open usage span.
     bool flush_periodic_batch(const PersistedTelemetry* telemetry_opt,
                               ActivityEvent* activity_opt,
                               const UsageSpan* span_opt);
@@ -154,13 +169,20 @@ private:
     // Services, block whitelists and category rules saved as free text get separate match rules
     // (rule_match.hpp), and their old columns are dropped.
     void migrate_match_rules_locked();
+    void merge_limits_into_rules_locked();
+    std::vector<CategoryRule> list_category_rules_locked() const;
+    bool upsert_category_rule_locked(const CategoryRule& rule);
     std::vector<std::string> column_names_locked(const char* table) const;
     bool save_telemetry_locked(const PersistedTelemetry& t);
-    bool upsert_activity_event_locked(ActivityEvent& ev);
-    bool add_usage_span_locked(const UsageSpan& span);
+    std::string load_device_id_locked();
+    // Activity and limit usage were tables here: they move to files of their own, with time that was
+    // counted twice taken out. The tables go once every month is stored.
+    bool move_activity_to_files_locked();
 
     mutable std::mutex mu_;
     sqlite3* db_ = nullptr;
+    std::string device_id_;
+    mutable ActivityFiles files_; // reading opens and closes month files
     std::string last_error_;
 };
 

@@ -2,7 +2,9 @@
 #include "lucent/activity.hpp"
 #include "lucent/pad_synth.hpp"
 #include "lucent/recurrence.hpp"
+#include "lucent/categories.hpp"
 #include "lucent/rule_match.hpp"
+#include "lucent/text_util.hpp"
 
 #include "sqlite3.h"
 
@@ -56,7 +58,7 @@ PadConfig pad_from_cols(sqlite3_stmt* st, int base_col) {
     return PadSynth::sanitized(p);
 }
 
-// The eight MatchRules columns of service_groups, tasks and category_rules, always in this order.
+// The eight MatchRules columns of tasks and category_rules, always in this order.
 #define LUCENT_RULE_COLS \
     "match_exe, match_title, match_url, match_package, except_exe, except_title, except_url, except_package"
 #define LUCENT_RULE_PARAMS "?,?,?,?,?,?,?,?"
@@ -85,6 +87,10 @@ void bind_rules(sqlite3_stmt* st, int base_idx, const MatchRules& r) {
     for (int i = 0; i < 8; ++i) bind_text(st, base_idx + i, *fields[i]);
 }
 
+// Ids 0 to 3 are what items were stored with when these four were the only lists.
+constexpr const char* kDefaultShelvesSql =
+    "INSERT INTO shelves (id, name, bucket, position) VALUES (0, 'Pending', 0, 0), (1, 'To-Watch', 2, 1), (2, 'To-Play', 2, 2), (3, 'Hobbies', 1, 3);";
+
 } // namespace
 
 SqliteStore::~SqliteStore() {
@@ -93,6 +99,7 @@ SqliteStore::~SqliteStore() {
 
 bool SqliteStore::open(const std::string& db_path, bool seed_if_empty) {
     std::lock_guard<std::mutex> lock(mu_);
+    files_.close();
     if (db_) {
         sqlite3_close(db_);
         db_ = nullptr;
@@ -122,6 +129,9 @@ bool SqliteStore::open(const std::string& db_path, bool seed_if_empty) {
     if (!init_schema_locked()) {
         return false;
     }
+    device_id_ = load_device_id_locked();
+    if (files_.open(db_path, device_id_, list_category_rules_locked())) move_activity_to_files_locked();
+    else last_error_ = "The activity files could not be opened";
 
     if (seed_if_empty) {
         sqlite3_stmt* st = nullptr;
@@ -141,6 +151,7 @@ bool SqliteStore::open(const std::string& db_path, bool seed_if_empty) {
 
 void SqliteStore::close() {
     std::lock_guard<std::mutex> lock(mu_);
+    files_.close();
     if (db_) {
         sqlite3_close(db_);
         db_ = nullptr;
@@ -155,6 +166,11 @@ bool SqliteStore::is_open() const noexcept {
 std::string SqliteStore::last_error() const {
     std::lock_guard<std::mutex> lock(mu_);
     return last_error_;
+}
+
+std::string SqliteStore::device_id() const {
+    std::lock_guard<std::mutex> lock(mu_);
+    return device_id_;
 }
 
 bool SqliteStore::exec_sql_locked(const char* sql) {
@@ -295,39 +311,6 @@ bool SqliteStore::init_schema_locked() {
             completed INTEGER NOT NULL DEFAULT 0
         );
 
-        CREATE TABLE IF NOT EXISTS service_groups (
-            id TEXT PRIMARY KEY,
-            name TEXT NOT NULL,
-            daily_limit_sec INTEGER NOT NULL DEFAULT 900,
-            sitting_limit_sec INTEGER NOT NULL DEFAULT 300,
-            cooldown_sec INTEGER NOT NULL DEFAULT 1800,
-            reset_hour_local INTEGER NOT NULL DEFAULT 4,
-            exempt_when_on_task INTEGER NOT NULL DEFAULT 0,
-            checkin_every_sec INTEGER NOT NULL DEFAULT 0,
-            match_exe TEXT NOT NULL DEFAULT '',
-            match_title TEXT NOT NULL DEFAULT '',
-            match_url TEXT NOT NULL DEFAULT '',
-            match_package TEXT NOT NULL DEFAULT '',
-            except_exe TEXT NOT NULL DEFAULT '',
-            except_title TEXT NOT NULL DEFAULT '',
-            except_url TEXT NOT NULL DEFAULT '',
-            except_package TEXT NOT NULL DEFAULT ''
-        );
-
-        CREATE TABLE IF NOT EXISTS usage_spans (
-            span_id TEXT PRIMARY KEY,
-            service_id TEXT NOT NULL,
-            device_id TEXT NOT NULL,
-            day_bucket TEXT NOT NULL,
-            start_epoch_s INTEGER NOT NULL,
-            end_epoch_s INTEGER NOT NULL,
-            contextual_exempt INTEGER NOT NULL DEFAULT 0,
-            match_kind TEXT NOT NULL DEFAULT '',
-            match_text TEXT NOT NULL DEFAULT '',
-            match_app TEXT NOT NULL DEFAULT ''
-        );
-        CREATE INDEX IF NOT EXISTS idx_usage_spans_svc_day ON usage_spans(service_id, day_bucket);
-
         CREATE TABLE IF NOT EXISTS decision_cache (
             cache_key TEXT PRIMARY KEY,
             context_cluster TEXT NOT NULL,
@@ -338,31 +321,6 @@ bool SqliteStore::init_schema_locked() {
             category TEXT NOT NULL,
             pinned INTEGER NOT NULL DEFAULT 0
         );
-
-        CREATE TABLE IF NOT EXISTS activity_slices (
-            bucket_ts INTEGER PRIMARY KEY,
-            app_id TEXT NOT NULL,
-            category TEXT NOT NULL,
-            key_count INTEGER NOT NULL DEFAULT 0,
-            mouse_meters REAL NOT NULL DEFAULT 0.0
-        );
-
-        CREATE TABLE IF NOT EXISTS activity_events (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            day_bucket TEXT NOT NULL,
-            start_epoch_s INTEGER NOT NULL,
-            end_epoch_s INTEGER NOT NULL,
-            app_exe TEXT NOT NULL,
-            window_title TEXT NOT NULL,
-            domain TEXT NOT NULL DEFAULT '',
-            url TEXT NOT NULL DEFAULT '',
-            category TEXT NOT NULL DEFAULT 'Uncategorized',
-            bucket INTEGER NOT NULL DEFAULT 0,
-            is_afk INTEGER NOT NULL DEFAULT 0
-        );
-        CREATE INDEX IF NOT EXISTS idx_activity_day_start ON activity_events(day_bucket, start_epoch_s);
-        CREATE INDEX IF NOT EXISTS idx_activity_app ON activity_events(day_bucket, app_exe);
-        CREATE INDEX IF NOT EXISTS idx_activity_domain ON activity_events(day_bucket, domain);
 
         CREATE TABLE IF NOT EXISTS category_rules (
             id TEXT PRIMARY KEY,
@@ -434,6 +392,12 @@ bool SqliteStore::init_schema_locked() {
             fired_epoch_s INTEGER NOT NULL
         );
 
+        CREATE TABLE IF NOT EXISTS device (
+            id INTEGER PRIMARY KEY CHECK (id = 1),
+            name TEXT NOT NULL,
+            activity_import TEXT NOT NULL DEFAULT ''
+        );
+
         INSERT OR IGNORE INTO app_settings (id) VALUES (1);
         INSERT OR IGNORE INTO telemetry_state (id) VALUES (1);
     )SQL";
@@ -485,6 +449,7 @@ bool SqliteStore::init_schema_locked() {
         }
     }
     exec_sql_locked("ALTER TABLE tasks ADD COLUMN start_date TEXT NOT NULL DEFAULT '';");
+    // service_groups held the daily limits before they became part of category rules (merged below)
     exec_sql_locked("ALTER TABLE service_groups ADD COLUMN checkin_every_sec INTEGER NOT NULL DEFAULT 0;");
     // Added together with start_date: only a database from before repeat rules gets this column now
     if (exec_sql_locked("ALTER TABLE tasks ADD COLUMN repeat_rule TEXT NOT NULL DEFAULT '';")) {
@@ -499,8 +464,22 @@ bool SqliteStore::init_schema_locked() {
             exec_sql_locked(add.c_str());
         }
     }
+    exec_sql_locked("ALTER TABLE category_rules ADD COLUMN name TEXT NOT NULL DEFAULT '';");
+    exec_sql_locked("ALTER TABLE category_rules ADD COLUMN daily_limit_sec INTEGER NOT NULL DEFAULT -1;");
+    exec_sql_locked("ALTER TABLE category_rules ADD COLUMN checkin_every_sec INTEGER NOT NULL DEFAULT 0;");
     migrate_match_rules_locked();
-    exec_sql_locked("DROP TABLE IF EXISTS service_mappings;"); // never used
+    merge_limits_into_rules_locked();
+    exec_sql_locked("DROP TABLE IF EXISTS service_mappings; DROP TABLE IF EXISTS activity_slices;"); // never used
+    // Created with its four lists once, so a list the user deletes stays deleted
+    if (column_names_locked("shelves").empty()) {
+        const std::string make = std::string("BEGIN IMMEDIATE; "
+            "CREATE TABLE shelves (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL, bucket INTEGER NOT NULL DEFAULT 2, "
+            "position INTEGER NOT NULL DEFAULT 0); ") + kDefaultShelvesSql + " COMMIT;";
+        if (!exec_sql_locked(make.c_str())) {
+            exec_sql_locked("ROLLBACK;");
+            return false;
+        }
+    }
     return true;
 }
 
@@ -577,6 +556,172 @@ void SqliteStore::migrate_match_rules_locked() {
         }
         exec_sql_locked(ok ? "COMMIT;" : "ROLLBACK;");
     }
+}
+
+// Limits were a list of their own, matched beside the category rules. Each becomes the limit of the rule
+// with the same matches, or a rule of its own in the category its apps and sites are in. Recorded use
+// stays with it. All or nothing: the old table goes in the same transaction.
+void SqliteStore::merge_limits_into_rules_locked() {
+    if (column_names_locked("service_groups").empty()) return;
+    sqlite3_stmt* st = nullptr;
+    if (sqlite3_prepare_v2(db_, "SELECT id, name, daily_limit_sec, checkin_every_sec, " LUCENT_RULE_COLS " FROM service_groups ORDER BY id ASC;",
+                           -1, &st, nullptr) != SQLITE_OK) return;
+    std::vector<CategoryRule> limits;
+    while (sqlite3_step(st) == SQLITE_ROW) {
+        CategoryRule g{};
+        g.id = col_text(st, 0);
+        g.name = col_text(st, 1);
+        g.daily_limit_sec = std::max(0, sqlite3_column_int(st, 2));
+        g.checkin_every_sec = std::max(0, sqlite3_column_int(st, 3));
+        g.rules = rules_from_cols(st, 4);
+        if (rule_match::has_rules(g.rules)) limits.push_back(std::move(g)); // one without rules never applied
+    }
+    sqlite3_finalize(st);
+    // Limits used to be asked before categories, app limits first and then in id order: added last to
+    // first, each goes before every older rule
+    std::stable_sort(limits.begin(), limits.end(), [](const CategoryRule& a, const CategoryRule& b) {
+        const auto names_app = [](const CategoryRule& r) { return !r.rules.exe.empty() || !r.rules.package.empty(); };
+        return names_app(a) && !names_app(b);
+    });
+
+    const bool has_use = !column_names_locked("usage_spans").empty(); // still here: activity moves out after this
+    const std::vector<CategoryRule> rules = list_category_rules_locked();
+    int top = rules.empty() ? 0 : rules.front().priority;
+    std::unordered_set<std::string> taken;
+    if (!exec_sql_locked("BEGIN IMMEDIATE;")) return;
+    bool ok = true;
+    for (auto it = limits.rbegin(); it != limits.rend(); ++it) {
+        CategoryRule r = *it;
+        r.priority = --top;
+        const auto same = std::find_if(rules.begin(), rules.end(), [&](const CategoryRule& c) {
+            return taken.count(c.id) == 0 && rule_match::tidy(c.rules) == rule_match::tidy(r.rules);
+        });
+        if (same != rules.end()) {
+            taken.insert(same->id);
+            r.id = same->id;
+            r.category = same->category;
+            r.bucket = same->bucket;
+            ok = ok && (!has_use || sqlite3_prepare_v2(db_, "UPDATE usage_spans SET service_id=? WHERE service_id=?;", -1, &st, nullptr) == SQLITE_OK);
+            if (ok && has_use) {
+                bind_text(st, 1, r.id);
+                bind_text(st, 2, it->id);
+                ok = sqlite3_step(st) == SQLITE_DONE;
+                sqlite3_finalize(st);
+            }
+        } else {
+            categories::categorize_limit(r, rules);
+        }
+        ok = ok && upsert_category_rule_locked(r);
+    }
+    ok = ok && exec_sql_locked("DROP TABLE service_groups;");
+    exec_sql_locked(ok ? "COMMIT;" : "ROLLBACK;");
+}
+
+std::string SqliteStore::load_device_id_locked() {
+    const auto read = [&]() {
+        std::string name;
+        sqlite3_stmt* st = nullptr;
+        if (sqlite3_prepare_v2(db_, "SELECT name FROM device WHERE id=1;", -1, &st, nullptr) == SQLITE_OK) {
+            if (sqlite3_step(st) == SQLITE_ROW) name = col_text(st, 0);
+            sqlite3_finalize(st);
+        }
+        return name;
+    };
+    std::string name = read();
+    if (!name.empty()) return name;
+#ifdef __ANDROID__
+    const std::string made = generate_id("phone");
+#else
+    const std::string made = generate_id("desktop");
+#endif
+    name = made;
+    std::replace(name.begin(), name.end(), '_', '-');
+    exec_sql_locked(("INSERT OR IGNORE INTO device (id, name) VALUES (1, '" + name + "');").c_str());
+    return read();
+}
+
+bool SqliteStore::move_activity_to_files_locked() {
+    const bool has_events = !column_names_locked("activity_events").empty();
+    const bool has_spans = !column_names_locked("usage_spans").empty();
+    if (!has_events && !has_spans) return true;
+    sqlite3_stmt* st = nullptr;
+
+    // Names this move, so one that was cut short continues with the months it had not stored
+    exec_sql_locked(("UPDATE device SET activity_import='" + generate_id("move") + "' WHERE activity_import='';").c_str());
+    std::string token;
+    int reset_hour = 4;
+    if (sqlite3_prepare_v2(db_, "SELECT activity_import, daily_reset_hour FROM device, app_settings;", -1, &st, nullptr) == SQLITE_OK) {
+        if (sqlite3_step(st) == SQLITE_ROW) {
+            token = col_text(st, 0);
+            reset_hour = sqlite3_column_int(st, 1);
+        }
+        sqlite3_finalize(st);
+    }
+    if (token.empty()) return false;
+
+    // A day that is not a date (never written by the apps) is worked out from the start
+    const std::string day_expr = "CASE WHEN day_bucket GLOB '[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]' THEN day_bucket ELSE "
+                                 "strftime('%Y-%m-%d', start_epoch_s-" + std::to_string(reset_hour * 3600) + ", 'unixepoch', 'localtime') END";
+    const auto rows_of = [&](const std::string& sql, const std::string& month, auto&& take) {
+        if (sqlite3_prepare_v2(db_, sql.c_str(), -1, &st, nullptr) != SQLITE_OK) return false;
+        bind_text(st, 1, month);
+        int rc = 0;
+        while ((rc = sqlite3_step(st)) == SQLITE_ROW) take();
+        sqlite3_finalize(st);
+        return rc == SQLITE_DONE;
+    };
+    std::vector<std::string> months;
+    for (const std::string table : {"activity_events", "usage_spans"}) {
+        if (table == "activity_events" ? !has_events : !has_spans) continue;
+        if (!rows_of("SELECT DISTINCT substr(" + day_expr + ", 1, 7) FROM " + table + " WHERE ?1='';", "", [&]() { months.push_back(col_text(st, 0)); })) return false;
+    }
+    std::sort(months.begin(), months.end());
+    months.erase(std::unique(months.begin(), months.end()), months.end());
+
+    const std::vector<CategoryRule> rules = list_category_rules_locked();
+    for (const std::string& month : months) {
+        std::vector<ActivityEvent> events;
+        std::vector<UsageSpan> spans;
+        if (has_events && !rows_of("SELECT id, " + day_expr + " AS day, start_epoch_s, end_epoch_s, app_exe, window_title, domain, url, is_afk FROM activity_events "
+                                   "WHERE substr(day, 1, 7)=? AND end_epoch_s>start_epoch_s ORDER BY start_epoch_s, id;", month, [&]() {
+                ActivityEvent ev{};
+                ev.id = sqlite3_column_int64(st, 0);
+                ev.start_epoch_s = sqlite3_column_int64(st, 2);
+                ev.end_epoch_s = sqlite3_column_int64(st, 3);
+                ev.day_bucket = col_text(st, 1);
+                ev.app_exe = col_text(st, 4);
+                ev.window_title = col_text(st, 5);
+                ev.domain = col_text(st, 6);
+                ev.url = col_text(st, 7);
+                ev.is_afk = sqlite3_column_int(st, 8) != 0;
+                events.push_back(std::move(ev));
+            })) return false;
+        if (has_spans && !rows_of("SELECT service_id, " + day_expr + " AS day, start_epoch_s, end_epoch_s, contextual_exempt, match_kind, match_text, match_app "
+                                  "FROM usage_spans WHERE substr(day, 1, 7)=? AND end_epoch_s>start_epoch_s ORDER BY start_epoch_s;", month, [&]() {
+                UsageSpan s{};
+                s.service_id = col_text(st, 0);
+                s.start_epoch_s = sqlite3_column_int64(st, 2);
+                s.end_epoch_s = sqlite3_column_int64(st, 3);
+                s.day_bucket = col_text(st, 1);
+                s.contextual_exempt = sqlite3_column_int(st, 4) != 0;
+                s.match_kind = col_text(st, 5);
+                s.match_text = col_text(st, 6);
+                s.match_app = col_text(st, 7);
+                spans.push_back(std::move(s));
+            })) return false;
+        if (events.empty() && spans.empty()) continue;
+        if (!files_.import_month(token, ActivityTracker::without_overlaps(std::move(events)), spans, rules)) {
+            last_error_ = "Activity of " + month + " could not be moved; it is still in the database";
+            return false;
+        }
+    }
+    if (!exec_sql_locked("BEGIN IMMEDIATE; DROP TABLE IF EXISTS activity_events; DROP TABLE IF EXISTS usage_spans; "
+                         "UPDATE device SET activity_import=''; COMMIT;")) {
+        exec_sql_locked("ROLLBACK;");
+        return false;
+    }
+    exec_sql_locked("VACUUM; PRAGMA wal_checkpoint(TRUNCATE);"); // the file itself shrinks now, not at some later write
+    return true;
 }
 
 // Weekday masks become weekly RRULEs, and every one-off block gets the date it would next run:
@@ -676,14 +821,6 @@ void SqliteStore::seed_defaults_locked() {
         ('s6', 2, 'Hades II', 25, 'Med', 'Run 14', 'steam://rungameid/1145350', 'Play 1 room (5m)'),
         ('s7', 3, 'Blender Donut Pt.4', 30, 'Med', 'Pt.4', 'https://www.blender.org', 'Add 1 mesh (5m)'),
         ('s8', 3, 'Guitar Chord Changes', 15, 'Low', 'Day 6', 'https://www.justinguitar.com', 'Play 1 chord (2m)');
-
-        INSERT OR IGNORE INTO service_groups (
-            id, name, match_url, match_package, daily_limit_sec, sitting_limit_sec, cooldown_sec, reset_hour_local, exempt_when_on_task
-        ) VALUES
-        ('svc_x', 'X / Twitter', '^https://(www\.)?x\.com/', '^com\.twitter\.android$', 900, 300, 1800, 4, 0),
-        ('svc_shorts', 'Short-Form Video', '^https://(www\.)?(tiktok\.com|youtube\.com/shorts|instagram\.com/reels)', '', 1200, 300, 1800, 4, 0),
-        ('svc_yt', 'YouTube Drift', '^https://(www\.)?youtube\.com/', '^com\.google\.android\.youtube$', 1800, 900, 1200, 4, 1),
-        ('svc_reddit', 'Reddit', '^https://(www\.)?reddit\.com/', '^com\.reddit\.frontpage$', 900, 300, 1800, 4, 0);
     )SQL";
     exec_sql_locked(seed_tasks);
 }
@@ -1109,26 +1246,69 @@ bool SqliteStore::mark_habit_fired(const std::string& id, int64_t epoch_s) {
     return ok;
 }
 
-std::vector<ShelfItem> SqliteStore::list_shelf_items(std::optional<ShelfKind> kind_filter) const {
+std::vector<Shelf> SqliteStore::list_shelves() const {
+    std::lock_guard<std::mutex> lock(mu_);
+    std::vector<Shelf> out;
+    sqlite3_stmt* st = nullptr;
+    if (!db_ || sqlite3_prepare_v2(db_, "SELECT id, name, bucket, position FROM shelves ORDER BY position ASC, id ASC;", -1, &st, nullptr) != SQLITE_OK) return out;
+    while (sqlite3_step(st) == SQLITE_ROW) {
+        out.push_back(Shelf{sqlite3_column_int(st, 0), col_text(st, 1),
+                            static_cast<LifeBucket>(std::clamp(sqlite3_column_int(st, 2), 0, 2)), sqlite3_column_int(st, 3)});
+    }
+    sqlite3_finalize(st);
+    return out;
+}
+
+int SqliteStore::upsert_shelf(const Shelf& shelf) {
+    std::lock_guard<std::mutex> lock(mu_);
+    sqlite3_stmt* st = nullptr;
+    if (!db_ || shelf.name.empty() || sqlite3_prepare_v2(db_,
+        "INSERT INTO shelves (id, name, bucket, position) VALUES (?1,?2,?3,"
+        "COALESCE(?4, (SELECT position FROM shelves WHERE id=?1), (SELECT MAX(position) + 1 FROM shelves), 0)) "
+        "ON CONFLICT(id) DO UPDATE SET name=excluded.name, bucket=excluded.bucket, position=excluded.position;",
+        -1, &st, nullptr) != SQLITE_OK) return -1;
+    if (shelf.id >= 0) sqlite3_bind_int(st, 1, shelf.id); // unbound is NULL: a new id
+    bind_text(st, 2, shelf.name);
+    sqlite3_bind_int(st, 3, std::clamp(static_cast<int>(shelf.bucket), 0, 2));
+    if (shelf.position >= 0) sqlite3_bind_int(st, 4, shelf.position);
+    const bool ok = sqlite3_step(st) == SQLITE_DONE;
+    sqlite3_finalize(st);
+    if (!ok) return -1;
+    return shelf.id >= 0 ? shelf.id : static_cast<int>(sqlite3_last_insert_rowid(db_));
+}
+
+bool SqliteStore::delete_shelf(int id) {
+    std::lock_guard<std::mutex> lock(mu_);
+    if (!db_ || !exec_sql_locked("BEGIN IMMEDIATE;")) return false;
+    const std::string n = std::to_string(id);
+    const bool ok = exec_sql_locked(("DELETE FROM shelf_items WHERE shelf_kind=" + n + "; DELETE FROM shelves WHERE id=" + n + ";").c_str());
+    if (ok && exec_sql_locked("COMMIT;")) return true;
+    exec_sql_locked("ROLLBACK;");
+    return false;
+}
+
+std::string SqliteStore::shelf_name_problem(const std::vector<Shelf>& shelves, int id, const std::string& name) {
+    const std::string wanted = text::to_lower_ascii(text::trim_ascii(name));
+    if (wanted.empty()) return "Enter a name for this shelf.";
+    for (const Shelf& s : shelves) {
+        if (s.id != id && text::to_lower_ascii(s.name) == wanted) return "There is already a shelf named " + s.name + ".";
+    }
+    return {};
+}
+
+std::vector<ShelfItem> SqliteStore::list_shelf_items() const {
     std::lock_guard<std::mutex> lock(mu_);
     std::vector<ShelfItem> out;
     if (!db_) return out;
-
-    const char* sql = kind_filter.has_value()
-        ? "SELECT id, shelf_kind, title, est_minutes, energy_level, progress_cursor, launch_target, tiny_action, completed "
-          "FROM shelf_items WHERE shelf_kind=? ORDER BY completed ASC, id ASC;"
-        : "SELECT id, shelf_kind, title, est_minutes, energy_level, progress_cursor, launch_target, tiny_action, completed "
-          "FROM shelf_items ORDER BY shelf_kind ASC, completed ASC, id ASC;";
-
     sqlite3_stmt* st = nullptr;
-    if (sqlite3_prepare_v2(db_, sql, -1, &st, nullptr) != SQLITE_OK) return out;
-    if (kind_filter.has_value()) {
-        sqlite3_bind_int(st, 1, static_cast<int>(*kind_filter));
-    }
+    if (sqlite3_prepare_v2(db_,
+        "SELECT i.id, i.shelf_kind, i.title, i.est_minutes, i.energy_level, i.progress_cursor, i.launch_target, i.tiny_action, i.completed, s.bucket "
+        "FROM shelf_items i JOIN shelves s ON s.id = i.shelf_kind ORDER BY s.position ASC, s.id ASC, i.completed ASC, i.id ASC;",
+        -1, &st, nullptr) != SQLITE_OK) return out;
     while (sqlite3_step(st) == SQLITE_ROW) {
         ShelfItem s{};
         s.id = col_text(st, 0);
-        s.kind = static_cast<ShelfKind>(sqlite3_column_int(st, 1));
+        s.shelf = sqlite3_column_int(st, 1);
         s.title = col_text(st, 2);
         s.est_minutes = sqlite3_column_int(st, 3);
         s.energy_level = col_text(st, 4);
@@ -1136,6 +1316,7 @@ std::vector<ShelfItem> SqliteStore::list_shelf_items(std::optional<ShelfKind> ki
         s.launch_target = col_text(st, 6);
         s.tiny_action = col_text(st, 7);
         s.completed = sqlite3_column_int(st, 8) != 0;
+        s.bucket = static_cast<LifeBucket>(std::clamp(sqlite3_column_int(st, 9), 0, 2));
         out.push_back(std::move(s));
     }
     sqlite3_finalize(st);
@@ -1159,7 +1340,7 @@ bool SqliteStore::upsert_shelf_item(const ShelfItem& item) {
     sqlite3_stmt* st = nullptr;
     if (sqlite3_prepare_v2(db_, sql, -1, &st, nullptr) != SQLITE_OK) return false;
     bind_text(st, 1, id);
-    sqlite3_bind_int(st, 2, static_cast<int>(item.kind));
+    sqlite3_bind_int(st, 2, item.shelf);
     bind_text(st, 3, item.title);
     sqlite3_bind_int(st, 4, std::max(5, item.est_minutes));
     bind_text(st, 5, item.energy_level.empty() ? "Med" : item.energy_level);
@@ -1223,196 +1404,24 @@ std::string SqliteStore::advance_shelf_progress(const std::string& id) {
     return next;
 }
 
-std::vector<ServiceGroup> SqliteStore::list_service_groups() const {
-    std::lock_guard<std::mutex> lock(mu_);
-    std::vector<ServiceGroup> out;
-    if (!db_) return out;
-
-    const char* sql =
-        "SELECT id, name, daily_limit_sec, sitting_limit_sec, cooldown_sec, reset_hour_local, exempt_when_on_task, "
-        "checkin_every_sec, " LUCENT_RULE_COLS " FROM service_groups ORDER BY id ASC;";
-    sqlite3_stmt* st = nullptr;
-    if (sqlite3_prepare_v2(db_, sql, -1, &st, nullptr) != SQLITE_OK) return out;
-    while (sqlite3_step(st) == SQLITE_ROW) {
-        ServiceGroup g{};
-        g.id = col_text(st, 0);
-        g.name = col_text(st, 1);
-        g.daily_limit_sec = sqlite3_column_int(st, 2);
-        g.sitting_limit_sec = sqlite3_column_int(st, 3);
-        g.cooldown_sec = sqlite3_column_int(st, 4);
-        g.reset_hour_local = sqlite3_column_int(st, 5);
-        g.exempt_when_on_task = sqlite3_column_int(st, 6) != 0;
-        g.checkin_every_sec = std::max(0, sqlite3_column_int(st, 7));
-        g.rules = rules_from_cols(st, 8);
-        out.push_back(std::move(g));
-    }
-    sqlite3_finalize(st);
-    return out;
-}
-
-bool SqliteStore::upsert_service_group(const ServiceGroup& grp) {
-    std::lock_guard<std::mutex> lock(mu_);
-    if (!db_) return false;
-    const char* sql =
-        "INSERT INTO service_groups (id, name, daily_limit_sec, sitting_limit_sec, cooldown_sec, reset_hour_local, "
-        "exempt_when_on_task, checkin_every_sec, " LUCENT_RULE_COLS ") "
-        "VALUES (?,?,?,?,?,?,?,?," LUCENT_RULE_PARAMS ") "
-        "ON CONFLICT(id) DO UPDATE SET name=excluded.name, "
-        "daily_limit_sec=excluded.daily_limit_sec, sitting_limit_sec=excluded.sitting_limit_sec, "
-        "cooldown_sec=excluded.cooldown_sec, reset_hour_local=excluded.reset_hour_local, "
-        "exempt_when_on_task=excluded.exempt_when_on_task, checkin_every_sec=excluded.checkin_every_sec, "
-        LUCENT_RULE_UPSERT ";";
-    sqlite3_stmt* st = nullptr;
-    if (sqlite3_prepare_v2(db_, sql, -1, &st, nullptr) != SQLITE_OK) return false;
-    bind_text(st, 1, grp.id);
-    bind_text(st, 2, grp.name);
-    sqlite3_bind_int(st, 3, grp.daily_limit_sec);
-    sqlite3_bind_int(st, 4, grp.sitting_limit_sec);
-    sqlite3_bind_int(st, 5, grp.cooldown_sec);
-    sqlite3_bind_int(st, 6, grp.reset_hour_local);
-    sqlite3_bind_int(st, 7, grp.exempt_when_on_task ? 1 : 0);
-    sqlite3_bind_int(st, 8, std::max(0, grp.checkin_every_sec));
-    bind_rules(st, 9, grp.rules);
-    const bool ok = sqlite3_step(st) == SQLITE_DONE;
-    sqlite3_finalize(st);
-    return ok;
-}
-
-bool SqliteStore::delete_service_group(const std::string& id) {
-    std::lock_guard<std::mutex> lock(mu_);
-    if (!db_ || id.empty()) return false;
-    sqlite3_stmt* st = nullptr;
-    if (sqlite3_prepare_v2(db_, "DELETE FROM usage_spans WHERE service_id=?;", -1, &st, nullptr) == SQLITE_OK) {
-        bind_text(st, 1, id);
-        sqlite3_step(st);
-        sqlite3_finalize(st);
-    }
-    if (sqlite3_prepare_v2(db_, "DELETE FROM service_groups WHERE id=?;", -1, &st, nullptr) != SQLITE_OK) return false;
-    bind_text(st, 1, id);
-    const bool ok = sqlite3_step(st) == SQLITE_DONE;
-    sqlite3_finalize(st);
-    return ok;
-}
-
-bool SqliteStore::add_usage_span_locked(const UsageSpan& span) {
-    if (!db_ || span.end_epoch_s <= span.start_epoch_s) return false;
-    const std::string sid = span.span_id.empty() ? generate_id("sp") : span.span_id;
-    const char* sql =
-        "INSERT OR REPLACE INTO usage_spans "
-        "(span_id, service_id, device_id, day_bucket, start_epoch_s, end_epoch_s, contextual_exempt, "
-        "match_kind, match_text, match_app) "
-        "VALUES (?,?,?,?,?,?,?,?,?,?);";
-    sqlite3_stmt* st = nullptr;
-    if (sqlite3_prepare_v2(db_, sql, -1, &st, nullptr) != SQLITE_OK) return false;
-    bind_text(st, 1, sid);
-    bind_text(st, 2, span.service_id);
-    bind_text(st, 3, span.device_id);
-    bind_text(st, 4, span.day_bucket);
-    sqlite3_bind_int64(st, 5, span.start_epoch_s);
-    sqlite3_bind_int64(st, 6, span.end_epoch_s);
-    sqlite3_bind_int(st, 7, span.contextual_exempt ? 1 : 0);
-    bind_text(st, 8, span.match_kind);
-    bind_text(st, 9, span.match_text);
-    bind_text(st, 10, span.match_app);
-    const bool ok = sqlite3_step(st) == SQLITE_DONE;
-    sqlite3_finalize(st);
-    return ok;
-}
-
 bool SqliteStore::add_usage_span(const UsageSpan& span) {
     std::lock_guard<std::mutex> lock(mu_);
-    return add_usage_span_locked(span);
+    return files_.add_span(span);
 }
 
 std::vector<UsageSpan> SqliteStore::list_usage_spans(const std::vector<std::string>& day_buckets) const {
     std::lock_guard<std::mutex> lock(mu_);
-    std::vector<UsageSpan> out;
-    if (!db_) return out;
-
-    std::ostringstream sql;
-    sql << "SELECT span_id, service_id, device_id, day_bucket, start_epoch_s, end_epoch_s, contextual_exempt, "
-        << "match_kind, match_text, match_app FROM usage_spans";
-    if (!day_buckets.empty()) {
-        sql << " WHERE day_bucket IN (";
-        for (size_t i = 0; i < day_buckets.size(); ++i) {
-            if (i) sql << ',';
-            sql << '?';
-        }
-        sql << ")";
-    }
-    sql << " ORDER BY start_epoch_s ASC;";
-
-    sqlite3_stmt* st = nullptr;
-    const std::string sql_str = sql.str();
-    if (sqlite3_prepare_v2(db_, sql_str.c_str(), -1, &st, nullptr) != SQLITE_OK) return out;
-    for (size_t i = 0; i < day_buckets.size(); ++i) {
-        bind_text(st, static_cast<int>(i + 1), day_buckets[i]);
-    }
-    while (sqlite3_step(st) == SQLITE_ROW) {
-        UsageSpan sp{};
-        sp.span_id = col_text(st, 0);
-        sp.service_id = col_text(st, 1);
-        sp.device_id = col_text(st, 2);
-        sp.day_bucket = col_text(st, 3);
-        sp.start_epoch_s = sqlite3_column_int64(st, 4);
-        sp.end_epoch_s = sqlite3_column_int64(st, 5);
-        sp.contextual_exempt = sqlite3_column_int(st, 6) != 0;
-        sp.match_kind = col_text(st, 7);
-        sp.match_text = col_text(st, 8);
-        sp.match_app = col_text(st, 9);
-        out.push_back(std::move(sp));
-    }
-    sqlite3_finalize(st);
-    return out;
+    return files_.spans(day_buckets);
 }
 
-bool SqliteStore::clear_usage_spans_for_day(const std::string& day_bucket) {
+std::vector<UsageSpan> SqliteStore::list_limit_totals(const std::vector<std::string>& day_buckets) const {
     std::lock_guard<std::mutex> lock(mu_);
-    if (!db_) return false;
-    sqlite3_stmt* st = nullptr;
-    if (sqlite3_prepare_v2(db_, "DELETE FROM usage_spans WHERE day_bucket=?;", -1, &st, nullptr) != SQLITE_OK) return false;
-    bind_text(st, 1, day_bucket);
-    const bool ok = sqlite3_step(st) == SQLITE_DONE;
-    sqlite3_finalize(st);
-    return ok;
+    return files_.limit_totals(day_buckets);
 }
 
 int64_t SqliteStore::compute_used_seconds(const std::string& service_id, const std::string& day_bucket) const {
     std::lock_guard<std::mutex> lock(mu_);
-    if (!db_) return 0;
-
-    std::vector<std::pair<int64_t, int64_t>> intervals;
-    const char* sql =
-        "SELECT start_epoch_s, end_epoch_s FROM usage_spans "
-        "WHERE service_id=? AND day_bucket=? AND contextual_exempt=0 "
-        "ORDER BY start_epoch_s ASC;";
-    sqlite3_stmt* st = nullptr;
-    if (sqlite3_prepare_v2(db_, sql, -1, &st, nullptr) != SQLITE_OK) return 0;
-    bind_text(st, 1, service_id);
-    bind_text(st, 2, day_bucket);
-    while (sqlite3_step(st) == SQLITE_ROW) {
-        const int64_t a = sqlite3_column_int64(st, 0);
-        const int64_t b = sqlite3_column_int64(st, 1);
-        if (b > a) intervals.emplace_back(a, b);
-    }
-    sqlite3_finalize(st);
-
-    if (intervals.empty()) return 0;
-    // CRDT interval-union: overlapping PC + Android spans count once, never 2x!
-    int64_t total = 0;
-    int64_t cur_s = intervals[0].first;
-    int64_t cur_e = intervals[0].second;
-    for (size_t i = 1; i < intervals.size(); ++i) {
-        if (intervals[i].first <= cur_e) {
-            cur_e = std::max(cur_e, intervals[i].second);
-        } else {
-            total += (cur_e - cur_s);
-            cur_s = intervals[i].first;
-            cur_e = intervals[i].second;
-        }
-    }
-    total += (cur_e - cur_s);
-    return total;
+    return files_.used_seconds(service_id, day_bucket);
 }
 
 std::vector<GuardEntry> SqliteStore::list_decision_cache(size_t limit) const {
@@ -1481,162 +1490,47 @@ bool SqliteStore::clear_decision_cache() {
     return exec_sql_locked("DELETE FROM decision_cache;");
 }
 
-bool SqliteStore::upsert_activity_event_locked(ActivityEvent& ev) {
-    if (!db_ || ev.end_epoch_s <= ev.start_epoch_s) return false;
-    if (ev.id > 0) {
-        const char* sql =
-            "UPDATE activity_events SET end_epoch_s=?, window_title=?, domain=?, url=?, category=?, bucket=?, is_afk=? "
-            "WHERE id=?;";
-        sqlite3_stmt* st = nullptr;
-        if (sqlite3_prepare_v2(db_, sql, -1, &st, nullptr) != SQLITE_OK) return false;
-        sqlite3_bind_int64(st, 1, ev.end_epoch_s);
-        bind_text(st, 2, ev.window_title);
-        bind_text(st, 3, ev.domain);
-        bind_text(st, 4, ev.url);
-        bind_text(st, 5, ev.category);
-        sqlite3_bind_int(st, 6, static_cast<int>(ev.bucket));
-        sqlite3_bind_int(st, 7, ev.is_afk ? 1 : 0);
-        sqlite3_bind_int64(st, 8, ev.id);
-        const bool ok = sqlite3_step(st) == SQLITE_DONE;
-        sqlite3_finalize(st);
-        return ok;
-    }
-
-    const char* sql =
-        "INSERT INTO activity_events "
-        "(day_bucket, start_epoch_s, end_epoch_s, app_exe, window_title, domain, url, category, bucket, is_afk) "
-        "VALUES (?,?,?,?,?,?,?,?,?,?);";
-    sqlite3_stmt* st = nullptr;
-    if (sqlite3_prepare_v2(db_, sql, -1, &st, nullptr) != SQLITE_OK) return false;
-    bind_text(st, 1, ev.day_bucket);
-    sqlite3_bind_int64(st, 2, ev.start_epoch_s);
-    sqlite3_bind_int64(st, 3, ev.end_epoch_s);
-    bind_text(st, 4, ev.app_exe);
-    bind_text(st, 5, ev.window_title);
-    bind_text(st, 6, ev.domain);
-    bind_text(st, 7, ev.url);
-    bind_text(st, 8, ev.category);
-    sqlite3_bind_int(st, 9, static_cast<int>(ev.bucket));
-    sqlite3_bind_int(st, 10, ev.is_afk ? 1 : 0);
-    const bool ok = sqlite3_step(st) == SQLITE_DONE;
-    if (ok) {
-        ev.id = sqlite3_last_insert_rowid(db_);
-    }
-    sqlite3_finalize(st);
-    return ok;
-}
-
 bool SqliteStore::upsert_activity_event(ActivityEvent& ev) {
     std::lock_guard<std::mutex> lock(mu_);
-    return upsert_activity_event_locked(ev);
+    return files_.upsert_event(ev);
 }
 
 int SqliteStore::insert_activity_events_bulk(const std::vector<ActivityEvent>& events) {
     std::lock_guard<std::mutex> lock(mu_);
-    if (!db_ || events.empty()) return 0;
-    if (!exec_sql_locked("BEGIN IMMEDIATE;")) return 0;
-
-    const char* sql =
-        "INSERT INTO activity_events "
-        "(day_bucket, start_epoch_s, end_epoch_s, app_exe, window_title, domain, url, category, bucket, is_afk) "
-        "VALUES (?,?,?,?,?,?,?,?,?,?);";
-    sqlite3_stmt* st = nullptr;
-    if (sqlite3_prepare_v2(db_, sql, -1, &st, nullptr) != SQLITE_OK) {
-        exec_sql_locked("ROLLBACK;");
-        return 0;
-    }
-
-    int inserted = 0;
-    for (const auto& ev : events) {
-        if (ev.end_epoch_s <= ev.start_epoch_s) continue;
-        sqlite3_reset(st);
-        sqlite3_clear_bindings(st);
-        bind_text(st, 1, ev.day_bucket);
-        sqlite3_bind_int64(st, 2, ev.start_epoch_s);
-        sqlite3_bind_int64(st, 3, ev.end_epoch_s);
-        bind_text(st, 4, ev.app_exe);
-        bind_text(st, 5, ev.window_title);
-        bind_text(st, 6, ev.domain);
-        bind_text(st, 7, ev.url);
-        bind_text(st, 8, ev.category);
-        sqlite3_bind_int(st, 9, static_cast<int>(ev.bucket));
-        sqlite3_bind_int(st, 10, ev.is_afk ? 1 : 0);
-        if (sqlite3_step(st) == SQLITE_DONE) {
-            ++inserted;
-        }
-    }
-    sqlite3_finalize(st);
-    if (!exec_sql_locked("COMMIT;")) {
-        exec_sql_locked("ROLLBACK;");
-        return 0;
-    }
-    return inserted;
+    return files_.is_open() ? files_.insert_events(events) : 0;
 }
 
 std::vector<ActivityEvent> SqliteStore::list_activity_events(const std::vector<std::string>& day_buckets,
                                                              const std::string& filter_query) const {
     std::lock_guard<std::mutex> lock(mu_);
-    std::vector<ActivityEvent> out;
-    if (!db_) return out;
+    return files_.events(day_buckets, filter_query);
+}
 
-    std::ostringstream sql;
-    sql << "SELECT id, day_bucket, start_epoch_s, end_epoch_s, app_exe, window_title, domain, url, category, bucket, is_afk "
-        << "FROM activity_events WHERE 1=1";
-    if (!day_buckets.empty()) {
-        sql << " AND day_bucket IN (";
-        for (size_t i = 0; i < day_buckets.size(); ++i) {
-            if (i) sql << ',';
-            sql << '?';
-        }
-        sql << ")";
-    }
-    const bool has_filter = !filter_query.empty();
-    if (has_filter) {
-        sql << " AND (LOWER(app_exe) LIKE ? OR LOWER(window_title) LIKE ? OR LOWER(domain) LIKE ? OR LOWER(category) LIKE ?)";
-    }
-    sql << " ORDER BY start_epoch_s ASC;";
+std::vector<ActivityEvent> SqliteStore::list_window_totals(const std::vector<std::string>& day_buckets) const {
+    std::lock_guard<std::mutex> lock(mu_);
+    return files_.window_totals(day_buckets);
+}
 
-    sqlite3_stmt* st = nullptr;
-    const std::string sql_str = sql.str();
-    if (sqlite3_prepare_v2(db_, sql_str.c_str(), -1, &st, nullptr) != SQLITE_OK) return out;
-    int idx = 1;
-    for (const auto& b : day_buckets) {
-        bind_text(st, idx++, b);
-    }
-    if (has_filter) {
-        std::string pat = "%";
-        for (char c : filter_query) pat.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(c))));
-        pat.push_back('%');
-        bind_text(st, idx++, pat);
-        bind_text(st, idx++, pat);
-        bind_text(st, idx++, pat);
-        bind_text(st, idx++, pat);
-    }
+std::vector<ActivityEvent> SqliteStore::list_hour_totals(const std::vector<std::string>& day_buckets) const {
+    std::lock_guard<std::mutex> lock(mu_);
+    return files_.hour_totals(day_buckets);
+}
 
-    while (sqlite3_step(st) == SQLITE_ROW) {
-        ActivityEvent ev{};
-        ev.id = sqlite3_column_int64(st, 0);
-        ev.day_bucket = col_text(st, 1);
-        ev.start_epoch_s = sqlite3_column_int64(st, 2);
-        ev.end_epoch_s = sqlite3_column_int64(st, 3);
-        ev.app_exe = col_text(st, 4);
-        ev.window_title = col_text(st, 5);
-        ev.domain = col_text(st, 6);
-        ev.url = col_text(st, 7);
-        ev.category = col_text(st, 8);
-        ev.bucket = static_cast<LifeBucket>(sqlite3_column_int(st, 9));
-        ev.is_afk = sqlite3_column_int(st, 10) != 0;
-        out.push_back(std::move(ev));
-    }
-    sqlite3_finalize(st);
-    return out;
+ActivitySummary SqliteStore::activity_summary(const std::vector<std::string>& day_buckets, const std::string& filter_query,
+                                              size_t max_items) const {
+    std::lock_guard<std::mutex> lock(mu_);
+    return files_.summary(day_buckets, filter_query, max_items);
 }
 
 std::vector<CategoryRule> SqliteStore::list_category_rules() const {
     std::lock_guard<std::mutex> lock(mu_);
+    return list_category_rules_locked();
+}
+
+std::vector<CategoryRule> SqliteStore::list_category_rules_locked() const {
     std::vector<CategoryRule> out;
     if (!db_) return out;
-    const char* sql = "SELECT id, category, bucket, priority, " LUCENT_RULE_COLS " FROM category_rules ORDER BY priority ASC, id ASC;";
+    const char* sql = "SELECT id, category, bucket, priority, name, daily_limit_sec, checkin_every_sec, " LUCENT_RULE_COLS " FROM category_rules ORDER BY priority ASC, id ASC;";
     sqlite3_stmt* st = nullptr;
     if (sqlite3_prepare_v2(db_, sql, -1, &st, nullptr) != SQLITE_OK) return out;
     while (sqlite3_step(st) == SQLITE_ROW) {
@@ -1645,7 +1539,11 @@ std::vector<CategoryRule> SqliteStore::list_category_rules() const {
         r.category = col_text(st, 1);
         r.bucket = static_cast<LifeBucket>(sqlite3_column_int(st, 2));
         r.priority = sqlite3_column_int(st, 3);
-        r.rules = rules_from_cols(st, 4);
+        r.name = col_text(st, 4);
+        r.daily_limit_sec = std::max(-1, sqlite3_column_int(st, 5));
+        r.checkin_every_sec = std::max(0, sqlite3_column_int(st, 6));
+        r.rules = rules_from_cols(st, 7);
+        if (r.name.empty()) r.name = categories::default_name(r.rules); // saved before rules had names
         out.push_back(std::move(r));
     }
     sqlite3_finalize(st);
@@ -1654,22 +1552,55 @@ std::vector<CategoryRule> SqliteStore::list_category_rules() const {
 
 bool SqliteStore::upsert_category_rule(const CategoryRule& rule) {
     std::lock_guard<std::mutex> lock(mu_);
+    return upsert_category_rule_locked(rule);
+}
+
+bool SqliteStore::upsert_category_rule_locked(const CategoryRule& rule) {
     if (!db_ || !rule_match::has_rules(rule.rules)) return false;
     const std::string id = rule.id.empty() ? generate_id("cr") : rule.id;
     const char* sql =
-        "INSERT INTO category_rules (id, category, bucket, priority, " LUCENT_RULE_COLS ") VALUES (?,?,?,?," LUCENT_RULE_PARAMS ") "
+        "INSERT INTO category_rules (id, category, bucket, priority, name, daily_limit_sec, checkin_every_sec, " LUCENT_RULE_COLS ") "
+        "VALUES (?1,?2,?3,COALESCE(?4, (SELECT priority FROM category_rules WHERE id=?1), "
+        "(SELECT MIN(priority) - 1 FROM category_rules), 0),?5,?6,?7," LUCENT_RULE_PARAMS ") "
         "ON CONFLICT(id) DO UPDATE SET category=excluded.category, bucket=excluded.bucket, priority=excluded.priority, "
+        "name=excluded.name, daily_limit_sec=excluded.daily_limit_sec, checkin_every_sec=excluded.checkin_every_sec, "
         LUCENT_RULE_UPSERT ";";
     sqlite3_stmt* st = nullptr;
     if (sqlite3_prepare_v2(db_, sql, -1, &st, nullptr) != SQLITE_OK) return false;
     bind_text(st, 1, id);
     bind_text(st, 2, rule.category.empty() ? "Work" : rule.category);
     sqlite3_bind_int(st, 3, static_cast<int>(rule.bucket));
-    sqlite3_bind_int(st, 4, rule.priority);
-    bind_rules(st, 5, rule.rules);
+    if (rule.priority == CategoryRule::kNewest) sqlite3_bind_null(st, 4);
+    else sqlite3_bind_int(st, 4, rule.priority);
+    bind_text(st, 5, rule.name.empty() ? categories::default_name(rule.rules) : rule.name);
+    sqlite3_bind_int(st, 6, std::max(-1, rule.daily_limit_sec));
+    sqlite3_bind_int(st, 7, std::max(0, rule.checkin_every_sec));
+    bind_rules(st, 8, rule.rules);
     const bool ok = sqlite3_step(st) == SQLITE_DONE;
     sqlite3_finalize(st);
     return ok;
+}
+
+bool SqliteStore::add_default_category_rules() {
+    // PRAGMA user_version 1: the defaults were added. Kept outside the tables, so a default the user
+    // deletes stays deleted and only clear_all_user_data() brings them back.
+    std::vector<std::string> seen;
+    {
+        std::lock_guard<std::mutex> lock(mu_);
+        if (!db_) return false;
+        sqlite3_stmt* st = nullptr;
+        int version = 0;
+        if (sqlite3_prepare_v2(db_, "PRAGMA user_version;", -1, &st, nullptr) != SQLITE_OK) return false;
+        if (sqlite3_step(st) == SQLITE_ROW) version = sqlite3_column_int(st, 0);
+        sqlite3_finalize(st);
+        if (version >= 1) return false;
+        seen = files_.seen_apps();
+    }
+    bool ok = true;
+    for (const CategoryRule& r : categories::default_rules(seen)) ok = upsert_category_rule(r) && ok;
+    if (!ok) return false; // tried again at the next start
+    std::lock_guard<std::mutex> lock(mu_);
+    return exec_sql_locked("PRAGMA user_version=1;");
 }
 
 bool SqliteStore::delete_category_rule(const std::string& id) {
@@ -1685,66 +1616,7 @@ bool SqliteStore::delete_category_rule(const std::string& id) {
 
 int SqliteStore::reclassify_activity_events(const std::vector<CategoryRule>& user_rules) {
     std::lock_guard<std::mutex> lock(mu_);
-    if (!db_) return 0;
-
-    struct RowKey {
-        int64_t id;
-        std::string app_exe;
-        std::string window_title;
-        std::string domain;
-        std::string url;
-        std::string old_cat;
-        int old_bucket;
-    };
-    std::vector<RowKey> rows;
-    {
-        sqlite3_stmt* st = nullptr;
-        const char* sel = "SELECT id, app_exe, window_title, domain, url, category, bucket FROM activity_events WHERE is_afk=0;";
-        if (sqlite3_prepare_v2(db_, sel, -1, &st, nullptr) != SQLITE_OK) return 0;
-        while (sqlite3_step(st) == SQLITE_ROW) {
-            rows.push_back(RowKey{
-                sqlite3_column_int64(st, 0),
-                col_text(st, 1),
-                col_text(st, 2),
-                col_text(st, 3),
-                col_text(st, 4),
-                col_text(st, 5),
-                sqlite3_column_int(st, 6)
-            });
-        }
-        sqlite3_finalize(st);
-    }
-    if (rows.empty()) return 0;
-
-    if (!exec_sql_locked("BEGIN IMMEDIATE;")) return 0;
-    sqlite3_stmt* upd = nullptr;
-    if (sqlite3_prepare_v2(db_, "UPDATE activity_events SET category=?, bucket=? WHERE id=?;", -1, &upd, nullptr) != SQLITE_OK) {
-        exec_sql_locked("ROLLBACK;");
-        return 0;
-    }
-
-    // History repeats the same windows many times: each distinct one is matched once
-    std::unordered_map<std::string, ClassifiedActivity> seen;
-    int updated = 0;
-    for (const auto& r : rows) {
-        auto [it, fresh] = seen.try_emplace(r.app_exe + '\x1F' + r.window_title + '\x1F' + r.domain + '\x1F' + r.url);
-        if (fresh) it->second = ActivityTracker::classify(r.app_exe, r.window_title, r.domain, r.url, false, user_rules);
-        const ClassifiedActivity& cls = it->second;
-        if (cls.category != r.old_cat || static_cast<int>(cls.bucket) != r.old_bucket) {
-            sqlite3_reset(upd);
-            sqlite3_clear_bindings(upd);
-            bind_text(upd, 1, cls.category);
-            sqlite3_bind_int(upd, 2, static_cast<int>(cls.bucket));
-            sqlite3_bind_int64(upd, 3, r.id);
-            if (sqlite3_step(upd) == SQLITE_DONE) ++updated;
-        }
-    }
-    sqlite3_finalize(upd);
-    if (!exec_sql_locked("COMMIT;")) {
-        exec_sql_locked("ROLLBACK;");
-        return 0;
-    }
-    return updated;
+    return files_.reclassify(user_rules);
 }
 
 bool SqliteStore::add_session_log(const SessionLog& log) {
@@ -1993,19 +1865,11 @@ bool SqliteStore::flush_periodic_batch(const PersistedTelemetry* telemetry_opt,
                                        const UsageSpan* span_opt) {
     std::lock_guard<std::mutex> lock(mu_);
     if (!db_) return false;
-    if (!telemetry_opt && !activity_opt && !span_opt) return true;
-    if (!exec_sql_locked("BEGIN IMMEDIATE;")) return false;
     bool ok = true;
-    if (telemetry_opt) ok = save_telemetry_locked(*telemetry_opt) && ok;
-    if (activity_opt && activity_opt->end_epoch_s > activity_opt->start_epoch_s) {
-        ok = upsert_activity_event_locked(*activity_opt) && ok;
-    }
-    if (span_opt && span_opt->end_epoch_s > span_opt->start_epoch_s) {
-        ok = add_usage_span_locked(*span_opt) && ok;
-    }
-    if (ok && exec_sql_locked("COMMIT;")) return true;
-    exec_sql_locked("ROLLBACK;");
-    return false;
+    if (telemetry_opt) ok = save_telemetry_locked(*telemetry_opt);
+    if (activity_opt && activity_opt->end_epoch_s > activity_opt->start_epoch_s) ok = files_.upsert_event(*activity_opt) && ok;
+    if (span_opt && span_opt->end_epoch_s > span_opt->start_epoch_s) ok = files_.add_span(*span_opt) && ok;
+    return ok;
 }
 
 std::vector<EmergencyExitRecord> SqliteStore::list_emergency_exits(size_t limit) const {
@@ -2068,16 +1932,19 @@ bool SqliteStore::update_emergency_exit_reflection(int64_t id, const std::string
 bool SqliteStore::clear_all_user_data() {
     std::lock_guard<std::mutex> lock(mu_);
     if (!db_) return false;
-    return exec_sql_locked(
+    const std::string wipe = std::string(
         "DELETE FROM tasks; DELETE FROM task_exceptions; DELETE FROM task_completions; "
-        "DELETE FROM habit_triggers; DELETE FROM shelf_items; "
-        "DELETE FROM service_groups; DELETE FROM usage_spans; DELETE FROM decision_cache; "
-        "DELETE FROM activity_events; DELETE FROM category_rules; DELETE FROM session_logs; "
+        "DELETE FROM habit_triggers; DELETE FROM shelf_items; DELETE FROM shelves; "
+        "DELETE FROM decision_cache; DELETE FROM category_rules; DELETE FROM session_logs; "
         "DELETE FROM milestone_events; DELETE FROM emergency_exits; DELETE FROM fired_reminders; "
         "UPDATE telemetry_state SET mouse_meters_today=0, mouse_meters_total=0, keystrokes_today=0, "
         "keystrokes_total=0, clicks_today=0, clicks_total=0, shipped_blocks_total=0, focus_seconds_today=0, "
-        "key_heat_csv='', mouse_grid_csv='', move_grid_blob=NULL, click_grid_blob=NULL WHERE id=1;"
-    );
+        "key_heat_csv='', mouse_grid_csv='', move_grid_blob=NULL, click_grid_blob=NULL WHERE id=1; "
+        "PRAGMA user_version=0; " // the starting category rules are added again
+    ) + kDefaultShelvesSql;
+    const bool files_ok = files_.clear();
+    exec_sql_locked("DROP TABLE IF EXISTS activity_events; DROP TABLE IF EXISTS usage_spans;"); // left only by a move that failed
+    return exec_sql_locked(wipe.c_str()) && files_ok;
 }
 
 AppSettings SqliteStore::load_settings() const {

@@ -22,8 +22,8 @@ struct GuardTarget {
     std::string package;
 };
 
-// Which kind of rule matched. Exe and package outrank URL, which outranks title, so a service that
-// names an app always wins that app over another service that only matches its title.
+// Which kind of rule matched. When several of one rule's fields do, exe and package outrank URL, which
+// outranks title.
 enum class MatchKind : uint8_t { None = 0, Exe, Package, Url, Title };
 
 // "exe" | "package" | "url" | "title" ("" for None), as stored in usage_spans.match_kind.
@@ -36,8 +36,9 @@ struct RuleMatch {
     explicit operator bool() const noexcept { return kind != MatchKind::None; }
 };
 
+// The rule with a daily limit that a window counts toward, and why.
 struct MatchedService {
-    ServiceGroup service;
+    CategoryRule service;
     RuleMatch match;
 };
 
@@ -69,7 +70,7 @@ struct MatchPreview {
     std::vector<MatchPreviewRow> excluded_rows; // by the exclusion that applied, largest first
 };
 
-// The one matcher behind service limits, block whitelists and activity categories.
+// The one matcher behind category rules, their limits and block whitelists.
 namespace rule_match {
 
 // Titles, URLs and packages are tested on their first 512 bytes (std::regex recurses per character).
@@ -120,6 +121,9 @@ bool lists_app(const MatchRules& r, const std::string& app);
 // The regex for a site and its subdomains: "x.com" matches https://x.com/ and https://mobile.x.com/.
 std::string site_pattern(const std::string& domain);
 
+// One regex for several sites, each with its subdomains or a page path ("youtube.com/shorts"); empty for none.
+std::string sites_pattern(const std::vector<std::string>& sites);
+
 // The rules for one app or site from the activity lists: its exact name, or the site and its subdomains.
 // Empty for an entry no rule can name ("Windows").
 MatchRules rules_for_activity(const std::string& label, bool is_site);
@@ -130,8 +134,9 @@ bool names_activity(const MatchRules& r, const std::string& label, bool is_site)
 // The target of a recorded activity event: `app` is an exe, or an Android package.
 GuardTarget activity_target(const std::string& app, const std::string& title, const std::string& url);
 
-// The service that `t` counts toward: the strongest match, the first service on a tie.
-std::optional<MatchedService> find(const std::vector<ServiceGroup>& services, const GuardTarget& t);
+// The limit `t` counts toward. The first rule that matches decides, as it does for the category (the
+// newest rule is first), so a rule without a limit keeps its windows out of older rules' limits.
+std::optional<MatchedService> find(const std::vector<CategoryRule>& rules, const GuardTarget& t);
 
 // Activity events (AFK ones skipped) summed per distinct window, for preview().
 std::vector<WindowTime> window_times(const std::vector<ActivityEvent>& events);
@@ -153,24 +158,20 @@ MatchRules from_allowed_apps(const std::string& list, const std::vector<std::str
 MatchRules from_category_pattern(const std::string& pattern, const std::string& field,
                                  const std::vector<std::string>& seen_apps);
 
-// One line for what a span counted: "WhatsApp.Root.exe", "Window title “WhatsApp” in alacritty.exe".
+// One line for what a span counted: "WhatsApp.Root.exe", "youtube.com/shorts", "Window title “WhatsApp” in alacritty.exe".
 std::string describe(MatchKind kind, std::string_view app, std::string_view text);
 
-// The rules in one short line: "chrome.exe,  URL youtube,  except title Lecture".
+// What the match fields name, in plain words: sites, Windows apps, Android packages, then titles.
+// "^https?://([^/?#]*\\.)?x\\.com([/:?#]|$)" is "x.com", "^com\\.whatsapp$" is "com.whatsapp". A pattern
+// with no plain form is shown as written.
+std::vector<std::string> plain_matches(const MatchRules& r);
+
+// The rules in one short plain line, for every list that shows rules (the editor shows the patterns):
+// "youtube.com, chrome.exe, except window title “Lecture”".
 std::string rules_summary(const MatchRules& r);
-// Its two halves: "chrome.exe,  URL youtube", and "Except title Lecture" (empty without exclusions).
+// Its two halves: "youtube.com, chrome.exe", and "Except window title “Lecture”" (empty without exclusions).
 std::string matches_summary(const MatchRules& r);
 std::string exclusions_summary(const MatchRules& r);
-
-// Why spans counted, per service id: seconds by field, app and matched text, largest first.
-// Exempt spans are left out.
-std::unordered_map<std::string, std::vector<MatchPreviewRow>> counted(const std::vector<UsageSpan>& spans);
-
-// A service row's second line: "Today: Discord.exe (19 min), Window title “Discord” in alacritty.exe (4 min)"
-// (the largest `max_items`, then ", N more"), or its rules_summary() when nothing counted.
-// `duration` formats seconds the platform's way.
-std::string row_subtitle(const ServiceGroup& g, const std::vector<MatchPreviewRow>* counted_rows, size_t max_items,
-                         std::string (*duration)(int64_t seconds));
 
 } // namespace rule_match
 

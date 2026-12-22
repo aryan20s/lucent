@@ -3,6 +3,7 @@
 
 #include <cstring>
 #include <sstream>
+#include <tuple>
 
 namespace lucent::win {
 
@@ -12,7 +13,7 @@ using namespace lucent::win::detail;
 namespace {
 
 constexpr size_t kMaxText = 120;
-constexpr size_t kMaxRuleText = 500; // regexes and app lists run longer than names
+constexpr size_t kMaxRuleText = 2000; // regexes and app lists run longer than names
 
 } // namespace
 
@@ -26,12 +27,13 @@ std::wstring* AppWindow::active_field_buffer() {
     case TextFieldId::ShelfTiny:      return &in_shelf_tiny_;
     case TextFieldId::ShelfLaunch:    return &in_shelf_launch_;
     case TextFieldId::ShelfProgress:  return &in_shelf_progress_;
-    case TextFieldId::QuotaName:      return &in_quota_name_;
-    case TextFieldId::QuotaMins:      return &in_quota_mins_;
-    case TextFieldId::GuardTestInput: return &in_guard_test_;
+    case TextFieldId::ShelfName:      return &in_shelf_name_;
+    case TextFieldId::LimitMins:      return &in_limit_mins_;
     case TextFieldId::ExitReason:     return &in_exit_reason_;
     case TextFieldId::MouseCpiInput:  return &in_mouse_cpi_;
     case TextFieldId::ActivityFilter: return &in_activity_filter_;
+    case TextFieldId::CategorySearch: return &in_category_search_;
+    case TextFieldId::CatRuleName:    return &in_cat_rule_name_;
     case TextFieldId::CatName:        return &in_cat_name_;
     case TextFieldId::AppealReason:   return &in_appeal_reason_;
     case TextFieldId::BlockDuration:  return &in_block_dur_;
@@ -44,11 +46,11 @@ std::wstring* AppWindow::active_field_buffer() {
 
 void AppWindow::field_text_changed() {
     if (focused_field_ == TextFieldId::ActivityFilter) refresh_activity_summary();
+    else if (focused_field_ == TextFieldId::CategorySearch) refresh_category_view();
     rule_text_edited();
 }
 
 void AppWindow::cycle_modal_field(bool reverse) {
-    field_all_selected_ = false;
     std::vector<TextFieldId> order;
     const auto add_rules = [&]() { for (const TextFieldId id : shown_rule_fields()) order.push_back(id); };
     if (modal_ == ModalKind::NewBlock) {
@@ -67,17 +69,17 @@ void AppWindow::cycle_modal_field(bool reverse) {
         order = {TextFieldId::BlockTitle, TextFieldId::BlockTiny, TextFieldId::BlockLaunch};
     } else if (modal_ == ModalKind::NewShelfItem) {
         order = {TextFieldId::ShelfTitle, TextFieldId::ShelfProgress, TextFieldId::ShelfTiny, TextFieldId::ShelfLaunch};
-    } else if (modal_ == ModalKind::NewQuota) {
-        order = {TextFieldId::QuotaName};
-        add_rules();
-        order.push_back(TextFieldId::QuotaMins);
+    } else if (modal_ == ModalKind::EditShelf) {
+        order = {TextFieldId::ShelfName};
     } else if (modal_ == ModalKind::EmergencyExit && exit_tab_ == 1) {
         order = {TextFieldId::ExitReason};
     } else if (modal_ == ModalKind::CalibrateMouse) {
         order = {TextFieldId::MouseCpiInput};
     } else if (modal_ == ModalKind::EditCategoryRule) {
+        order = {TextFieldId::CatRuleName};
         add_rules();
         order.push_back(TextFieldId::CatName);
+        if (comp_limited_ && in_limit_mins_ != L"0") order.push_back(TextFieldId::LimitMins);
     } else if (modal_ == ModalKind::GuardAppeal) {
         order = {TextFieldId::AppealReason};
     }
@@ -96,6 +98,7 @@ void AppWindow::cycle_modal_field(bool reverse) {
                                    : (reverse ? (idx + n - 1) % n : (idx + 1) % n);
     if (next < order.size()) {
         focused_field_ = order[next];
+        select_all_text();
         focused_btn_hash_ = 0;
         reveal_focus_ = true;
     } else {
@@ -156,18 +159,10 @@ std::wstring AppWindow::validate_active_modal(TextFieldId* field) const {
     } else if (modal_ == ModalKind::NewShelfItem) {
         at = TextFieldId::ShelfTitle;
         if (PlatformWin::to_utf8(in_shelf_title_).empty()) return L"Enter a title for this item.";
-    } else if (modal_ == ModalKind::NewQuota) {
-        at = TextFieldId::QuotaName;
-        if (PlatformWin::to_utf8(in_quota_name_).empty()) return L"Enter a service name.";
-        const RulesProblem rp = rule_fields_problem(&at);
-        if (!rp.message.empty()) return to_wide(rp.message);
-        at = TextFieldId::QuotaMins;
-        try {
-            const int mins = std::stoi(PlatformWin::to_utf8(in_quota_mins_));
-            if (mins < 0 || mins > 600) return L"Daily limit must be between 0 and 600 minutes.";
-        } catch (...) {
-            return L"Enter a daily limit in minutes (0–600; 0 blocks always).";
-        }
+    } else if (modal_ == ModalKind::EditShelf) {
+        at = TextFieldId::ShelfName;
+        const std::string problem = SqliteStore::shelf_name_problem(shelf_lists_, editing_shelf_list(), PlatformWin::to_utf8(in_shelf_name_));
+        if (!problem.empty()) return to_wide(problem);
     } else if (modal_ == ModalKind::CalibrateMouse) {
         at = TextFieldId::MouseCpiInput;
         try {
@@ -177,10 +172,17 @@ std::wstring AppWindow::validate_active_modal(TextFieldId* field) const {
             return L"Enter a numeric mouse sensitivity between 100 and 30000 DPI.";
         }
     } else if (modal_ == ModalKind::EditCategoryRule) {
+        at = TextFieldId::CatRuleName;
+        if (text::trim_ascii(PlatformWin::to_utf8(in_cat_rule_name_)).empty()) return L"Enter a name for this rule.";
         const RulesProblem rp = rule_fields_problem(&at);
         if (!rp.message.empty()) return to_wide(rp.message);
         at = TextFieldId::CatName;
         if (PlatformWin::to_utf8(in_cat_name_).empty()) return L"Enter a category name.";
+        if (comp_limited_) {
+            at = TextFieldId::LimitMins;
+            const std::string mins = PlatformWin::to_utf8(in_limit_mins_);
+            if (mins.empty() || std::stoi(mins) > 600) return L"Enter a daily limit from 0 to 600 minutes.";
+        }
     }
     at = TextFieldId::None;
     return {};
@@ -198,7 +200,7 @@ void AppWindow::submit_active_modal() {
             reveal_focus_ = true;
             focused_field_ = bad;
             focused_btn_hash_ = 0;
-            field_all_selected_ = false;
+            caret_to_end();
         }
         request_redraw();
         return;
@@ -298,55 +300,43 @@ void AppWindow::submit_active_modal() {
             if (s.id.empty()) s.id = editing_id_;
         } else {
             s.id = SqliteStore::generate_id("s");
-            s.est_minutes = (comp_shelf_kind_ == 1) ? 24 : 25;
-            s.energy_level = (comp_shelf_kind_ == 1) ? "Low" : "Med";
+            s.est_minutes = (comp_shelf_id_ == kWatchShelf) ? 24 : 25;
+            s.energy_level = (comp_shelf_id_ == kWatchShelf) ? "Low" : "Med";
         }
-        s.kind = static_cast<ShelfKind>(std::clamp(comp_shelf_kind_, 0, 3));
+        s.shelf = comp_shelf_id_;
         s.title = title;
         s.progress_cursor = PlatformWin::to_utf8(in_shelf_progress_);
         s.tiny_action = in_shelf_tiny_.empty() ? "Start for 5 minutes" : PlatformWin::to_utf8(in_shelf_tiny_);
         s.launch_target = PlatformWin::to_utf8(in_shelf_launch_);
         db_.upsert_shelf_item(s);
-        shelf_tab_ = comp_shelf_kind_;
+        shelf_id_ = comp_shelf_id_;
         in_shelf_title_.clear(); in_shelf_tiny_.clear(); in_shelf_launch_.clear(); in_shelf_progress_.clear();
         reload_cache();
         close_modal();
-    } else if (modal_ == ModalKind::NewQuota) {
-        const std::string name = PlatformWin::to_utf8(in_quota_name_);
-        int mins = 15;
-        try { mins = std::clamp(std::stoi(PlatformWin::to_utf8(in_quota_mins_)), 0, 600); } catch (...) {}
-        ServiceGroup g{};
-        if (!editing_id_.empty()) {
-            for (const auto& ex : services_) {
-                if (ex.id == editing_id_) { g = ex; break; }
-            }
-            if (g.id.empty()) g.id = editing_id_;
-        } else {
-            g.id = SqliteStore::generate_id("svc");
-            g.reset_hour_local = settings_.daily_reset_hour;
-        }
-        g.name = name;
-        g.rules = rule_fields();
-        g.daily_limit_sec = mins * 60;
-        g.checkin_every_sec = std::max(0, comp_quota_checkin_min_) * 60;
-        db_.upsert_service_group(g);
-        in_quota_name_.clear(); in_quota_mins_ = L"15";
-        comp_quota_checkin_min_ = 0;
+    } else if (modal_ == ModalKind::EditShelf) {
+        Shelf s{};
+        if (const Shelf* old = shelf_list(editing_shelf_list())) s = *old;
+        s.name = text::trim_ascii(PlatformWin::to_utf8(in_shelf_name_));
+        s.bucket = static_cast<LifeBucket>(std::clamp(comp_shelf_bucket_, 0, 2));
+        if (const int id = db_.upsert_shelf(s); id >= 0) shelf_id_ = id;
         reload_cache();
         close_modal();
     } else if (modal_ == ModalKind::EditCategoryRule) {
         CategoryRule r{};
         r.id = editing_id_.empty() ? SqliteStore::generate_id("cr") : editing_id_;
+        r.name = text::trim_ascii(PlatformWin::to_utf8(in_cat_rule_name_));
         r.rules = rule_fields();
         r.category = PlatformWin::to_utf8(in_cat_name_);
         if (comp_cat_bucket_ == 3) {
             r.bucket = LifeBucket::Fun;
-            // Ensure Mindless Drift bucket always tracks under Mindless Drift if user kept default name
-            if (r.category.empty()) r.category = "Mindless Drift";
+            r.category = categories::kDrift;
         } else {
             r.bucket = static_cast<LifeBucket>(std::clamp(comp_cat_bucket_, 0, 2));
         }
-        r.priority = 50;
+        if (comp_limited_) {
+            r.daily_limit_sec = std::stoi(PlatformWin::to_utf8(in_limit_mins_)) * 60;
+            r.checkin_every_sec = r.daily_limit_sec > 0 ? comp_checkin_min_ * 60 : 0;
+        }
         db_.upsert_category_rule(r);
         in_cat_name_ = L"Work";
         close_modal();
@@ -370,6 +360,8 @@ void AppWindow::submit_active_modal() {
         activity_tracker_.finalize_current(now_epoch());
         guard_engine_.finalize_open_span(now_epoch());
         db_.clear_all_user_data();
+        db_.add_default_category_rules();
+        in_category_search_.clear();
         guard_cache_.clear();
         sched_.stop_active(now_epoch(), /*log_partial=*/false);
         telemetry_ = SqliteStore::PersistedTelemetry{};
@@ -380,7 +372,6 @@ void AppWindow::submit_active_modal() {
         settings_.off_duty = false;
         undo_restore_ = nullptr;
         in_activity_filter_.clear();
-        guard_test_result_.clear();
         persist_settings();
         reload_cache();
         close_modal();
@@ -401,39 +392,6 @@ void AppWindow::perform_undo() {
     undo_restore_ = nullptr;
     toast_until_ms_ = 0; toast_msg_.clear(); toast_has_undo_ = false;
     restore();
-}
-
-void AppWindow::run_guard_rule_tester() {
-    const std::string raw = PlatformWin::to_utf8(in_guard_test_);
-    if (raw.empty()) {
-        show_toast(L"Enter an app name, domain, or window title first.");
-        return;
-    }
-
-    const GuardTarget tgt = GuardEngine::target_from_query(raw);
-
-    const int64_t now_s = now_epoch();
-    const std::string day_b = sched_.day_bucket(now_s);
-    std::unordered_map<std::string, int64_t> eff_used = service_used_sec_;
-    for (const auto& g : services_) {
-        eff_used[g.id] += guard_engine_.open_span_extra_seconds(g.id, day_b);
-    }
-
-    const bool util_open = (utility_unlock_until_epoch_ > now_s);
-    const GuardDecision dec = GuardEngine::evaluate(
-        tgt, sched_.session(), services_, eff_used, category_rules_, guard_cache_, util_open, &offline_blocked_);
-    guard_test_allowed_ = (dec.verdict == GuardVerdict::Allow);
-    guard_test_result_ = to_wide(dec.reason);
-
-    refresh_gemini_key_status();
-    if (dec.needs_ai_check && gemini_key_available_) {
-        const std::string ctx = GuardEngine::session_context_cluster(sched_.session());
-        const std::string dod = !sched_.session().definition_of_done.empty()
-            ? sched_.session().definition_of_done
-            : sched_.session().tiny_action;
-        guard_test_result_ += L" (checking Gemini…)";
-        dispatch_async_gemini_check(ctx, dod, tgt, /*update_tester_ui=*/true);
-    }
 }
 
 std::string AppWindow::build_real_coach_digest() const {
@@ -477,7 +435,7 @@ std::string AppWindow::build_real_coach_digest() const {
         oss << "- Intentional time (Work + Hobby + Fun vs Drift): " << progress_summary_.intentional_pct << "%\n";
     }
     if (progress_summary_.quota_tracked_days > 0) {
-        oss << "- Days within service limits: " << progress_summary_.quota_within_days << " of "
+        oss << "- Days within limits: " << progress_summary_.quota_within_days << " of "
             << progress_summary_.quota_tracked_days << " days\n";
     }
     if (!progress_summary_.best_focus_window.empty()) {
@@ -614,57 +572,11 @@ void AppWindow::on_key_down(WPARAM vk) {
     if (vk == VK_ESCAPE) {
         if (strict_help_pinned_) { strict_help_pinned_ = false; request_redraw(); return; }
         if (modal_ != ModalKind::None) { close_modal(); return; }
-        if (focused_field_ != TextFieldId::None) { focused_field_ = TextFieldId::None; field_all_selected_ = false; request_redraw(); return; }
+        if (focused_field_ != TextFieldId::None) { focused_field_ = TextFieldId::None; request_redraw(); return; }
     }
     if (modal_ != ModalKind::None && focused_field_ == TextFieldId::None && route_footer_key(vk)) return;
 
     if (focused_field_ != TextFieldId::None) {
-        auto* buf = active_field_buffer();
-        if (ctrl && vk == 'A' && buf) {
-            field_all_selected_ = !buf->empty();
-            request_redraw();
-            return;
-        }
-        if (ctrl && vk == 'C' && buf && !buf->empty()) {
-            PlatformWin::copy_to_clipboard(hwnd_, PlatformWin::to_utf8(*buf));
-            return;
-        }
-        if (ctrl && vk == 'X' && buf && !buf->empty()) {
-            PlatformWin::copy_to_clipboard(hwnd_, PlatformWin::to_utf8(*buf));
-            buf->clear();
-            field_all_selected_ = false;
-            field_text_changed();
-            request_redraw();
-            return;
-        }
-        if (ctrl && vk == 'V' && buf) {
-            if (field_all_selected_) { buf->clear(); field_all_selected_ = false; }
-            const std::wstring clip = PlatformWin::paste_from_clipboard(hwnd_);
-            const size_t max_len = is_rule_field(focused_field_) ? kMaxRuleText : kMaxText;
-            for (wchar_t c : clip) if (buf->size() < max_len && c >= 32) buf->push_back(c);
-            field_text_changed();
-            request_redraw();
-            return;
-        }
-        if (ctrl && vk == VK_BACK && buf) {
-            if (field_all_selected_) {
-                buf->clear();
-                field_all_selected_ = false;
-            } else {
-                while (!buf->empty() && buf->back() == L' ') buf->pop_back();
-                while (!buf->empty() && buf->back() != L' ') buf->pop_back();
-            }
-            field_text_changed();
-            request_redraw();
-            return;
-        }
-        if (vk == VK_BACK && buf && !buf->empty()) {
-            if (field_all_selected_) { buf->clear(); field_all_selected_ = false; }
-            else buf->pop_back();
-            field_text_changed();
-            request_redraw();
-            return;
-        }
         if ((vk == VK_UP || vk == VK_DOWN) && focused_field_ == TextFieldId::BlockTime) {
             // Up and Down step the start by 15 min, with Shift by an hour
             int m = minute_of_day(text::trim_ascii(PlatformWin::to_utf8(in_block_time_)));
@@ -672,21 +584,21 @@ void AppWindow::on_key_down(WPARAM vk) {
             const int step = shift ? 60 : 15;
             m = (vk == VK_UP) ? (m / step + 1) * step : ((m + step - 1) / step - 1) * step;
             in_block_time_ = to_wide(hhmm_of(m));
-            field_all_selected_ = false;
+            caret_to_end();
             request_redraw();
             return;
         }
+        if (field_edit_key(vk, ctrl, shift)) return;
         if (vk == VK_TAB) {
             cycle_modal_field(shift);
             request_redraw();
             return;
         }
         if (vk == VK_RETURN) {
-            field_all_selected_ = false;
-            if (focused_field_ == TextFieldId::GuardTestInput) {
-                run_guard_rule_tester();
-            } else if (focused_field_ == TextFieldId::ActivityFilter) {
+            if (focused_field_ == TextFieldId::ActivityFilter) {
                 refresh_activity_summary();
+                focused_field_ = TextFieldId::None;
+            } else if (focused_field_ == TextFieldId::CategorySearch) {
                 focused_field_ = TextFieldId::None;
             } else if (modal_ != ModalKind::None) {
                 submit_active_modal();
@@ -729,31 +641,43 @@ void AppWindow::on_key_down(WPARAM vk) {
     }
 
     // Standard KDE HIG accelerators (modifier + alphanumeric, plus direct navigation when idle)
+    if (ctrl && vk == 'F' && page_ == NavPage::Stats && stats_mode_ == 2) {
+        focused_field_ = TextFieldId::CategorySearch;
+        select_all_text();
+        request_redraw();
+        return;
+    }
     if (ctrl && vk == 'F' && page_ == NavPage::Stats) {
         stats_mode_ = 1;
         refresh_activity_summary();
         focused_field_ = TextFieldId::ActivityFilter;
-        field_all_selected_ = !in_activity_filter_.empty();
+        select_all_text();
         request_redraw();
         return;
     }
     if (ctrl && vk == VK_TAB) {
         if (page_ == NavPage::Shelves) {
-            shelf_tab_ = (shelf_tab_ + (shift ? 3 : 1)) % 4;
+            const size_t n = shelf_lists_.size();
+            for (size_t i = 0; i < n; ++i) {
+                if (shelf_lists_[i].id != shelf_id_) continue;
+                shelf_id_ = shelf_lists_[(i + (shift ? n - 1 : 1)) % n].id;
+                break;
+            }
             request_redraw();
             return;
         }
         if (page_ == NavPage::Stats) {
-            stats_mode_ = (stats_mode_ + (shift ? 2 : 1)) % 3;
+            stats_mode_ = (stats_mode_ + (shift ? 3 : 1)) % 4;
             if (stats_mode_ == 0) refresh_progress_summary();
             else if (stats_mode_ == 1) refresh_activity_summary();
+            else if (stats_mode_ == 2) refresh_category_usage();
             request_redraw();
             return;
         }
     }
     if (ctrl && vk == 'N') {
-        if (page_ == NavPage::Shelves) open_modal(ModalKind::NewShelfItem);
-        else if (page_ == NavPage::Guard) open_modal(ModalKind::NewQuota);
+        if (page_ == NavPage::Shelves) open_modal(shelf_lists_.empty() ? ModalKind::EditShelf : ModalKind::NewShelfItem);
+        else if (page_ == NavPage::Stats && stats_mode_ == 2) open_modal(ModalKind::EditCategoryRule);
         else open_modal(ModalKind::NewBlock);
         return;
     }
@@ -761,7 +685,7 @@ void AppWindow::on_key_down(WPARAM vk) {
         switch_page(NavPage::Settings);
         return;
     }
-    if (vk >= '1' && vk <= '6') {
+    if (vk >= '1' && vk <= '5') {
         switch_page(static_cast<NavPage>(vk - '1'));
         return;
     }
@@ -784,22 +708,114 @@ void AppWindow::on_key_down(WPARAM vk) {
 
 void AppWindow::on_char(wchar_t ch) {
     if (focused_field_ == TextFieldId::None || ch < 32 || ch == 127) return;
-    // Counts take digits only, and no more than they can hold
-    size_t max_len = is_rule_field(focused_field_) ? kMaxRuleText : kMaxText;
-    if (focused_field_ == TextFieldId::RepeatEvery) max_len = 2;
-    else if (focused_field_ == TextFieldId::RepeatCount || focused_field_ == TextFieldId::BlockDuration) max_len = 3;
-    if (max_len < kMaxText && (ch < L'0' || ch > L'9')) return;
-    if (auto* buf = active_field_buffer(); buf) {
-        if (field_all_selected_) {
-            buf->clear();
-            field_all_selected_ = false;
+    if (field_max_length() <= 3 && (ch < L'0' || ch > L'9')) return; // counts take digits only
+    auto* buf = active_field_buffer();
+    if (!buf) return;
+    text_edit::insert(edit_state(), *buf, std::wstring_view(&ch, 1), field_max_length());
+    caret_ms_ = GetTickCount64();
+    reveal_focus_ = true;
+    field_text_changed();
+    request_redraw();
+}
+
+// ----------------------------------------------------------------------------
+// The focused field's cursor and selection (text_edit.hpp has the rules)
+// ----------------------------------------------------------------------------
+
+text_edit::State& AppWindow::edit_state() {
+    if (edit_field_ != focused_field_) caret_to_end();
+    if (const auto* buf = active_field_buffer()) text_edit::clamp(edit_, *buf);
+    return edit_;
+}
+
+void AppWindow::caret_to_end() {
+    edit_field_ = focused_field_;
+    edit_ = text_edit::State{};
+    edit_scroll_x_ = 0.0f;
+    caret_ms_ = GetTickCount64();
+}
+
+void AppWindow::select_all_text() {
+    caret_to_end();
+    edit_.anchor = 0;
+}
+
+size_t AppWindow::field_max_length() const {
+    if (focused_field_ == TextFieldId::RepeatEvery) return 2;
+    if (focused_field_ == TextFieldId::RepeatCount || focused_field_ == TextFieldId::BlockDuration || focused_field_ == TextFieldId::LimitMins) return 3;
+    return is_rule_field(focused_field_) ? kMaxRuleText : kMaxText;
+}
+
+size_t AppWindow::field_position(TextFieldId id, float x, float y) const {
+    const auto it = field_layouts_.find(static_cast<int>(id));
+    if (it == field_layouts_.end() || !it->second.layout) return text_edit::kEnd;
+    const FieldLayout& fl = it->second;
+    BOOL trailing = FALSE, inside = FALSE;
+    DWRITE_HIT_TEST_METRICS m{};
+    if (FAILED(fl.layout->HitTestPoint(x - fl.x, y - fl.y, &trailing, &inside, &m))) return text_edit::kEnd;
+    if (!trailing) return m.textPosition;
+    // The position after a wrapped line's last character is drawn at the start of the next line: stay on this one
+    const size_t after = m.textPosition + m.length;
+    float cx = 0.0f, cy = 0.0f;
+    DWRITE_HIT_TEST_METRICS at{};
+    fl.layout->HitTestTextPosition(static_cast<UINT32>(after), FALSE, &cx, &cy, &at);
+    return cy > m.top + 1.0f ? m.textPosition : after;
+}
+
+bool AppWindow::over_text_field(float x, float y) const {
+    if (suggest_.open && pt_in_rect(x, y, suggest_.rect)) return false;
+    return std::any_of(fields_.begin(), fields_.end(), [&](const HitField& f) { return pt_in_rect(x, y, f.rect); });
+}
+
+// Keys that move the cursor, select or edit. False leaves the key to its usual meaning.
+bool AppWindow::field_edit_key(WPARAM vk, bool ctrl, bool shift) {
+    auto* buf = active_field_buffer();
+    if (!buf) return false;
+    text_edit::State& st = edit_state();
+    bool changed = false;
+    if (ctrl && vk == 'A') {
+        select_all_text();
+    } else if (ctrl && (vk == 'C' || vk == 'X' || vk == VK_INSERT)) {
+        if (!text_edit::has_selection(st)) return true;
+        PlatformWin::copy_to_clipboard(hwnd_, PlatformWin::to_utf8(text_edit::selected(st, *buf)));
+        if (vk == 'X') changed = text_edit::erase_selection(st, *buf);
+    } else if ((ctrl && vk == 'V') || (shift && vk == VK_INSERT)) {
+        std::wstring clip = PlatformWin::paste_from_clipboard(hwnd_);
+        if (field_max_length() <= 3) std::erase_if(clip, [](wchar_t c) { return c < L'0' || c > L'9'; });
+        text_edit::insert(st, *buf, clip, field_max_length());
+        changed = true;
+    } else if (vk == VK_BACK || vk == VK_DELETE) {
+        changed = text_edit::erase(st, *buf, vk == VK_DELETE, ctrl);
+    } else if (vk == VK_LEFT || vk == VK_RIGHT) {
+        text_edit::step(st, *buf, vk == VK_RIGHT, ctrl, shift);
+    } else if (vk == VK_HOME || vk == VK_END) {
+        size_t to = vk == VK_HOME ? 0 : buf->size();
+        const auto it = field_layouts_.find(static_cast<int>(focused_field_));
+        if (!ctrl && is_rule_field(focused_field_) && it != field_layouts_.end() && it->second.layout) {
+            // Of the wrapped line the cursor is on
+            float cx = 0.0f, cy = 0.0f;
+            DWRITE_HIT_TEST_METRICS m{};
+            it->second.layout->HitTestTextPosition(static_cast<UINT32>(st.caret), FALSE, &cx, &cy, &m);
+            to = field_position(focused_field_, it->second.x + (vk == VK_HOME ? 0.0f : 100000.0f), it->second.y + cy + m.height * 0.5f);
         }
-        if (buf->size() < max_len) {
-            buf->push_back(ch);
-            field_text_changed();
-            request_redraw();
-        }
+        text_edit::move_to(st, *buf, to, shift);
+    } else if ((vk == VK_UP || vk == VK_DOWN) && is_rule_field(focused_field_)) {
+        const auto it = field_layouts_.find(static_cast<int>(focused_field_));
+        if (it == field_layouts_.end() || !it->second.layout) return true;
+        float cx = 0.0f, cy = 0.0f;
+        DWRITE_HIT_TEST_METRICS m{};
+        it->second.layout->HitTestTextPosition(static_cast<UINT32>(st.caret), FALSE, &cx, &cy, &m);
+        const float y = cy + m.height * (vk == VK_UP ? -0.5f : 1.5f);
+        const size_t to = y < 0.0f ? 0 : y > it->second.h ? buf->size() : field_position(focused_field_, it->second.x + cx, it->second.y + y);
+        text_edit::move_to(st, *buf, to, shift);
+    } else {
+        return false;
     }
+    caret_ms_ = GetTickCount64();
+    reveal_focus_ = true;
+    if (changed) field_text_changed();
+    request_redraw();
+    return true;
 }
 
 void AppWindow::update_slider_from_x(SliderId id, float x, const HitSlider& hs) {
@@ -860,6 +876,15 @@ void AppWindow::on_mouse_move(float x, float y) {
         update_slider_from_x(dragging_slider_, x, dragging_slider_meta_);
         return;
     }
+    if (dragging_text_) {
+        if (const auto* buf = active_field_buffer()) {
+            text_edit::move_to(edit_state(), *buf, field_position(focused_field_, x, y), /*extend=*/true);
+            caret_ms_ = GetTickCount64();
+            reveal_focus_ = true;
+            request_redraw();
+        }
+        return;
+    }
     if (cal_drag_.mode != CalDragMode::None && !cal_drag_.pending) {
         cal_mouse_drag(x, y);
         return;
@@ -906,7 +931,7 @@ void AppWindow::on_mouse_move(float x, float y) {
         strict_help_hovered_ = false;
         hover_changed = true;
     }
-    if (page_ == NavPage::Stats && stats_mode_ == 2 && stats_tab_ == 0 && modal_ == ModalKind::None) {
+    if (page_ == NavPage::Stats && stats_mode_ == 3 && stats_tab_ == 0 && modal_ == ModalKind::None) {
         int nh = -1;
         for (size_t i = 0; i < key_rects_.size(); ++i) {
             if (pt_in_rect(x, y, key_rects_[i])) { nh = static_cast<int>(i); break; }
@@ -1008,15 +1033,32 @@ void AppWindow::on_mouse_down(float x, float y) {
 
     for (auto it = fields_.rbegin(); it != fields_.rend(); ++it) {
         if (pt_in_rect(x, y, it->rect)) {
-            focused_field_ = it->id;
-            field_all_selected_ = false;
-            if (is_app_rule_field(it->id) && !(suggest_.open && suggest_.field == it->id)) open_app_suggestions(it->id, /*typing=*/false);
+            const TextFieldId id = it->id;
+            const bool extend = focused_field_ == id && (GetKeyState(VK_SHIFT) & 0x8000) != 0;
+            const uint64_t now_ms = GetTickCount64();
+            const bool again = now_ms - last_click_ms_ <= GetDoubleClickTime() && std::abs(x - last_click_x_) < 4.0f && std::abs(y - last_click_y_) < 4.0f;
+            click_run_ = again ? click_run_ + 1 : 1;
+            last_click_ms_ = now_ms;
+            last_click_x_ = x;
+            last_click_y_ = y;
+            focused_field_ = id;
+            if (const auto* buf = active_field_buffer()) {
+                // Twice selects a word, three times everything
+                text_edit::State& st = edit_state();
+                const size_t at = field_position(id, x, y);
+                if (click_run_ >= 3) select_all_text();
+                else if (click_run_ == 2) std::tie(st.anchor, st.caret) = text_edit::word_at(*buf, at);
+                else text_edit::move_to(st, *buf, at, extend);
+                caret_ms_ = now_ms;
+                dragging_text_ = click_run_ == 1;
+            }
+            if (is_app_rule_field(id) && !(suggest_.open && suggest_.field == id)) open_app_suggestions(id, /*typing=*/false);
             request_redraw();
             return;
         }
     }
     focused_field_ = TextFieldId::None;
-    field_all_selected_ = false;
+    caret_to_end();
 
     for (auto it = sliders_.rbegin(); it != sliders_.rend(); ++it) {
         D2D1_RECT_F hit = it->rect;
@@ -1051,6 +1093,10 @@ void AppWindow::on_mouse_down(float x, float y) {
 void AppWindow::on_mouse_up(float x, float y) {
     mouse_x_ = x;
     mouse_y_ = y;
+    if (dragging_text_) {
+        dragging_text_ = false;
+        return;
+    }
     if (dragging_modal_scrollbar_) {
         dragging_modal_scrollbar_ = false;
         return;

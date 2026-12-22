@@ -56,7 +56,7 @@ object ExactAlarmScheduler {
             setShowBadge(false)
         })
         nm.createNotificationChannel(NotificationChannel(CHANNEL_GUARD, "Limits and check-ins", NotificationManager.IMPORTANCE_DEFAULT).apply {
-            description = "Service limit check-ins and time-up notices"
+            description = "Limit check-ins and time-up notices"
             setSound(null, null)
             setShowBadge(false)
         })

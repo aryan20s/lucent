@@ -26,8 +26,6 @@ struct PlatformWin {
 
     // Native Windows file pickers
     static std::wstring browse_file_dialog(HWND owner);
-    static std::wstring browse_open_json_dialog(HWND owner);
-    static std::wstring browse_save_activity_dialog(HWND owner, bool& out_is_csv);
 
     // Native Windows clipboard helpers
     static bool copy_to_clipboard(HWND owner, const std::string& utf8);

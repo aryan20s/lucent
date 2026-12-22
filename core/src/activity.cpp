@@ -1,12 +1,10 @@
 #include "lucent/activity.hpp"
-#include "lucent/gemini_client.hpp"
 #include "lucent/rule_match.hpp"
 #include "lucent/sqlite_store.hpp"
 #include "lucent/text_util.hpp"
 
 #include <algorithm>
 #include <cctype>
-#include <cstdio>
 #include <ctime>
 #include <sstream>
 #include <unordered_map>
@@ -35,94 +33,7 @@ std::string trim_copy(const std::string& s) {
     return text::trim_ascii(s);
 }
 
-std::string csv_escape(const std::string& s) {
-    bool quote = false;
-    for (char c : s) {
-        if (c == ',' || c == '"' || c == '\n' || c == '\r') {
-            quote = true;
-            break;
-        }
-    }
-    if (!quote) return s;
-    std::string out = "\"";
-    for (char c : s) {
-        if (c == '"') out += "\"\"";
-        else out.push_back(c);
-    }
-    out.push_back('"');
-    return out;
-}
-
-bool parse_uint_digits(const std::string& s, size_t pos, size_t len, int& out) {
-    if (pos + len > s.size()) return false;
-    int v = 0;
-    for (size_t i = 0; i < len; ++i) {
-        const unsigned char c = static_cast<unsigned char>(s[pos + i]);
-        if (c < '0' || c > '9') return false;
-        v = v * 10 + (c - '0');
-    }
-    out = v;
-    return true;
-}
-
-// Parse ISO-8601 timestamp e.g. "2026-12-15T14:30:05.123456+00:00" or "...Z" -> UTC epoch seconds.
-int64_t parse_iso8601_epoch(const std::string& ts) {
-    int yr = 0, mo = 0, dy = 0, hr = 0, mn = 0, sc = 0;
-    if (ts.size() < 19 || ts[4] != '-' || ts[7] != '-' || (ts[10] != 'T' && ts[10] != ' ') ||
-        ts[13] != ':' || ts[16] != ':') {
-        return 0;
-    }
-    if (!parse_uint_digits(ts, 0, 4, yr) || !parse_uint_digits(ts, 5, 2, mo) ||
-        !parse_uint_digits(ts, 8, 2, dy) || !parse_uint_digits(ts, 11, 2, hr) ||
-        !parse_uint_digits(ts, 14, 2, mn) || !parse_uint_digits(ts, 17, 2, sc)) {
-        return 0;
-    }
-    std::tm tmv{};
-    tmv.tm_year = yr - 1900;
-    tmv.tm_mon = mo - 1;
-    tmv.tm_mday = dy;
-    tmv.tm_hour = hr;
-    tmv.tm_min = mn;
-    tmv.tm_sec = sc;
-#ifdef _WIN32
-    int64_t base = static_cast<int64_t>(_mkgmtime(&tmv));
-#else
-    int64_t base = static_cast<int64_t>(timegm(&tmv));
-#endif
-    if (base <= 0) return 0;
-
-    // Optional timezone offset +HH:MM or -HH:MM after 'T'
-    const size_t tz = ts.find_first_of("+-", 19);
-    if (tz != std::string::npos && tz + 5 < ts.size()) {
-        const int sign = (ts[tz] == '-') ? -1 : 1;
-        int tzh = 0, tzm = 0;
-        if (parse_uint_digits(ts, tz + 1, 2, tzh)) {
-            if (ts[tz + 3] == ':' && parse_uint_digits(ts, tz + 4, 2, tzm)) {
-                base -= static_cast<int64_t>(sign * (tzh * 3600 + tzm * 60));
-            } else {
-                base -= static_cast<int64_t>(sign * (tzh * 3600));
-            }
-        }
-    }
-    return base;
-}
-
-// ActivityWatch event field readers (string-aware; nested "data" objects are searched too)
-std::string json_get_string(const std::string& obj, const std::string& key) {
-    return text::json_string(obj, key).value_or(std::string());
-}
-
-double json_get_double(const std::string& obj, const std::string& key, double fallback = 0.0) {
-    return text::json_number(obj, key).value_or(fallback);
-}
-
-int64_t json_get_int64(const std::string& obj, const std::string& key, int64_t fallback = 0) {
-    const auto v = text::json_number(obj, key);
-    return v ? static_cast<int64_t>(*v) : fallback;
-}
-
 } // namespace
-
 
 bool ActivityTracker::is_browser_exe(const std::string& app_exe) {
     const std::string e = to_lower_ascii(app_exe);
@@ -290,83 +201,41 @@ std::string ActivityTracker::infer_domain_from_title(const std::string& app_exe,
     return {};
 }
 
+const CategoryRule* ActivityTracker::find_rule(const std::vector<CategoryRule>& rules,
+                                               const std::string& app_exe,
+                                               const std::string& window_title,
+                                               const std::string& domain,
+                                               const std::string& url) {
+    if (rules.empty()) return nullptr;
+    // A page recorded without its URL (before the extension) is matched by the site it is listed under
+    const GuardTarget target = rule_match::activity_target(
+        app_exe, window_title, (url.empty() && !domain.empty()) ? "https://" + domain + "/" : url);
+    for (const auto& r : rules) {
+        if (rule_match::match(r.rules, target)) return &r;
+    }
+    return nullptr;
+}
+
 ClassifiedActivity ActivityTracker::classify(const std::string& app_exe,
                                              const std::string& window_title,
                                              const std::string& domain,
                                              const std::string& url,
                                              bool is_afk,
-                                             const std::vector<CategoryRule>& user_rules) {
+                                             const std::vector<CategoryRule>& rules) {
     if (is_afk) {
         return {"AFK", LifeBucket::Rest};
     }
-
+    if (const CategoryRule* r = find_rule(rules, app_exe, window_title, domain, url)) {
+        return {r->category.empty() ? "Work" : r->category, r->bucket};
+    }
+    // Lucent and the OS shell are not a category anyone chooses, so they are not a rule
     const std::string e = to_lower_ascii(app_exe);
-    const std::string t = to_lower_ascii(window_title);
-    const std::string d = to_lower_ascii(domain);
-    const std::string u = to_lower_ascii(url);
-
-    // 1. User-defined rules take highest priority, in list order. A page recorded without its URL
-    // (before the extension, or imported) is matched by the site it is listed under.
-    if (!user_rules.empty()) {
-        const GuardTarget target = rule_match::activity_target(
-            app_exe, window_title, (url.empty() && !domain.empty()) ? "https://" + domain + "/" : url);
-        for (const auto& r : user_rules) {
-            if (rule_match::match(r.rules, target)) {
-                return {r.category.empty() ? "Work" : r.category, r.bucket, /*user_rule=*/true};
-            }
-        }
-    }
-
-    // 2. Mindless Drift (infinite feeds / short-form video)
-    if (contains_any(u, {"youtube.com/shorts", "instagram.com/reels", "tiktok.com", "facebook.com/reel"}) ||
-        contains_any(d, {"tiktok.com", "x.com", "twitter.com", "instagram.com", "reddit.com", "9gag.com", "threads.net"}) ||
-        contains_any(t, {"/ shorts", "tiktok", "instagram reels"})) {
-        return {"Mindless Drift", LifeBucket::Fun};
-    }
-
-    // 3. Work (IDEs, terminals, compilers, docs, writing, spreadsheets, research)
-    if (contains_any(e, {"code.exe", "devenv.exe", "clion", "idea64", "pycharm", "rider", "webstorm",
-                         "cursor.exe", "windsurf.exe", "nvim", "vim", "sublime_text", "notepad++",
-                         "windowsterminal.exe", "wt.exe", "powershell.exe", "pwsh.exe", "cmd.exe",
-                         "obsidian.exe", "notion.exe", "winword.exe", "excel.exe", "powerpnt.exe",
-                         "onenote.exe", "anki.exe", "zotero.exe", "acrobat.exe", "sumatrapdf.exe", "lucent.exe"}) ||
-        contains_any(d, {"github.com", "gitlab.com", "stackoverflow.com", "docs.rs", "cppreference.com",
-                         "learn.microsoft.com", "developer.mozilla.org", "develop.kde.org", "arxiv.org",
-                         "scholar.google.com", "ocw.mit.edu", "docs.google.com", "sheets.google.com",
-                         "notion.so", "wikipedia.org", "leetcode.com", "cmake.org", "sqlite.org"})) {
-        return {"Work", LifeBucket::Work};
-    }
-
-    // 4. Hobby (3D, art, music production, video editing, design)
-    if (contains_any(e, {"blender.exe", "krita.exe", "gimp", "photoshop.exe", "illustrator.exe",
-                         "inkscape.exe", "aseprite.exe", "ableton", "fl64.exe", "reaper.exe",
-                         "audacity.exe", "davinci", "premiere", "obs64.exe", "godot", "unity.exe", "unreal"}) ||
-        contains_any(d, {"figma.com", "blender.org", "justinguitar.com", "itch.io"})) {
-        return {"Hobby", LifeBucket::Hobby};
-    }
-
-    // 5. Fun (games, streaming, music listening)
-    if (contains_any(e, {"steam.exe", "steamwebhelper.exe", "epicgameslauncher", "riotclient",
-                         "vlc.exe", "mpv.exe", "spotify.exe", "minecraft", "hollow_knight", "hades"}) ||
-        contains_any(d, {"youtube.com", "twitch.tv", "netflix.com", "crunchyroll.com", "open.spotify.com",
-                         "disneyplus.com", "primevideo.com", "steampowered.com"})) {
-        return {"Fun", LifeBucket::Fun};
-    }
-
-    // 6. Communication
-    if (contains_any(e, {"discord.exe", "slack.exe", "teams.exe", "ms-teams.exe", "telegram.exe",
-                         "whatsapp.exe", "outlook.exe", "thunderbird.exe", "zoom.exe"}) ||
-        contains_any(d, {"mail.google.com", "discord.com", "slack.com", "web.whatsapp.com", "web.telegram.org"})) {
-        return {"Communication", LifeBucket::Work};
-    }
-
-    // 7. System / OS Shell
-    if (contains_any(e, {"explorer.exe", "searchhost.exe", "shellexperiencehost.exe",
+    if (e == "com.lucent.app" ||
+        contains_any(e, {"lucent.exe", "explorer.exe", "searchhost.exe", "shellexperiencehost.exe",
                          "startmenuexperiencehost.exe", "taskmgr.exe", "lockapp.exe", "systemsettings.exe"})) {
         return {"System", LifeBucket::Work};
     }
-
-    return {"Uncategorized", LifeBucket::Work};
+    return {"Uncategorized", LifeBucket::Rest};
 }
 
 std::optional<ActivityEvent> ActivityTracker::on_sample(const ActivitySample& sample,
@@ -408,11 +277,19 @@ std::optional<ActivityEvent> ActivityTracker::on_sample(const ActivitySample& sa
                                    (!dom.empty() || current_.window_title == title);
         const int64_t gap = now_s - current_.end_epoch_s;
 
-        if (same_identity && gap >= 0 && gap <= 10) {
+        if (same_identity && now_s >= current_.start_epoch_s && gap <= 10) {
             if (now_s > current_.end_epoch_s) {
                 current_.end_epoch_s = now_s;
-                if (!title.empty()) current_.window_title = title;
-                if (!url.empty()) current_.url = url;
+                dirty_ = true;
+            }
+            if (!title.empty() && title != current_.window_title) {
+                current_.window_title = title;
+                dirty_ = true;
+            }
+            current_.category = cls.category; // of the title and address it is stored with
+            current_.bucket = cls.bucket;
+            if (!url.empty() && url != current_.url) {
+                current_.url = url;
                 dirty_ = true;
             }
             return std::nullopt;
@@ -423,7 +300,9 @@ std::optional<ActivityEvent> ActivityTracker::on_sample(const ActivitySample& sa
         if (current_.end_epoch_s <= current_.start_epoch_s && gap > 0 && gap <= 5) {
             current_.end_epoch_s = now_s;
         }
-        if (current_.end_epoch_s > current_.start_epoch_s) {
+        // A new event counts a full second from the start: what is left of it now belongs to the next window
+        if (now_s >= current_.start_epoch_s && current_.end_epoch_s > now_s) current_.end_epoch_s = now_s;
+        if (current_.end_epoch_s > current_.start_epoch_s || current_.id > 0) {
             finished = current_;
         }
 
@@ -471,6 +350,44 @@ std::optional<ActivityEvent> ActivityTracker::finalize_current(int64_t now_epoch
     current_ = ActivityEvent{};
     if (ev.end_epoch_s > ev.start_epoch_s) return ev;
     return std::nullopt;
+}
+
+std::vector<ActivityEvent> ActivityTracker::without_overlaps(std::vector<ActivityEvent> events) {
+    std::sort(events.begin(), events.end(), [](const ActivityEvent& a, const ActivityEvent& b) {
+        return a.start_epoch_s != b.start_epoch_s ? a.start_epoch_s < b.start_epoch_s : a.id < b.id;
+    });
+    const auto same_window = [](const ActivityEvent& a, const ActivityEvent& b) {
+        return a.day_bucket == b.day_bucket && a.is_afk == b.is_afk && a.app_exe == b.app_exe && a.window_title == b.window_title &&
+               a.domain == b.domain && a.url == b.url;
+    };
+    std::vector<ActivityEvent> out;
+    std::vector<const ActivityEvent*> open; // the one started last on top
+    int64_t at = 0;
+    const auto advance = [&](int64_t until) {
+        while (!open.empty() && at < until) {
+            const ActivityEvent& top = *open.back();
+            if (top.end_epoch_s <= at) {
+                open.pop_back();
+                continue;
+            }
+            const int64_t end = std::min(top.end_epoch_s, until);
+            if (!out.empty() && out.back().end_epoch_s == at && same_window(out.back(), top)) {
+                out.back().end_epoch_s = end;
+            } else {
+                out.push_back(top);
+                out.back().start_epoch_s = at;
+                out.back().end_epoch_s = end;
+            }
+            at = end;
+        }
+        at = until;
+    };
+    for (const ActivityEvent& ev : events) {
+        advance(ev.start_epoch_s);
+        open.push_back(&ev);
+    }
+    advance(INT64_MAX);
+    return out;
 }
 
 ActivitySummary ActivityTracker::summarize(const std::vector<ActivityEvent>& events,
@@ -593,7 +510,7 @@ ProgressSummary ActivityTracker::compute_progress(int64_t now_epoch_s,
                                                   const std::vector<SessionLog>& sessions_60d,
                                                   const std::vector<ActivityEvent>& activity_60d,
                                                   const std::vector<MilestoneEvent>& milestones_60d,
-                                                  const std::vector<ServiceGroup>& services,
+                                                  const std::vector<CategoryRule>& rules,
                                                   const std::vector<UsageSpan>& usage_spans_60d,
                                                   const ActivityEvent* live_activity,
                                                   int64_t active_session_elapsed_sec) {
@@ -798,9 +715,11 @@ ProgressSummary ActivityTracker::compute_progress(int64_t now_epoch_s,
 
     // Guard Quota Adherence (CRDT interval-union per service per day)
     std::unordered_map<std::string, bool> day_exceeded_quota;
-    if (!services.empty()) {
-        std::unordered_map<std::string, int> svc_limits;
-        for (const auto& g : services) svc_limits[g.id] = g.daily_limit_sec;
+    std::unordered_map<std::string, int> svc_limits;
+    for (const auto& r : rules) {
+        if (r.has_limit()) svc_limits[r.id] = r.daily_limit_sec;
+    }
+    if (!svc_limits.empty()) {
 
         // Group non-exempt spans by (day_bucket + "|" + service_id)
         std::unordered_map<std::string, std::vector<std::pair<int64_t, int64_t>>> span_groups;
@@ -926,151 +845,6 @@ ProgressSummary ActivityTracker::compute_progress(int64_t now_epoch_s,
         out.daily_14d.push_back(build_day_point(i));
     }
 
-    return out;
-}
-
-std::string ActivityTracker::export_json(const std::vector<ActivityEvent>& events) {
-    std::ostringstream oss;
-    oss << "{\"format\":\"lucent-activity-v1\",\"events\":[\n";
-    for (size_t i = 0; i < events.size(); ++i) {
-        const auto& e = events[i];
-        const int64_t dur = std::max<int64_t>(0, e.end_epoch_s - e.start_epoch_s);
-        if (i) oss << ",\n";
-        oss << "  {\"start_epoch_s\":" << e.start_epoch_s
-            << ",\"duration\":" << dur
-            << ",\"day_bucket\":\"" << GeminiClient::json_escape(e.day_bucket) << "\""
-            << ",\"data\":{"
-            << "\"app\":\"" << GeminiClient::json_escape(e.app_exe) << "\""
-            << ",\"title\":\"" << GeminiClient::json_escape(e.window_title) << "\""
-            << ",\"domain\":\"" << GeminiClient::json_escape(e.domain) << "\""
-            << ",\"url\":\"" << GeminiClient::json_escape(e.url) << "\""
-            << ",\"category\":\"" << GeminiClient::json_escape(e.category) << "\""
-            << ",\"status\":\"" << (e.is_afk ? "afk" : "not-afk") << "\"}}";
-    }
-    oss << "\n]}\n";
-    return oss.str();
-}
-
-std::string ActivityTracker::export_csv(const std::vector<ActivityEvent>& events) {
-    std::ostringstream oss;
-    oss << "day_bucket,start_epoch_s,end_epoch_s,duration_s,app_exe,domain,category,is_afk,window_title,url\n";
-    for (const auto& e : events) {
-        const int64_t dur = std::max<int64_t>(0, e.end_epoch_s - e.start_epoch_s);
-        oss << csv_escape(e.day_bucket) << ','
-            << e.start_epoch_s << ','
-            << e.end_epoch_s << ','
-            << dur << ','
-            << csv_escape(e.app_exe) << ','
-            << csv_escape(e.domain) << ','
-            << csv_escape(e.category) << ','
-            << (e.is_afk ? 1 : 0) << ','
-            << csv_escape(e.window_title) << ','
-            << csv_escape(e.url) << '\n';
-    }
-    return oss.str();
-}
-
-std::vector<ActivityEvent> ActivityTracker::import_activitywatch_json(const std::string& json_text,
-                                                                      int reset_hour_local,
-                                                                      const std::vector<CategoryRule>& user_rules) {
-    std::vector<ActivityEvent> out;
-    if (json_text.empty()) return out;
-
-    // Scan every `"events"` array in the JSON (supports both ActivityWatch multi-bucket exports
-    // `{"buckets": {"aw-watcher-window_...": {"events": [...]}}}` and Lucent's own `{"events": [...]}`).
-    size_t search_pos = 0;
-    while (true) {
-        const size_t ev_key = json_text.find("\"events\"", search_pos);
-        if (ev_key == std::string::npos) break;
-        const size_t arr_start = json_text.find('[', ev_key + 8);
-        if (arr_start == std::string::npos) break;
-
-        // Walk objects inside this array
-        size_t pos = arr_start + 1;
-        int arr_depth = 1;
-        while (pos < json_text.size() && arr_depth > 0) {
-            const char c = json_text[pos];
-            if (c == '"') {
-                const size_t q = text::json_string_end(json_text, pos);
-                pos = (q == std::string::npos) ? json_text.size() : q + 1;
-                continue;
-            }
-            if (c == '[') { ++arr_depth; ++pos; continue; }
-            if (c == ']') { --arr_depth; ++pos; continue; }
-            if (c == '{' && arr_depth == 1) {
-                const size_t obj_start = pos;
-                int obj_depth = 0;
-                while (pos < json_text.size()) {
-                    if (json_text[pos] == '"') {
-                        const size_t q = text::json_string_end(json_text, pos);
-                        pos = (q == std::string::npos) ? json_text.size() : q + 1;
-                        continue;
-                    }
-                    if (json_text[pos] == '{') ++obj_depth;
-                    else if (json_text[pos] == '}') {
-                        --obj_depth;
-                        if (obj_depth == 0) { ++pos; break; }
-                    }
-                    ++pos;
-                }
-                const std::string obj = json_text.substr(obj_start, pos - obj_start);
-                int64_t start_s = json_get_int64(obj, "start_epoch_s", 0);
-                if (start_s <= 0) {
-                    const std::string ts = json_get_string(obj, "timestamp");
-                    start_s = parse_iso8601_epoch(ts);
-                }
-                const double dur_d = json_get_double(obj, "duration", 0.0);
-                const int64_t dur_s = static_cast<int64_t>(dur_d + 0.5);
-                if (start_s <= 0 || dur_s <= 0) continue;
-
-                const std::string status = to_lower_ascii(json_get_string(obj, "status"));
-                const bool is_afk = (status == "afk");
-                std::string app = json_get_string(obj, "app");
-                std::string title = json_get_string(obj, "title");
-                std::string url = json_get_string(obj, "url");
-                std::string dom = json_get_string(obj, "domain");
-
-                // Skip aw-watcher-afk "not-afk" heartbeat records (they have no app/url)
-                if (!is_afk && app.empty() && url.empty() && title.empty()) continue;
-
-                if (dom.empty() && !url.empty()) dom = extract_domain_from_url(url);
-                if (app.empty() && !dom.empty()) app = "browser";
-                if (is_afk) {
-                    app = "AFK";
-                    title = "Away from keyboard";
-                    dom.clear();
-                    url.clear();
-                } else if (is_sensitive_window(app, title, url)) {
-                    title = "Private window";
-                    dom.clear();
-                    url.clear();
-                } else if (dom.empty()) {
-                    dom = infer_domain_from_title(app, title);
-                }
-
-                const ClassifiedActivity cls = classify(app, title, dom, url, is_afk, user_rules);
-                ActivityEvent ev{};
-                ev.day_bucket = SqliteStore::compute_day_bucket(start_s, reset_hour_local);
-                ev.start_epoch_s = start_s;
-                ev.end_epoch_s = start_s + dur_s;
-                ev.app_exe = app;
-                ev.window_title = title;
-                ev.domain = dom;
-                ev.url = url;
-                ev.category = cls.category;
-                ev.bucket = cls.bucket;
-                ev.is_afk = is_afk;
-                out.push_back(std::move(ev));
-                continue;
-            }
-            ++pos;
-        }
-        search_pos = pos;
-    }
-
-    std::sort(out.begin(), out.end(), [](const ActivityEvent& a, const ActivityEvent& b) {
-        return a.start_epoch_s < b.start_epoch_s;
-    });
     return out;
 }
 

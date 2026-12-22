@@ -1,5 +1,6 @@
 #include "guard_overlay_win.hpp"
 #include "platform_win.hpp"
+#include "quota_meter_win.hpp"
 #include "theme.hpp"
 
 #include <dwmapi.h>
@@ -547,30 +548,8 @@ void GuardOverlayWindow::draw_icon(ID2D1RenderTarget* rt, ID2D1SolidColorBrush* 
 
 void GuardOverlayWindow::draw_meter(ID2D1RenderTarget* rt, ID2D1SolidColorBrush* br, D2D1_RECT_F bar) {
     const GuardPrompt& p = current_.prompt;
-    const int64_t limit = std::max<int64_t>(1, p.meter_limit_sec);
-    const int64_t used = std::clamp<int64_t>(p.meter_used_sec, 0, limit);
-    // One segment per check-in interval; a single bar when there are none (or too many to read)
-    int64_t step = p.meter_step_sec > 0 ? p.meter_step_sec : limit;
-    if ((limit + step - 1) / step > 24) step = limit;
-    const int n = static_cast<int>((limit + step - 1) / step);
-    constexpr float kGap = 4.0f;
-    const float span = (bar.right - bar.left) - kGap * static_cast<float>(n - 1);
     const D2D1_COLOR_F on = p.checkin ? kAccentAmber : kAccentPink;
-    float x = bar.left;
-    for (int i = 0; i < n; ++i) {
-        const int64_t s0 = static_cast<int64_t>(i) * step;
-        const int64_t s1 = std::min(limit, s0 + step);
-        const float w = span * static_cast<float>(s1 - s0) / static_cast<float>(limit);
-        const D2D1_RECT_F seg = D2D1::RectF(x, bar.top, x + w, bar.bottom);
-        br->SetColor(rgba(255, 255, 255, 0.09f));
-        rt->FillRoundedRectangle(D2D1::RoundedRect(seg, 3.0f, 3.0f), br);
-        const float fill = std::clamp(static_cast<float>(used - s0) / static_cast<float>(s1 - s0), 0.0f, 1.0f);
-        if (fill > 0.0f) {
-            br->SetColor(on);
-            rt->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(seg.left, seg.top, seg.left + w * fill, seg.bottom), 3.0f, 3.0f), br);
-        }
-        x += w + kGap;
-    }
+    draw_quota_meter(rt, br, bar, p.meter_used_sec, std::max<int64_t>(1, p.meter_limit_sec), p.meter_step_sec, on);
 }
 
 LRESULT GuardOverlayWindow::handle_message(UINT msg, WPARAM wp, LPARAM lp) {

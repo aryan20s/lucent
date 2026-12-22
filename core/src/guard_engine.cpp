@@ -31,7 +31,35 @@ int UsageCheckins::marks_reached(int64_t used_sec, int every_sec, int limit_sec)
     return static_cast<int>(std::min<int64_t>(used_sec / every_sec, below_limit));
 }
 
-int UsageCheckins::due(const ServiceGroup& svc, int64_t used_sec, const std::string& day_bucket) {
+std::vector<MeterSegment> compute_meter_segments(int64_t used_sec,
+                                                 int64_t limit_sec,
+                                                 int step_sec,
+                                                 int max_segments) {
+    if (limit_sec <= 0) {
+        return {MeterSegment{0, 1, 1.0f, 1.0f}};
+    }
+    const int64_t limit = limit_sec;
+    const int64_t used = std::clamp<int64_t>(used_sec, 0, limit);
+    const int64_t cap = std::max(1, max_segments);
+    int64_t step = (step_sec > 0 && static_cast<int64_t>(step_sec) < limit)
+        ? static_cast<int64_t>(step_sec)
+        : limit;
+    if ((limit + step - 1) / step > cap) step = limit;
+    const int n = static_cast<int>((limit + step - 1) / step);
+    std::vector<MeterSegment> out;
+    out.reserve(static_cast<size_t>(n));
+    for (int i = 0; i < n; ++i) {
+        const int64_t s0 = static_cast<int64_t>(i) * step;
+        const int64_t s1 = std::min(limit, s0 + step);
+        const int64_t len = std::max<int64_t>(1, s1 - s0);
+        const float w = static_cast<float>(len) / static_cast<float>(limit);
+        const float f = std::clamp(static_cast<float>(used - s0) / static_cast<float>(len), 0.0f, 1.0f);
+        out.push_back(MeterSegment{s0, s1, w, f});
+    }
+    return out;
+}
+
+int UsageCheckins::due(const CategoryRule& svc, int64_t used_sec, const std::string& day_bucket) {
     const int marks = marks_reached(used_sec, svc.checkin_every_sec, svc.daily_limit_sec);
     auto [it, first_look] = seen_.try_emplace(svc.id);
     Seen& s = it->second;
@@ -50,7 +78,7 @@ void UsageCheckins::acknowledge(const std::string& service_id, int mark) {
     }
 }
 
-GuardPrompt GuardEngine::checkin_prompt(const ServiceGroup& svc, int64_t used_sec) {
+GuardPrompt GuardEngine::checkin_prompt(const CategoryRule& svc, int64_t used_sec) {
     GuardPrompt p{};
     p.checkin = true;
     p.title = svc.name;
@@ -80,7 +108,7 @@ GuardPrompt GuardEngine::block_prompt(const GuardDecision& dec, const std::strin
     };
     if (dec.source == "quota") {
         if (dec.quota_limit_sec <= 0) {
-            p.message = with_note("Always blocked by its service limit.");
+            p.message = with_note("Always blocked by its limit.");
         } else {
             p.meta = format_min_ratio(dec.quota_used_sec, dec.quota_limit_sec);
             p.message = with_note("Daily limit reached.");
@@ -97,9 +125,9 @@ GuardPrompt GuardEngine::block_prompt(const GuardDecision& dec, const std::strin
     return p;
 }
 
-std::optional<MatchedService> GuardEngine::find_matching_service(const std::vector<ServiceGroup>& services,
+std::optional<MatchedService> GuardEngine::find_matching_service(const std::vector<CategoryRule>& rules,
                                                                  const GuardTarget& target) {
-    return rule_match::find(services, target);
+    return rule_match::find(rules, target);
 }
 
 bool GuardEngine::is_system_safe_app(const std::string& app_exe) {
@@ -188,9 +216,8 @@ GuardEntry GuardEngine::resolve_tier3_entry(GuardEntry entry) {
 
 GuardDecision GuardEngine::evaluate(const GuardTarget& target,
                                     const ActiveSession& session,
-                                    const std::vector<ServiceGroup>& services,
-                                    const std::unordered_map<std::string, int64_t>& used_sec_by_service,
-                                    const std::vector<CategoryRule>& user_rules,
+                                    const std::vector<CategoryRule>& rules,
+                                    const std::unordered_map<std::string, int64_t>& used_sec_by_rule,
                                     const DecisionCache& cache,
                                     bool utility_unlocked,
                                     const std::unordered_set<std::string>* offline_blocked) {
@@ -235,7 +262,7 @@ GuardDecision GuardEngine::evaluate(const GuardTarget& target,
 
     // 1c. Browser UI pages without web content (new tab, add-ons, settings). A limit on the browser
     // app itself still counts there.
-    const auto service = find_matching_service(services, enriched);
+    const auto service = find_matching_service(rules, enriched);
     const bool app_limited = service && (service->match.kind == MatchKind::Exe || service->match.kind == MatchKind::Package);
     if (browser && !app_limited && enriched.url.empty() && ActivityTracker::is_browser_internal_title(enriched.window_title)) {
         out.verdict = GuardVerdict::Allow;
@@ -270,11 +297,11 @@ GuardDecision GuardEngine::evaluate(const GuardTarget& target,
         return out;
     }
 
-    // 3. Tier 0: Match against user's real Daily Service Quotas
+    // 3. Tier 0: the matching rule's daily limit
     if (const auto& hit = service) {
-        const ServiceGroup* svc = &hit->service;
+        const CategoryRule* svc = &hit->service;
         int64_t used_s = 0;
-        if (auto it = used_sec_by_service.find(svc->id); it != used_sec_by_service.end()) {
+        if (auto it = used_sec_by_rule.find(svc->id); it != used_sec_by_rule.end()) {
             used_s = it->second;
         }
         out.matched_service_id = svc->id;
@@ -283,22 +310,21 @@ GuardDecision GuardEngine::evaluate(const GuardTarget& target,
         out.quota_used_sec = used_s;
         out.quota_limit_sec = svc->daily_limit_sec;
 
-        const bool on_task_exempt = svc->exempt_when_on_task && cached.has_value() && cached->verdict == GuardVerdict::Allow;
-        if (svc->daily_limit_sec <= 0 && !on_task_exempt) {
+        if (svc->daily_limit_sec <= 0) {
             out.verdict = GuardVerdict::Block;
             out.confidence = 1.0f;
             out.source = "quota";
             out.reason = svc->name + " is blocked (0 min limit)";
             return out;
         }
-        if (used_s >= svc->daily_limit_sec && !on_task_exempt) {
+        if (used_s >= svc->daily_limit_sec) {
             out.verdict = GuardVerdict::Block;
             out.confidence = 1.0f;
             out.source = "quota";
             out.reason = svc->name + " daily limit reached (" + format_min_ratio(used_s, svc->daily_limit_sec) + ")";
             return out;
         }
-        if (strict_block_active && !on_task_exempt) {
+        if (strict_block_active) {
             out.verdict = GuardVerdict::Block;
             out.confidence = 1.0f;
             out.source = "quota-focus";
@@ -331,7 +357,7 @@ GuardDecision GuardEngine::evaluate(const GuardTarget& target,
         }
 
         const ClassifiedActivity cls = ActivityTracker::classify(
-            app, enriched.window_title, enriched.domain, enriched.url, false, user_rules);
+            app, enriched.window_title, enriched.domain, enriched.url, false, rules);
         if (cls.category == "Mindless Drift") {
             out.verdict = GuardVerdict::Block;
             out.confidence = 1.0f;
@@ -339,10 +365,8 @@ GuardDecision GuardEngine::evaluate(const GuardTarget& target,
             out.reason = "Mindless Drift blocked during " + session.title + " (" + strictness_label(session.strictness) + ")";
             return out;
         }
-        // Built-in "Work" sites (Wikipedia, GitHub, ...) host off-task pages too, so web pages go to
-        // Tier 3 for a relevance check. User-defined rules and desktop Work apps still allow locally.
-        const bool web = is_web_target(enriched);
-        if ((cls.category == "Work" && (!web || cls.user_rule)) || cls.category == "System") {
+        // A Work rule allows what it names, whole sites included. Pages no rule covers go to Tier 3.
+        if (cls.category == "Work" || cls.category == "System") {
             out.verdict = GuardVerdict::Allow;
             out.confidence = 1.0f;
             out.source = "local-allow";
@@ -365,17 +389,17 @@ GuardDecision GuardEngine::evaluate(const GuardTarget& target,
         out.confidence = 0.5f;
         out.source = "local-allow";
         out.needs_ai_check = true;
-        out.reason = "Allowed locally (" + cls.category + "; no matching service limit)";
+        out.reason = "Allowed locally (" + cls.category + "; no matching limit)";
         return out;
     }
 
     // 5. No active strict block and no exceeded service limit
     const ClassifiedActivity cls = ActivityTracker::classify(
-        app, enriched.window_title, enriched.domain, enriched.url, false, user_rules);
+        app, enriched.window_title, enriched.domain, enriched.url, false, rules);
     out.verdict = GuardVerdict::Allow;
     out.confidence = 1.0f;
     out.source = "local-allow";
-    out.reason = "Allowed (" + cls.category + " — no matching service limit or strict block)";
+    out.reason = "Allowed (" + cls.category + " — no matching limit or strict block)";
     return out;
 }
 
@@ -402,7 +426,7 @@ std::optional<UsageSpan> GuardEngine::tick_usage_span(int64_t now_epoch_s,
                                 open_span_.match_text == matched->match.text &&
                                 open_span_.match_app == app);
         const int64_t gap = now_epoch_s - open_span_.end_epoch_s;
-        if (same_span && gap >= 0 && gap <= 10) {
+        if (same_span && now_epoch_s >= open_span_.start_epoch_s && gap <= 10) {
             if (now_epoch_s > open_span_.end_epoch_s) {
                 open_span_.end_epoch_s = now_epoch_s;
                 span_dirty_ = true;

@@ -32,7 +32,7 @@ class SettingsPage(host: MainActivity) : Page(host) {
         content.addView(Ui.switchRow(ctx, "Show sightline notification", s.sightline) { save("sightline", it) })
         content.addView(Ui.switchRow(ctx, "Show reminders full screen", s.fullscreen) { save("fullscreen", it) })
         content.addView(Ui.switchRow(ctx, "Track active apps and websites", s.tracking) { save("tracking", it) })
-        content.addView(Ui.switchRow(ctx, "Enforce service limits and focus blocking", s.enforcement) {
+        content.addView(Ui.switchRow(ctx, "Enforce limits and focus blocking", s.enforcement) {
             save("enforcement", it)
             if (!it) LucentGuardService.instance?.clearShield()
         })
@@ -75,7 +75,7 @@ class SettingsPage(host: MainActivity) : Page(host) {
         content.addView(Ui.row(ctx, "AI review", if (hasKey) "Gemini key saved on this device" else "Off. Add a Gemini key to check unknown apps and sites.",
             listOf(Ui.button(ctx, if (hasKey) "Change Key…" else "Add Key…") { Dialogs.geminiKey(host) })))
 
-        content.addView(Ui.row(ctx, "Local data", "Blocks, habits, shelves, quotas, activity, and statistics",
+        content.addView(Ui.row(ctx, "Local data", "Blocks, habits, shelves, limits, activity, and statistics",
             listOf(Ui.button(ctx, "Delete All Data…", Btn.Destructive) { Dialogs.deleteAll(host) })))
         return scroll
     }

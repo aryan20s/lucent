@@ -144,9 +144,13 @@ data class HabitItem(
     val trigger: Int, val bucket: Int, val enabled: Boolean, val pad: PadTuning
 )
 
+/** One of the user's own lists in Personal Shelves. [bucket]: what time on its items counts as, 0 Work, 1 Hobby, 2 Fun. */
+data class Shelf(val id: Int, val name: String, val bucket: Int)
+
 data class ShelfItem(
     val id: String,
-    val kind: Int, // 0 Pending, 1 To-Watch, 2 To-Play, 3 Hobbies
+    val shelf: Int,
+    val bucket: Int, // its shelf's
     val title: String,
     val estMinutes: Int,
     val energy: String,
@@ -156,22 +160,11 @@ data class ShelfItem(
 ) {
     companion object {
         fun from(o: JSONObject) = ShelfItem(
-            o.optString("id"), o.optInt("kind"), o.optString("title"), o.optInt("est", 25),
+            o.optString("id"), o.optInt("shelf"), o.optInt("bucket"), o.optString("title"), o.optInt("est", 25),
             o.optString("energy"), o.optString("progress"), o.optString("launch"), o.optString("tiny")
         )
     }
 }
-
-/**
- * A service limit. Each match field is optional: [exe] is a list of exact Windows file names, the
- * others are case-sensitive regexes searched anywhere in the window title, page URL or package name.
- * [subtitle] is what counted today and why, or the rules while nothing has.
- */
-data class QuotaService(
-    val id: String, val name: String,
-    val rules: MatchRules,
-    val subtitle: String, val limitSec: Int, val checkinSec: Int, val usedSec: Long
-)
 
 /** What a limit, a whitelist or a category matches, and what it leaves out, by kind. One matcher in the core reads it. */
 data class MatchRules(
@@ -205,15 +198,30 @@ data class RecentApp(val app: String, val seconds: Long) {
     val isExe: Boolean get() = app.endsWith(".exe", ignoreCase = true)
 }
 
-/** [id] is empty for a rule that is not saved yet. */
+/** [id] is empty for a rule that is not saved yet. [bucket]: 0 Work, 1 Hobby, 2 Fun, 3 Mindless Drift. [limitSec]: 0 blocks always, below 0 is no limit. */
 data class CategoryRuleItem(
-    val id: String, val rules: MatchRules, val matches: String, val exclusions: String, val category: String, val bucket: Int
+    val id: String, val name: String, val rules: MatchRules, val matches: String, val exclusions: String,
+    val category: String, val bucket: Int, val limitSec: Int, val checkinSec: Int
 ) {
+    val hasLimit: Boolean get() = limitSec >= 0
+
     companion object {
-        fun from(o: JSONObject) = CategoryRuleItem(o.optString("id"), MatchRules.from(o.optJSONObject("rules")),
-            o.optString("matches"), o.optString("exclusions"), o.optString("category"), o.optInt("bucket"))
+        fun from(o: JSONObject) = CategoryRuleItem(o.optString("id"), o.optString("name"), MatchRules.from(o.optJSONObject("rules")),
+            o.optString("matches"), o.optString("exclusions"), o.optString("category"), o.optInt("bucket"),
+            o.optInt("limit_sec", -1), o.optInt("checkin_sec"))
     }
 }
+
+/** A rule in the list: [seconds] over the last 7 days, [usedSec] today toward its limit. */
+data class CategoryRow(val rule: CategoryRuleItem, val seconds: Long, val usedSec: Long)
+
+/** An app or site no category rule covers. */
+data class LooseItem(val label: String, val isSite: Boolean, val seconds: Long)
+
+/** The Categories tab as the core worked it out. [counts]: all, Work, Hobby, Fun, Drift. */
+data class CategoryView(
+    val rows: List<CategoryRow>, val counts: List<Int>, val loose: List<LooseItem>, val looseSeconds: Long, val total: Int
+)
 
 data class ExitRecord(val id: Long, val time: String, val title: String, val reason: String, val reflection: String)
 
@@ -321,8 +329,6 @@ object LucentCore {
     @JvmStatic external fun nComposerHints(json: String): String
     @JvmStatic external fun nHabits(): String
     @JvmStatic external fun nShelves(): String
-    @JvmStatic external fun nServices(): String
-    @JvmStatic external fun nCategoryRules(): String
     @JvmStatic external fun nExits(): String
     @JvmStatic external fun nGuardStatus(): String
 
@@ -337,15 +343,18 @@ object LucentCore {
     @JvmStatic external fun nSetHabitEnabled(id: String, enabled: Boolean)
     @JvmStatic external fun nSaveShelf(json: String): String
     @JvmStatic external fun nDeleteShelf(id: String)
+    @JvmStatic external fun nShelfLists(): String
+    @JvmStatic external fun nSaveShelfList(json: String): String
+    @JvmStatic external fun nDeleteShelfList(id: Int)
     @JvmStatic external fun nAdvanceShelf(id: String): String
-    @JvmStatic external fun nSaveService(json: String): String
     @JvmStatic external fun nCheckRules(json: String): String
     @JvmStatic external fun nRecentApps(): String
     @JvmStatic external fun nAddApp(text: String, app: String): String
     @JvmStatic external fun nCategoryRuleFor(label: String, isSite: Boolean): String
-    @JvmStatic external fun nDeleteService(id: String)
     @JvmStatic external fun nSaveCategoryRule(json: String): Int
     @JvmStatic external fun nDeleteCategoryRule(id: String): Int
+    @JvmStatic external fun nCategoryView(text: String, bucket: Int, limited: Boolean, sort: Int, descending: Boolean, skipApps: String, fresh: Boolean): String
+    @JvmStatic external fun nCategorize(label: String, isSite: Boolean, bucket: Int): String
     @JvmStatic external fun nClearAllData()
 
     // The focus session
@@ -380,7 +389,6 @@ object LucentCore {
     @JvmStatic external fun nGuardFlush(finalize: Boolean)
     @JvmStatic external fun nCheckinAck(serviceId: String, mark: Int)
     @JvmStatic external fun nAllowOnce(context: String, cacheTarget: String)
-    @JvmStatic external fun nTestRule(query: String, aiEnabled: Boolean): String
     @JvmStatic external fun nApplyTier3(request: String, body: String): String
     @JvmStatic external fun nAppealRequest(json: String): String
     @JvmStatic external fun nApplyAppeal(json: String, body: String): String
@@ -390,8 +398,7 @@ object LucentCore {
     @JvmStatic external fun nProgress(rangeDays: Int): String
     @JvmStatic external fun nActivity(rangeDays: Int, filter: String): String
     @JvmStatic external fun nDigest(rangeDays: Int): String
-    @JvmStatic external fun nImportActivity(text: String): Int
-    @JvmStatic external fun nExportActivity(rangeDays: Int, csv: Boolean): String
+    @JvmStatic external fun nQaActivity(app: String, title: String, url: String, startEpochSec: Long, seconds: Int)
 
     @Volatile var dbInitialized = false
         private set
@@ -482,15 +489,9 @@ object LucentCore {
         )
     }
 
-    fun shelves(): List<ShelfItem> = objects(nShelves()).map { ShelfItem.from(it) }
+    fun shelfLists(): List<Shelf> = objects(nShelfLists()).map { Shelf(it.optInt("id"), it.optString("name"), it.optInt("bucket")) }
 
-    fun services(): List<QuotaService> = objects(nServices()).map {
-        QuotaService(
-            it.optString("id"), it.optString("name"),
-            MatchRules.from(it.optJSONObject("rules")),
-            it.optString("subtitle"), it.optInt("limit_sec"), it.optInt("checkin_sec"), it.optLong("used_sec")
-        )
-    }
+    fun shelves(): List<ShelfItem> = objects(nShelves()).map { ShelfItem.from(it) }
 
     fun checkRules(rules: MatchRules, whitelist: Boolean, preview: Boolean): RulesCheck {
         val o = JSONObject(nCheckRules(JSONObject().put("rules", rules.toJson()).put("whitelist", whitelist)
@@ -505,7 +506,18 @@ object LucentCore {
 
     fun recentApps(): List<RecentApp> = objects(nRecentApps()).map { RecentApp(it.optString("app"), it.optLong("sec")) }
 
-    fun categoryRules(): List<CategoryRuleItem> = objects(nCategoryRules()).map { CategoryRuleItem.from(it) }
+    /** [fresh] reads the last 7 days again; while typing a search, the times already read are kept. */
+    fun categoryView(text: String, bucket: Int, limited: Boolean, sort: Int, descending: Boolean, skipApps: Collection<String>, fresh: Boolean): CategoryView {
+        val o = JSONObject(nCategoryView(text, bucket, limited, sort, descending, skipApps.joinToString(","), fresh))
+        fun list(key: String) = (o.optJSONArray(key) ?: JSONArray()).let { a -> (0 until a.length()).map { a.getJSONObject(it) } }
+        val counts = o.optJSONArray("counts") ?: JSONArray()
+        return CategoryView(
+            list("rows").map { CategoryRow(CategoryRuleItem.from(it.getJSONObject("rule")), it.optLong("seconds"), it.optLong("used_sec")) },
+            (0 until counts.length()).map { counts.getInt(it) },
+            list("loose").map { LooseItem(it.optString("label"), it.optBoolean("site"), it.optLong("seconds")) },
+            o.optLong("loose_seconds"), o.optInt("total")
+        )
+    }
 
     /** The rule a tapped app or site is categorized by: its own, or a new one that names it. */
     fun categoryRuleFor(label: String, isSite: Boolean): CategoryRuleItem =
@@ -585,6 +597,7 @@ object LucentCore {
         else -> "Clock"
     }
 
-    val SHELF_KINDS = listOf("Pending", "To-Watch", "To-Play", "Hobbies")
+    /** To-Watch, whose items count episodes unless told otherwise. */
+    const val WATCH_SHELF = 1
     val TIMBRES = listOf("Warm", "Glass", "Velvet", "Drift")
 }

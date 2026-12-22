@@ -13,6 +13,7 @@ import android.view.Gravity
 import android.view.ViewGroup
 import android.view.WindowManager
 import android.widget.LinearLayout
+import android.widget.ScrollView
 import com.lucent.app.LucentCore
 import com.lucent.app.PadAudioPlayer
 import com.lucent.app.R
@@ -80,7 +81,6 @@ class ReminderActivity : Activity() {
         val stage = LinearLayout(ctx).apply {
             orientation = LinearLayout.VERTICAL
             gravity = Gravity.CENTER
-            setBackgroundResource(R.drawable.bg_stage)
             setPadding(px(20), px(24), px(20), px(24))
         }
         val card = Ui.card(ctx)
@@ -110,7 +110,12 @@ class ReminderActivity : Activity() {
         action("Play Sound", Btn.Neutral) { PadAudioPlayer.play(r.pad) }
         action("Delay 15 min", Btn.Neutral) { delay(r) }
         stage.addView(card, Ui.lp())
-        return stage
+        // In landscape the card is taller than the screen; Delay must still be reachable
+        return ScrollView(ctx).apply {
+            isFillViewport = true
+            setBackgroundResource(R.drawable.bg_stage)
+            addView(stage)
+        }
     }
 
     private fun start(r: ReminderData, tiny: Boolean) {

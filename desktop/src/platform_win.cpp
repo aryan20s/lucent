@@ -83,41 +83,6 @@ std::wstring PlatformWin::browse_file_dialog(HWND owner) {
     return {};
 }
 
-std::wstring PlatformWin::browse_open_json_dialog(HWND owner) {
-    wchar_t file_buf[MAX_PATH * 2]{};
-    OPENFILENAMEW ofn{};
-    ofn.lStructSize = sizeof(ofn);
-    ofn.hwndOwner = owner;
-    ofn.lpstrFilter = L"ActivityWatch / JSON Files (*.json)\0*.json\0All Files (*.*)\0*.*\0";
-    ofn.lpstrFile = file_buf;
-    ofn.nMaxFile = static_cast<DWORD>(std::size(file_buf));
-    ofn.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR;
-    if (GetOpenFileNameW(&ofn)) {
-        return std::wstring(file_buf);
-    }
-    return {};
-}
-
-std::wstring PlatformWin::browse_save_activity_dialog(HWND owner, bool& out_is_csv) {
-    wchar_t file_buf[MAX_PATH * 2] = L"lucent-activity.json";
-    OPENFILENAMEW ofn{};
-    ofn.lStructSize = sizeof(ofn);
-    ofn.hwndOwner = owner;
-    ofn.lpstrFilter = L"JSON File (*.json)\0*.json\0CSV Spreadsheet (*.csv)\0*.csv\0";
-    ofn.lpstrFile = file_buf;
-    ofn.nMaxFile = static_cast<DWORD>(std::size(file_buf));
-    ofn.lpstrDefExt = L"json";
-    ofn.Flags = OFN_OVERWRITEPROMPT | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR;
-    if (GetSaveFileNameW(&ofn)) {
-        std::wstring path(file_buf);
-        out_is_csv = (ofn.nFilterIndex == 2) ||
-                     (path.size() >= 4 && _wcsicmp(path.c_str() + path.size() - 4, L".csv") == 0);
-        return path;
-    }
-    out_is_csv = false;
-    return {};
-}
-
 bool PlatformWin::copy_to_clipboard(HWND owner, const std::string& utf8) {
     const std::wstring w = to_wide(utf8);
     if (!OpenClipboard(owner)) return false;

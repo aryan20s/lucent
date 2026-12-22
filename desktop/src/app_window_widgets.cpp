@@ -87,55 +87,98 @@ void AppWindow::draw_placeholder_message(
     }
 }
 
+AppWindow::FieldLayout& AppWindow::field_layout(TextFieldId id, const std::wstring& value, float room) {
+    FieldLayout& fl = field_layouts_[static_cast<int>(id)];
+    if (fl.layout && fl.text == value && std::abs(fl.room - room) < 0.5f) return fl;
+    const bool wrap = is_rule_field(id);
+    fl.layout.Reset();
+    fl.text = value;
+    fl.room = room;
+    fl.w = fl.h = 0.0f;
+    if (value.empty() || FAILED(dwrite_->CreateTextLayout(value.data(), static_cast<UINT32>(value.size()), fmt_body_.Get(),
+                                                          wrap ? std::max(20.0f, room) : 100000.0f, 100000.0f, fl.layout.GetAddressOf()))) return fl;
+    fl.layout->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_NEAR);
+    fl.layout->SetWordWrapping(wrap ? DWRITE_WORD_WRAPPING_EMERGENCY_BREAK : DWRITE_WORD_WRAPPING_NO_WRAP);
+    const DWRITE_TRIMMING none{DWRITE_TRIMMING_GRANULARITY_NONE, 0, 0};
+    fl.layout->SetTrimming(&none, nullptr);
+    DWRITE_TEXT_METRICS m{};
+    if (SUCCEEDED(fl.layout->GetMetrics(&m))) { fl.w = m.widthIncludingTrailingWhitespace; fl.h = m.height; }
+    return fl;
+}
+
+namespace {
+// Where a field's text goes; `trail` keeps the end free for a control of its own
+D2D1_RECT_F field_text_rect(const D2D1_RECT_F& r, float trail) {
+    return D2D1::RectF(r.left + 12.0f, r.top, trail > 0.0f ? r.right - trail - 4.0f : r.right - 12.0f, r.bottom);
+}
+} // namespace
+
+// Match patterns run long, so their fields wrap and grow: all of a pattern can be read and edited.
+float AppWindow::rule_field_height(TextFieldId id, float width, float one_line_h) {
+    const D2D1_RECT_F tr = field_text_rect(D2D1::RectF(0.0f, 0.0f, width, one_line_h), rule_field_trail(id));
+    const FieldLayout& fl = field_layout(id, *rule_field_buffer(id), tr.right - tr.left);
+    return std::max(one_line_h, std::ceil(fl.h) + 16.0f);
+}
+
 void AppWindow::draw_text_input(D2D1_RECT_F r, TextFieldId id, const std::wstring& value, std::wstring_view placeholder, float trail) {
     const bool foc = (focused_field_ == id);
+    const bool wrap = is_rule_field(id);
+    const D2D1_RECT_F tr = field_text_rect(r, trail);
+    const float room = tr.right - tr.left;
+    FieldLayout& fl = field_layout(id, value, room);
+    draw_glass_well(r, foc, kCornerRadius);
+
+    // The cursor, in the text's own coordinates
+    DWRITE_HIT_TEST_METRICS cm{};
+    float cx = 0.0f, cy = 0.0f;
+    cm.height = 18.0f;
+    text_edit::State st{};
+    if (foc) {
+        st = edit_state();
+        if (fl.layout) fl.layout->HitTestTextPosition(static_cast<UINT32>(st.caret), FALSE, &cx, &cy, &cm);
+        if (wrap) edit_scroll_x_ = 0.0f;
+        else edit_scroll_x_ = std::clamp(edit_scroll_x_, std::max(0.0f, cx - room + 2.0f), std::max(0.0f, std::min(cx, fl.w - room + 2.0f)));
+    }
+    fl.x = tr.left - (foc ? edit_scroll_x_ : 0.0f);
+    fl.y = std::floor((r.top + r.bottom - (fl.layout ? fl.h : cm.height)) * 0.5f);
+
     if (foc && reveal_focus_ && modal_clipping_hits_) {
-        // Keyboard focus never lands out of sight: the dialog scrolls to the field and its label
+        // Keyboard focus and the cursor never go out of sight: the dialog scrolls to them, with the field's label
         reveal_focus_ = false;
-        const float above = modal_body_clip_.top - (r.top - 24.0f);
-        const float below = (r.bottom + 10.0f) - modal_body_clip_.bottom;
+        const float line_top = fl.y + cy;
+        const float above = modal_body_clip_.top - (std::min(line_top, line_top - fl.y + r.top) - 24.0f);
+        const float below = (line_top + cm.height + 16.0f) - modal_body_clip_.bottom;
         if (above > 0.0f || below > 0.0f) {
             modal_scroll_target_ = std::max(0.0f, modal_scroll_y_ + (above > 0.0f ? -above : below));
             animating_ = animations_enabled();
             request_redraw();
         }
     }
-    draw_glass_well(r, foc, kCornerRadius);
-    if (foc && field_all_selected_ && !value.empty()) {
-        brush_->SetColor(rgba(84, 174, 255, 0.30f));
-        dc_->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(r.left + 8.0f, r.top + 5.0f, r.right - 8.0f - trail, r.bottom - 5.0f), 4.0f, 4.0f), brush_.Get());
-    }
-    const bool blink = foc && (((GetTickCount64() / 500ULL) % 2ULL) == 0ULL);
-    std::wstring disp_owned;
-    std::wstring_view disp;
+
     if (value.empty()) {
-        disp = foc ? (blink ? std::wstring_view(L"|") : std::wstring_view()) : placeholder;
-    } else if (foc && blink && !field_all_selected_) {
-        disp_owned.reserve(value.size() + 1);
-        disp_owned.append(value);
-        disp_owned.push_back(L'|');
-        disp = disp_owned;
+        if (!foc) draw_text(placeholder, tr, fmt_body_.Get(), kTextMuted);
+    } else if (!fl.layout || (!foc && !wrap && fl.w > room)) {
+        draw_text(value, tr, fmt_body_.Get(), kTextPrimary); // ends in an ellipsis until the field is entered
     } else {
-        disp = value;
-    }
-    const D2D1_RECT_F tr = D2D1::RectF(r.left + 12.0f, r.top, trail > 0.0f ? r.right - trail - 4.0f : r.right - 12.0f, r.bottom);
-    // While typing, long text shows its end, where the caret is
-    const float room = tr.right - tr.left;
-    float text_w = 0.0f;
-    if (foc && static_cast<float>(value.size()) * 4.0f > room) {
-        if (disp_owned.empty()) {
-            disp_owned.reserve(value.size() + 1);
-            disp_owned.append(value);
-            disp_owned.push_back(L'|');
+        dc_->PushAxisAlignedClip(D2D1::RectF(tr.left - 1.0f, r.top + 1.0f, tr.right + 2.0f, r.bottom - 1.0f), D2D1_ANTIALIAS_MODE_ALIASED);
+        if (foc && text_edit::has_selection(st)) {
+            const UINT32 from = static_cast<UINT32>(text_edit::first(st)), len = static_cast<UINT32>(text_edit::last(st)) - from;
+            UINT32 n = 0;
+            fl.layout->HitTestTextRange(from, len, fl.x, fl.y, nullptr, 0, &n);
+            std::vector<DWRITE_HIT_TEST_METRICS> parts(n);
+            if (n > 0 && SUCCEEDED(fl.layout->HitTestTextRange(from, len, fl.x, fl.y, parts.data(), n, &n))) {
+                brush_->SetColor(rgba(84, 174, 255, 0.36f));
+                for (const auto& p : parts) dc_->FillRectangle(D2D1::RectF(p.left, p.top, p.left + p.width, p.top + p.height), brush_.Get());
+            }
         }
-        text_w = measure_text_w(disp_owned, fmt_body_.Get());
-    }
-    if (text_w > room) {
-        dc_->PushAxisAlignedClip(tr, D2D1_ANTIALIAS_MODE_ALIASED);
-        draw_text(disp, D2D1::RectF(tr.right - text_w - 1.0f, tr.top, tr.right + 24.0f, tr.bottom), fmt_body_.Get(), kTextPrimary);
+        brush_->SetColor(kTextPrimary);
+        dc_->DrawTextLayout(D2D1::Point2F(fl.x, fl.y), fl.layout.Get(), brush_.Get());
         dc_->PopAxisAlignedClip();
-    } else {
-        draw_text(disp, tr, fmt_body_.Get(), (value.empty() && !foc) ? kTextMuted : kTextPrimary);
+    }
+    if (foc && ((GetTickCount64() - caret_ms_) / 500ULL) % 2ULL == 0ULL) {
+        const float x = std::round((fl.x + cx) * dpi_ / 96.0f) * 96.0f / dpi_;
+        brush_->SetColor(kTextPrimary);
+        dc_->FillRectangle(D2D1::RectF(x, fl.y + cy, x + 1.2f, fl.y + cy + cm.height), brush_.Get());
     }
     D2D1_RECT_F hr = clip_hit_rect(trail > 0.0f ? D2D1::RectF(r.left, r.top, r.right - trail, r.bottom) : r);
     if (hr.right > hr.left) fields_.push_back(HitField{hr, id});
@@ -361,7 +404,6 @@ void AppWindow::render(bool uncapped_present) {
         case NavPage::Schedule: end_y = draw_page_schedule(content_clip_, start_y); break;
         case NavPage::Shelves:  end_y = draw_page_shelves(content_clip_, start_y); break;
         case NavPage::Stats:    end_y = draw_page_stats(content_clip_, start_y); break;
-        case NavPage::Guard:    end_y = draw_page_guard(content_clip_, start_y); break;
         case NavPage::Settings: end_y = draw_page_settings(content_clip_, start_y); break;
         }
         content_height_ = std::max(0.0f, (end_y - start_y) + 16.0f);
@@ -374,7 +416,7 @@ void AppWindow::render(bool uncapped_present) {
     // Compositor layer for the frozen background page while a modal dialog is open
     // (sidebar and modal still render 100% dynamically every frame!)
     bool used_modal_page_cache = false;
-    if (modal_open && modal_ != ModalKind::None && page_anim_ >= 0.999f && backdrop_bmp_ && target_bmp_ && page_ != NavPage::Guard) {
+    if (modal_open && modal_ != ModalKind::None && page_anim_ >= 0.999f && backdrop_bmp_ && target_bmp_) {
         const auto& sess = sched_.session();
         const float dpi_scale = dpi_ / 96.0f;
         const float split_x = std::floor((sb_w + 2.0f) * dpi_scale) / dpi_scale;
@@ -398,7 +440,7 @@ void AppWindow::render(bool uncapped_present) {
         cur.stats_mode = stats_mode_;
         cur.stats_range = stats_range_;
         cur.stats_tab = stats_tab_;
-        cur.shelf_tab = shelf_tab_;
+        cur.shelf_tab = shelf_id_;
         cur.clock_min = now_epoch() / 60;
         cur.scrim_baked = bake_scrim;
         cur.scrim_split_x = split_x;
@@ -577,15 +619,6 @@ void AppWindow::draw_nav_icon(NavPage p, float cx, float cy, D2D1_COLOR_F col) {
         dc_->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(cx - 1.4f, cy - 3.0f, cx + 1.4f, cy + 6.0f), 1.0f, 1.0f), brush_.Get());
         dc_->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(cx + 3.2f, cy - 6.0f, cx + 6.0f, cy + 6.0f), 1.0f, 1.0f), brush_.Get());
         break;
-    case NavPage::Guard:
-        // Shield outline (rounded top + pointed base)
-        dc_->DrawLine(D2D1::Point2F(cx, cy - 6.5f), D2D1::Point2F(cx + 5.8f, cy - 4.0f), brush_.Get(), 1.35f);
-        dc_->DrawLine(D2D1::Point2F(cx + 5.8f, cy - 4.0f), D2D1::Point2F(cx + 5.2f, cy + 1.5f), brush_.Get(), 1.35f);
-        dc_->DrawLine(D2D1::Point2F(cx + 5.2f, cy + 1.5f), D2D1::Point2F(cx, cy + 6.5f), brush_.Get(), 1.35f);
-        dc_->DrawLine(D2D1::Point2F(cx, cy + 6.5f), D2D1::Point2F(cx - 5.2f, cy + 1.5f), brush_.Get(), 1.35f);
-        dc_->DrawLine(D2D1::Point2F(cx - 5.2f, cy + 1.5f), D2D1::Point2F(cx - 5.8f, cy - 4.0f), brush_.Get(), 1.35f);
-        dc_->DrawLine(D2D1::Point2F(cx - 5.8f, cy - 4.0f), D2D1::Point2F(cx, cy - 6.5f), brush_.Get(), 1.35f);
-        break;
     case NavPage::Settings:
         // Sliders / tuning icon (2 horizontal rails with knobs)
         dc_->DrawLine(D2D1::Point2F(cx - 6.0f, cy - 3.0f), D2D1::Point2F(cx + 6.0f, cy - 3.0f), brush_.Get(), 1.3f);
@@ -611,18 +644,17 @@ void AppWindow::draw_sidebar(float sb_w, float h) {
     dc_->DrawRoundedRectangle(inset_rrect(pill, kCornerRadius, 1.0f), brush_.Get(), 1.0f);
 
     struct NavDef { const wchar_t* name; NavPage p; const char* id; };
-    static constexpr NavDef navs[6] = {
+    static constexpr NavDef navs[5] = {
         {L"Today",      NavPage::Today,    "n0"},
         {L"Schedule",   NavPage::Schedule, "n1"},
         {L"Shelves",    NavPage::Shelves,  "n2"},
         {L"Statistics", NavPage::Stats,    "n3"},
-        {L"Guard",      NavPage::Guard,    "n4"},
-        {L"Settings",   NavPage::Settings, "n5"}
+        {L"Settings",   NavPage::Settings, "n4"}
     };
 
     // Pass 1: all nav hover highlights + icons + footer button chrome (no text interleaving!)
-    float nav_hov[6]{};
-    for (int i = 0; i < 6; ++i) {
+    float nav_hov[5]{};
+    for (int i = 0; i < 5; ++i) {
         const float y = 64.0f + static_cast<float>(i) * 40.0f;
         const D2D1_RECT_F r = D2D1::RectF(12.0f, y, sb_w - 12.0f, y + 34.0f);
         const uint64_t hk = hash_cstr(navs[i].id);
@@ -637,9 +669,9 @@ void AppWindow::draw_sidebar(float sb_w, float h) {
         buttons_.push_back(HitButton{r, hk, [this, p = navs[i].p]() { switch_page(p); }, true});
     }
 
-    // Pass 2: all 7 sidebar nav/brand text labels consecutively
+    // Pass 2: all sidebar nav/brand text labels consecutively
     draw_text(L"Lucent", D2D1::RectF(18.0f, 16.0f, sb_w - 12.0f, 44.0f), fmt_h2_.Get(), kTextPrimary);
-    for (int i = 0; i < 6; ++i) {
+    for (int i = 0; i < 5; ++i) {
         const float y = 64.0f + static_cast<float>(i) * 40.0f;
         const D2D1_RECT_F r = D2D1::RectF(12.0f, y, sb_w - 12.0f, y + 34.0f);
         const bool is_cur = (page_ == navs[i].p);

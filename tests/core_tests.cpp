@@ -1,4 +1,5 @@
 #include "lucent/activity.hpp"
+#include "lucent/categories.hpp"
 #include "lucent/decision_cache.hpp"
 #include "lucent/gemini_client.hpp"
 #include "lucent/guard_engine.hpp"
@@ -7,6 +8,7 @@
 #include "lucent/scheduler.hpp"
 #include "lucent/sqlite_store.hpp"
 #include "lucent/state_store.hpp"
+#include "lucent/text_edit.hpp"
 #include "lucent/text_util.hpp"
 
 #include "sqlite3.h"
@@ -14,21 +16,33 @@
 #include <cmath>
 #include <cstdlib>
 #include <ctime>
+#include <filesystem>
+#include <fstream>
 #include <iostream>
+#include <map>
+#include <random>
+#include <set>
 
 #define CHECK(cond) do { if (!(cond)) { std::cerr << "FAIL at line " << __LINE__ << ": " #cond "\n"; return 1; } } while (0)
+
+// Judges with `limits` ahead of `rules`, as rules added later are
+lucent::GuardDecision judge(const lucent::GuardTarget& target, const lucent::ActiveSession& session, std::vector<lucent::CategoryRule> limits,
+                            const std::unordered_map<std::string, int64_t>& used, const std::vector<lucent::CategoryRule>& rules,
+                            const lucent::DecisionCache& cache, bool utility, const std::unordered_set<std::string>* offline = nullptr) {
+    limits.insert(limits.end(), rules.begin(), rules.end());
+    return lucent::GuardEngine::evaluate(target, session, limits, used, cache, utility, offline);
+}
 
 int main() {
     using namespace lucent;
 
-    // A service limit with its match rules (any may be empty)
+    // A rule with a daily limit (its match rules may be empty)
     const auto make_svc = [](const char* id, const char* name, int limit_sec, const char* exe, const char* title,
-                             const char* url, const char* package, bool exempt = false, int checkin_sec = 0) {
-        ServiceGroup g{};
+                             const char* url, const char* package, int checkin_sec = 0) {
+        CategoryRule g{};
         g.id = id;
         g.name = name;
         g.daily_limit_sec = limit_sec;
-        g.exempt_when_on_task = exempt;
         g.checkin_every_sec = checkin_sec;
         g.rules = MatchRules{exe, title, url, package, {}, {}, {}, {}};
         return g;
@@ -87,7 +101,7 @@ int main() {
         CHECK(find("m_wd").allowed == (MatchRules{"Code.exe", "", site + "wikipedia\\.org([/:?#]|$)", "", "", "", "", ""}));
         CHECK(find("m_all").allowed == MatchRules{});
         const auto mig_cats = mig.list_category_rules();
-        CHECK(mig_cats.size() == 2 && mig_cats[0].category == "Coding" && mig_cats[0].rules.exe == "Code.exe");
+        CHECK(mig_cats.size() == 2 && !mig_cats[0].has_limit() && mig_cats[0].category == "Coding" && mig_cats[0].rules.exe == "Code.exe");
         CHECK(mig_cats[1].rules.url == site + "youtube\\.com([/:?#]|$)");
         CHECK(sqlite3_exec(raw, "SELECT allowed_apps FROM tasks;", nullptr, nullptr, nullptr) != SQLITE_OK);
         CHECK(sqlite3_exec(raw, "SELECT pattern FROM category_rules;", nullptr, nullptr, nullptr) != SQLITE_OK);
@@ -214,9 +228,11 @@ int main() {
     CHECK(set2.consistency_window_days == 30 && set2.consistency_target_pct == 85 && set2.daily_baseline_minutes == 30);
     CHECK(std::abs(set2.default_pad.warmth_hz - 640.0f) < 0.01f);
 
-    // Service group deletion + end-time calculation + zero-initialized TelemetrySnapshot
-    CHECK(db.delete_service_group("svc_x"));
-    CHECK(db.compute_used_seconds("svc_x", day_b) == 0);
+    // Rule deletion + end-time calculation + zero-initialized TelemetrySnapshot
+    // Deleting a rule keeps its recorded use, so undoing the delete does not hand out a new allowance
+    const int64_t used_before = db.compute_used_seconds("svc_x", day_b);
+    CHECK(db.delete_category_rule("svc_x"));
+    CHECK(db.compute_used_seconds("svc_x", day_b) == used_before);
     CHECK(SchedulerEngine::compute_end_hhmm("19:30", 45) == "20:15");
     CHECK(SchedulerEngine::compute_end_hhmm("23:40", 30) == "00:10");
     TelemetrySnapshot empty_snap{};
@@ -268,7 +284,7 @@ int main() {
 
     auto fun_sugg = sched.pick_free_time_suggestion(/*prefer_fun=*/true, 30, 0);
     CHECK(fun_sugg.has_value());
-    CHECK(fun_sugg->kind != ShelfKind::Pending);
+    CHECK(fun_sugg->bucket != LifeBucket::Work);
 
     // 7. Gemini Decision 2 request builders, response parsers, Hydrogen reflection, and local config token parser
     {
@@ -455,13 +471,14 @@ int main() {
         const auto st_off = ms2.compute_sightline_status(t_1510 + 360, true, 300);
         CHECK(!st_off.should_show); // off-duty -> hidden
 
-        // clear_all_user_data clears service_groups & fired_reminders too
-        ServiceGroup sg{};
+        // clear_all_user_data clears rules & fired_reminders too
+        CategoryRule sg{};
         sg.id = "sg1";
         sg.name = "Test";
-        CHECK(mdb.upsert_service_group(sg));
+        sg.rules.exe = "a.exe";
+        CHECK(mdb.upsert_category_rule(sg));
         CHECK(mdb.clear_all_user_data());
-        CHECK(mdb.list_service_groups().empty());
+        CHECK(mdb.list_category_rules().empty());
         CHECK(!mdb.has_reminder_fired("task::t_1500::" + std::to_string(t_1500)));
     }
 
@@ -554,16 +571,18 @@ int main() {
         CHECK(idle.tick(1, t_1900).fired_reminders.size() == 1);
     }
 
-    // 9. Phase 4: ActivityTracker coalescing, privacy redaction, classification, AW JSON import & batched flush
+    // 9. Phase 4: ActivityTracker coalescing, privacy redaction, classification & batched flush
     {
         SqliteStore adb;
         CHECK(adb.open(":memory:", /*seed_if_empty=*/false));
         ActivityTracker tracker;
-        std::vector<CategoryRule> rules;
+        std::vector<CategoryRule> rules = categories::default_rules();
 
         // Contiguous samples in same window coalesce into 1 single event (0 DB writes per second!)
         const int64_t t0 = 1765800000;
         const std::string day = SqliteStore::compute_day_bucket(t0, 4);
+        CHECK(!tracker.on_sample({t0, day, "Code.exe", "main.cpp - VS Code", "", "", false}, rules).has_value());
+        // Same-second ticks must stay in the same open event instead of splitting into duplicate [T, T+1] rows
         CHECK(!tracker.on_sample({t0, day, "Code.exe", "main.cpp - VS Code", "", "", false}, rules).has_value());
         CHECK(!tracker.on_sample({t0 + 1, day, "Code.exe", "main.cpp - VS Code", "", "", false}, rules).has_value());
         CHECK(!tracker.on_sample({t0 + 5, day, "Code.exe", "main.cpp - VS Code", "", "", false}, rules).has_value());
@@ -596,32 +615,26 @@ int main() {
         CHECK(tracker.current_event()->id > 0);
         CHECK(adb.compute_used_seconds("svc_x", day) == 14);
 
-        // ActivityWatch JSON bucket import & export round-trip
-        const std::string aw_json = R"JSON({
-            "buckets": {
-                "aw-watcher-window_pc": {
-                    "events": [
-                        {"timestamp": "2026-12-15T10:00:00Z", "duration": 120.0, "data": {"app": "blender.exe", "title": "donut.blend"}},
-                        {"timestamp": "2026-12-15T10:02:00Z", "duration": 60.0, "data": {"app": "chrome.exe", "title": "PR #42 - GitHub", "url": "https://github.com/org/repo"}}
-                    ]
-                }
-            }
-        })JSON";
-        auto imported = ActivityTracker::import_activitywatch_json(aw_json, 4, rules);
-        CHECK(imported.size() == 2);
+        // Stored activity, and its summary by bucket. Uncategorized time is active but counts toward no bucket
+        std::vector<ActivityEvent> imported{
+            ActivityEvent{0, day, t0 + 100, t0 + 220, "blender.exe", "donut.blend", "", "", "", LifeBucket::Work, false},
+            ActivityEvent{0, day, t0 + 220, t0 + 280, "chrome.exe", "PR #42 - GitHub", "github.com", "https://github.com/org/repo", "", LifeBucket::Work, false},
+            ActivityEvent{0, day, t0 + 280, t0 + 380, "KiCad.exe", "board.kicad_pcb", "", "", "", LifeBucket::Work, false}};
+        for (auto& ev : imported) {
+            const auto cls = ActivityTracker::classify(ev.app_exe, ev.window_title, ev.domain, ev.url, false, rules);
+            ev.category = cls.category;
+            ev.bucket = cls.bucket;
+        }
         CHECK(imported[0].category == "Hobby");
-        CHECK(imported[1].domain == "github.com");
         CHECK(imported[1].category == "Work");
-        CHECK(adb.insert_activity_events_bulk(imported) == 2);
-
-        const std::string exp_csv = ActivityTracker::export_csv(imported);
-        CHECK(exp_csv.find("blender.exe") != std::string::npos);
-        CHECK(exp_csv.find("github.com") != std::string::npos);
+        CHECK(imported[2].category == "Uncategorized" && imported[2].bucket == LifeBucket::Rest);
+        CHECK(adb.insert_activity_events_bulk(imported) == 3);
 
         auto summary = ActivityTracker::summarize(imported);
-        CHECK(summary.active_seconds == 180);
+        CHECK(summary.active_seconds == 280);
         CHECK(summary.hobby_seconds == 120);
         CHECK(summary.work_seconds == 60);
+        CHECK(summary.fun_seconds == 0 && summary.drift_seconds == 0);
         CHECK(summary.top_domains.size() == 1 && summary.top_domains[0].label == "github.com");
 
         // Manual CategoryRule + historical reclassification updates past activity_events immediately
@@ -660,8 +673,8 @@ int main() {
         CHECK(adb.add_milestone_event(MilestoneEvent{0, d0, p_now - 100, "off_duty", "Off-Duty Mode", ""}));
 
         // Service quota adherence: 10m used vs 15m limit on d0 -> within quota!
-        ServiceGroup qsvc = make_svc("svc_q", "Short-Form", 900, "", "", "^https://(www\\.)?tiktok\\.com/", "");
-        CHECK(adb.upsert_service_group(qsvc));
+        CategoryRule qsvc = make_svc("svc_q", "Short-Form", 900, "", "", "^https://(www\\.)?tiktok\\.com/", "");
+        CHECK(adb.upsert_category_rule(qsvc));
         CHECK(adb.add_usage_span(UsageSpan{"sp_q0", "svc_q", "win-pc", d0, p_now - 900, p_now - 300, false}));
 
         auto b60 = SqliteStore::compute_recent_day_buckets(p_now, 60, 4);
@@ -669,7 +682,7 @@ int main() {
         auto act60 = adb.list_activity_events(b60);
         auto miles60 = adb.list_milestone_events(b60);
         auto spans60 = adb.list_usage_spans(b60);
-        auto svcs = adb.list_service_groups();
+        auto svcs = adb.list_category_rules();
 
         ProgressOptions popts{};
         popts.range_days = 7;
@@ -723,29 +736,29 @@ int main() {
 
     // 10. Phase 5: GuardEngine honest service matching, quota enforcement & Focused/Lockdown rules
     {
-        ServiceGroup discord = make_svc("svc_disc", "Discord", 900, "Discord.exe", "", "^https://discord\\.com/", "");
-        std::vector<ServiceGroup> svcs{discord};
-        std::vector<CategoryRule> rules;
+        CategoryRule discord = make_svc("svc_disc", "Discord", 900, "Discord.exe", "", "^https://discord\\.com/", "");
+        std::vector<CategoryRule> svcs{discord};
+        std::vector<CategoryRule> rules = categories::default_rules();
         DecisionCache cache;
         ActiveSession idle_sess{};
         std::unordered_map<std::string, int64_t> used_under{{"svc_disc", 300}};
         std::unordered_map<std::string, int64_t> used_over{{"svc_disc", 900}};
 
         // Under limit & no strict block -> Allowed with honest matched-quota reason
-        auto d1 = GuardEngine::evaluate({"Discord.exe", "#general - Discord", "", ""}, idle_sess, svcs, used_under, rules, cache, false);
+        auto d1 = judge({"Discord.exe", "#general - Discord", "", ""}, idle_sess, svcs, used_under, rules, cache, false);
         CHECK(d1.verdict == GuardVerdict::Allow);
         CHECK(d1.source == "quota");
         CHECK(d1.matched_service_id == "svc_disc");
 
         // Over daily limit -> Blocked by real quota!
-        auto d2 = GuardEngine::evaluate({"Discord.exe", "#general - Discord", "", ""}, idle_sess, svcs, used_over, rules, cache, false);
+        auto d2 = judge({"Discord.exe", "#general - Discord", "", ""}, idle_sess, svcs, used_over, rules, cache, false);
         CHECK(d2.verdict == GuardVerdict::Block);
         CHECK(d2.source == "quota");
 
         // 0-minute service limit -> always blocked immediately even at 0 seconds used!
-        ServiceGroup full_blk = make_svc("svc_x", "X / Twitter", 0, "", "", "^https://(www\\.)?x\\.com", "");
-        std::vector<ServiceGroup> svcs_zero{discord, full_blk};
-        auto d_zero = GuardEngine::evaluate({"chrome.exe", "Home / X", "x.com", "https://x.com"}, idle_sess, svcs_zero, used_under, rules, cache, false);
+        CategoryRule full_blk = make_svc("svc_x", "X / Twitter", 0, "", "", "^https://(www\\.)?x\\.com", "");
+        std::vector<CategoryRule> svcs_zero{discord, full_blk};
+        auto d_zero = judge({"chrome.exe", "Home / X", "x.com", "https://x.com"}, idle_sess, svcs_zero, used_under, rules, cache, false);
         CHECK(d_zero.verdict == GuardVerdict::Block);
         CHECK(d_zero.source == "quota");
         CHECK(d_zero.reason.find("0 min limit") != std::string::npos);
@@ -753,27 +766,27 @@ int main() {
         // A limit on the browser app counts on its blank tab too (the phone passes the app name as
         // the title there); a site limit still leaves the blank tab usable
         {
-            ServiceGroup app = make_svc("svc_chrome", "Chrome", 0, "", "", "", "^com\\.android\\.chrome$");
+            CategoryRule app = make_svc("svc_chrome", "Chrome", 0, "", "", "", "^com\\.android\\.chrome$");
             const GuardTarget blank{"browser", "Chrome", "", "", "com.android.chrome"};
-            auto on_app = GuardEngine::evaluate(blank, idle_sess, {app}, used_under, rules, cache, false);
+            auto on_app = judge(blank, idle_sess, {app}, used_under, rules, cache, false);
             CHECK(on_app.verdict == GuardVerdict::Block);
-            auto on_site = GuardEngine::evaluate(blank, idle_sess, svcs_zero, used_under, rules, cache, false);
+            auto on_site = judge(blank, idle_sess, svcs_zero, used_under, rules, cache, false);
             CHECK(on_site.verdict == GuardVerdict::Allow);
         }
 
         // Utility Access knows Android's mail and maps by package
         {
-            ServiceGroup all = make_svc("svc_all", "All", 0, "", "", "", "^com\\.");
+            CategoryRule all = make_svc("svc_all", "All", 0, "", "", "", "^com\\.");
             const GuardTarget mail{"com.google.android.gm", "Gmail", "", "", "com.google.android.gm"};
-            CHECK(GuardEngine::evaluate(mail, idle_sess, {all}, used_under, rules, cache, true).source == "utility-unlock");
-            CHECK(GuardEngine::evaluate(mail, idle_sess, {all}, used_under, rules, cache, false).verdict == GuardVerdict::Block);
+            CHECK(judge(mail, idle_sess, {all}, used_under, rules, cache, true).source == "utility-unlock");
+            CHECK(judge(mail, idle_sess, {all}, used_under, rules, cache, false).verdict == GuardVerdict::Block);
         }
 
         // Each rule kind matches only its own field (the report: a terminal titled "WhatsApp backup
         // restore" counted toward a limit that only named WhatsApp.Root.exe)
         {
-            ServiceGroup wa = make_svc("svc_wa", "WhatsApp", 900, "WhatsApp.Root.exe", "", "", "");
-            const std::vector<ServiceGroup> one{wa};
+            CategoryRule wa = make_svc("svc_wa", "WhatsApp", 900, "WhatsApp.Root.exe", "", "", "");
+            const std::vector<CategoryRule> one{wa};
             const auto hit = GuardEngine::find_matching_service(one, {"WhatsApp.Root.exe", "WhatsApp", "", ""});
             CHECK(hit && hit->match.kind == MatchKind::Exe && hit->match.text == "WhatsApp.Root.exe");
             CHECK(!GuardEngine::find_matching_service(one, {"alacritty.exe", "WhatsApp backup restore", "", ""}));
@@ -785,27 +798,27 @@ int main() {
             // Several exe names; a title rule; regexes are searched anywhere and never ignore case
             wa.rules.exe = "WhatsApp.Root.exe, WhatsApp.exe";
             wa.rules.title = "^WhatsApp$";
-            const std::vector<ServiceGroup> two{wa};
+            const std::vector<CategoryRule> two{wa};
             CHECK(GuardEngine::find_matching_service(two, {"WhatsApp.exe", "", "", ""}));
             const auto by_title = GuardEngine::find_matching_service(two, {"zen.exe", "WhatsApp — Zen Browser", "", ""});
             CHECK(by_title && by_title->match.kind == MatchKind::Title && by_title->match.text == "WhatsApp"); // browser name cleaned
             CHECK(!GuardEngine::find_matching_service(two, {"alacritty.exe", "WhatsApp backup restore", "", ""}));
             CHECK(!GuardEngine::find_matching_service(two, {"zen.exe", "whatsapp", "", ""}));
             wa.rules.title = "WhatsApp";
-            const std::vector<ServiceGroup> loose{wa};
+            const std::vector<CategoryRule> loose{wa};
             CHECK(GuardEngine::find_matching_service(loose, {"alacritty.exe", "WhatsApp backup restore", "", ""}));
 
             // URL rules only see real URLs (browser extension or Android), never a title or a domain guess
-            ServiceGroup web = make_svc("svc_web", "WhatsApp Web", 900, "", "", "^https://web\\.whatsapp\\.com/", "");
-            const std::vector<ServiceGroup> w1{web};
+            CategoryRule web = make_svc("svc_web", "WhatsApp Web", 900, "", "", "^https://web\\.whatsapp\\.com/", "");
+            const std::vector<CategoryRule> w1{web};
             const auto by_url = GuardEngine::find_matching_service(w1, {"browser", "WhatsApp", "", "https://web.whatsapp.com/"});
             CHECK(by_url && by_url->match.kind == MatchKind::Url && by_url->match.text == "https://web.whatsapp.com/");
             CHECK(!GuardEngine::find_matching_service(w1, {"zen.exe", "https://web.whatsapp.com/", "web.whatsapp.com", ""}));
             CHECK(!GuardEngine::find_matching_service(w1, {"browser", "WhatsApp", "", "https://WEB.whatsapp.com/"}));
 
             // Android: packages are searched; exe names never apply to an Android target
-            ServiceGroup droid = make_svc("svc_d", "WhatsApp", 900, "WhatsApp.Root.exe", "", "", "^com\\.whatsapp$");
-            const std::vector<ServiceGroup> droids{droid};
+            CategoryRule droid = make_svc("svc_d", "WhatsApp", 900, "WhatsApp.Root.exe", "", "", "^com\\.whatsapp$");
+            const std::vector<CategoryRule> droids{droid};
             GuardTarget pkg{};
             pkg.app_exe = pkg.package = "com.whatsapp";
             const auto by_pkg = GuardEngine::find_matching_service(droids, pkg);
@@ -816,14 +829,18 @@ int main() {
             droid_exe.app_exe = droid_exe.package = "WhatsApp.Root.exe";
             CHECK(!GuardEngine::find_matching_service(droids, droid_exe));
 
-            // The strongest match wins: an app named by one service beats another service's title rule
-            ServiceGroup term_title = make_svc("svc_a", "Chat Words", 900, "", "Discord", "", "");
-            const std::vector<ServiceGroup> ranked{term_title, discord};
+            // The first (newest) rule that matches decides, whichever field matched
+            CategoryRule term_title = make_svc("svc_a", "Chat Words", 900, "", "Discord", "", "");
+            const std::vector<CategoryRule> ranked{term_title, discord};
             const auto best = GuardEngine::find_matching_service(ranked, {"Discord.exe", "#general - Discord", "", ""});
-            CHECK(best && best->service.id == "svc_disc" && best->match.kind == MatchKind::Exe);
+            CHECK(best && best->service.id == "svc_a" && best->match.kind == MatchKind::Title);
+            // One without a limit keeps its windows out of an older rule's limit
+            CategoryRule work_chat = make_svc("svc_w", "Work chat", -1, "", "standup", "", "");
+            CHECK(!GuardEngine::find_matching_service({work_chat, discord}, {"Discord.exe", "#standup - Discord", "", ""}));
+            CHECK(GuardEngine::find_matching_service({work_chat, discord}, {"Discord.exe", "#general - Discord", "", ""}));
 
             // A service with no rules matches nothing, not even its own name
-            ServiceGroup bare = make_svc("svc_bare", "Discord", 900, "", "", "", "");
+            CategoryRule bare = make_svc("svc_bare", "Discord", 900, "", "", "", "");
             CHECK(!GuardEngine::find_matching_service({bare}, {"Discord.exe", "Discord", "", ""}));
 
             // Validation: the field to fix and why, in dialog order
@@ -864,19 +881,6 @@ int main() {
                   "Window title \xE2\x80\x9CWhatsApp\xE2\x80\x9D in alacritty.exe");
             CHECK(rule_match::describe(MatchKind::Exe, "WhatsApp.Root.exe", "WhatsApp.Root.exe") == "WhatsApp.Root.exe");
 
-            // Today's breakdown per service, from the spans' reasons (exempt time left out)
-            const auto by_svc = rule_match::counted({
-                UsageSpan{"s1", "svc_wa", "pc", "d", 0, 300, false, "exe", "WhatsApp.Root.exe", "WhatsApp.Root.exe"},
-                UsageSpan{"s2", "svc_wa", "pc", "d", 400, 1000, false, "title", "WhatsApp", "alacritty.exe"},
-                UsageSpan{"s3", "svc_wa", "pc", "d", 1000, 1100, false, "exe", "WhatsApp.Root.exe", "WhatsApp.Root.exe"},
-                UsageSpan{"s4", "svc_wa", "pc", "d", 2000, 9000, true, "exe", "WhatsApp.Root.exe", "WhatsApp.Root.exe"}});
-            const auto& wa_rows = by_svc.at("svc_wa");
-            CHECK(wa_rows.size() == 2 && wa_rows[0].kind == MatchKind::Title && wa_rows[0].seconds == 600 && wa_rows[1].seconds == 400);
-            const auto mins = [](int64_t s) { return std::to_string(s / 60) + " min"; };
-            CHECK(rule_match::row_subtitle(wa, &wa_rows, 1, mins) ==
-                  "Today: Window title \xE2\x80\x9CWhatsApp\xE2\x80\x9D in alacritty.exe (10 min), 1 more");
-            CHECK(rule_match::row_subtitle(wa, nullptr, 2, mins) == rule_match::rules_summary(wa.rules));
-
             // The block card explains a title match, the one a user may not expect
             GuardDecision by_title_dec{};
             by_title_dec.verdict = GuardVerdict::Block;
@@ -887,15 +891,16 @@ int main() {
                   "Daily limit reached. Counted by its window title (\xE2\x80\x9CWhatsApp\xE2\x80\x9D). Sound is muted.");
 
             // Old free-text lists become separate rules; history restores an exe's real case
-            ServiceGroup mig{};
+            CategoryRule mig{};
             mig.name = "Mixed";
+            mig.daily_limit_sec = 900;
             mig.rules = rule_match::from_service_links("whatsapp.root.exe, https://www.x.com, youtube.com/shorts, com.whatsapp, discord, steam",
                                                        {"WhatsApp.Root.exe", "Discord.exe"});
             CHECK(mig.rules.exe == "WhatsApp.Root.exe, Discord.exe");
             CHECK(mig.rules.package == "^com\\.whatsapp$");
             CHECK(mig.rules.title == "\\bsteam\\b");
             CHECK(rule_match::problem(mig.rules).message.empty());
-            const std::vector<ServiceGroup> migs{mig};
+            const std::vector<CategoryRule> migs{mig};
             CHECK(GuardEngine::find_matching_service(migs, {"browser", "Home", "", "https://x.com/home"}));
             CHECK(GuardEngine::find_matching_service(migs, {"browser", "Home", "", "https://mobile.x.com"}));
             CHECK(!GuardEngine::find_matching_service(migs, {"browser", "Home", "", "https://notx.com/"}));
@@ -904,7 +909,7 @@ int main() {
             CHECK(rule_match::from_service_links("Reddit", {}).title == "\\bReddit\\b");
 
             // Exclusions: a filled exclude field wins over any match, whatever its kind
-            ServiceGroup yt = make_svc("svc_y", "YouTube", 900, "", "YouTube", "^https://(www\\.)?youtube\\.com/", "");
+            CategoryRule yt = make_svc("svc_y", "YouTube", 900, "", "YouTube", "^https://(www\\.)?youtube\\.com/", "");
             yt.rules.not_title = "YouTube Music";
             const GuardTarget clip{"browser", "Cats - YouTube", "", "https://www.youtube.com/watch?v=1"};
             const GuardTarget song{"browser", "Song - YouTube Music", "", "https://www.youtube.com/watch?v=2"};
@@ -917,7 +922,7 @@ int main() {
             CHECK(rule_match::match(yt.rules, GuardTarget{"mpv.exe", "YouTube clip", "", ""}));
             CHECK(!rule_match::match(yt.rules, GuardTarget{"mpv.exe", "youtube clip", "", ""})); // case-sensitive here too
             // A service whose exclusion applies leaves the window to the next service
-            const ServiceGroup music = make_svc("svc_m", "Music", 0, "", "Music", "", "");
+            const CategoryRule music = make_svc("svc_m", "Music", 0, "", "Music", "", "");
             CHECK(GuardEngine::find_matching_service({yt, music}, song)->service.id == "svc_m");
             // Android: packages are excluded by pattern; exe names never apply there
             MatchRules google{};
@@ -949,7 +954,7 @@ int main() {
             CHECK(split_week.excluded_seconds == 240 && split_week.excluded_rows.size() == 1);
             CHECK(split_week.excluded_rows[0].kind == MatchKind::Title && split_week.excluded_rows[0].text == "YouTube Music");
             CHECK(rule_match::rules_summary(yt.rules) ==
-                  "Title YouTube,  URL ^https://(www\\.)?youtube\\.com/,  except vlc.exe,  except title YouTube Music");
+                  "youtube.com, window title \xE2\x80\x9CYouTube\xE2\x80\x9D, except vlc.exe, window title \xE2\x80\x9CYouTube Music\xE2\x80\x9D");
 
             // Suggested apps: exes and packages from activity, longest first
             const auto apps = rule_match::recent_apps(yt_week);
@@ -966,8 +971,8 @@ int main() {
             CHECK(rule_match::lists_app(picked, "com.whatsapp") && !rule_match::lists_app(picked, "com.whatsapp.w4b"));
             CHECK(rule_match::problem(picked).message.empty());
 
-            CHECK(rule_match::matches_summary(yt.rules) == "Title YouTube,  URL ^https://(www\\.)?youtube\\.com/");
-            CHECK(rule_match::exclusions_summary(yt.rules) == "Except vlc.exe,  except title YouTube Music");
+            CHECK(rule_match::matches_summary(yt.rules) == "youtube.com, window title \xE2\x80\x9CYouTube\xE2\x80\x9D");
+            CHECK(rule_match::exclusions_summary(yt.rules) == "Except vlc.exe, window title \xE2\x80\x9CYouTube Music\xE2\x80\x9D");
             CHECK(rule_match::exclusions_summary(picked).empty());
 
             // A click on an app or site in the activity lists finds its rule, or starts one
@@ -993,7 +998,7 @@ int main() {
             study.rules.url = "^https://(www\\.)?youtube\\.com/";
             study.rules.not_title = "Music";
             CHECK(ActivityTracker::classify("chrome.exe", "Lecture - YouTube", "youtube.com", "https://www.youtube.com/watch?v=3", false, {study}).category == "Study");
-            CHECK(ActivityTracker::classify("chrome.exe", "YouTube Music", "youtube.com", "https://www.youtube.com/watch?v=4", false, {study}).category == "Fun");
+            CHECK(ActivityTracker::classify("chrome.exe", "YouTube Music", "youtube.com", "https://www.youtube.com/watch?v=4", false, {study}).category == "Uncategorized");
             CHECK(ActivityTracker::classify("chrome.exe", "Lecture - YouTube", "youtube.com", "", false, {study}).category == "Study");
             CategoryRule wa_cat{"cr2", {}, "Chat", LifeBucket::Fun, 10};
             wa_cat.rules.exe = "WhatsApp.Root.exe";
@@ -1030,7 +1035,7 @@ int main() {
         }
 
         // Unconfigured app when idle -> Allowed (never fake "Blocked 84% decision-1"!)
-        auto d3 = GuardEngine::evaluate({"notepad.exe", "notes.txt", "", ""}, idle_sess, svcs, used_under, rules, cache, false);
+        auto d3 = judge({"notepad.exe", "notes.txt", "", ""}, idle_sess, svcs, used_under, rules, cache, false);
         CHECK(d3.verdict == GuardVerdict::Allow);
         CHECK(d3.source == "local-allow");
 
@@ -1042,15 +1047,15 @@ int main() {
         foc.bucket = LifeBucket::Work;
         foc.strictness = Strictness::L2_Focused;
 
-        auto d4 = GuardEngine::evaluate({"chrome.exe", "Home / X", "x.com", "https://x.com"}, foc, svcs, used_under, rules, cache, false);
+        auto d4 = judge({"chrome.exe", "Home / X", "x.com", "https://x.com"}, foc, svcs, used_under, rules, cache, false);
         CHECK(d4.verdict == GuardVerdict::Block);
         CHECK(d4.source == "tier0-drift");
 
-        auto d5 = GuardEngine::evaluate({"Code.exe", "main.cpp", "", ""}, foc, svcs, used_under, rules, cache, false);
+        auto d5 = judge({"Code.exe", "main.cpp", "", ""}, foc, svcs, used_under, rules, cache, false);
         CHECK(d5.verdict == GuardVerdict::Allow);
 
         // System-safe app never blocked
-        auto d6 = GuardEngine::evaluate({"lucent.exe", "Guard - Lucent", "", ""}, foc, svcs, used_over, rules, cache, false);
+        auto d6 = judge({"lucent.exe", "Guard - Lucent", "", ""}, foc, svcs, used_over, rules, cache, false);
         CHECK(d6.verdict == GuardVerdict::Allow);
         CHECK(d6.source == "system");
 
@@ -1058,6 +1063,9 @@ int main() {
         GuardEngine ge;
         const int64_t t0 = 1765800000;
         const std::optional<MatchedService> disc_app = MatchedService{discord, RuleMatch{MatchKind::Exe, "Discord.exe"}};
+        CHECK(!ge.tick_usage_span(t0, "2026-12-15", "win-pc", disc_app, "Discord.exe", false, false).has_value());
+        // Same-second ticks must stay in the open span instead of emitting duplicate [T, T+1] spans
+        CHECK(!ge.tick_usage_span(t0, "2026-12-15", "win-pc", disc_app, "Discord.exe", false, false).has_value());
         CHECK(!ge.tick_usage_span(t0, "2026-12-15", "win-pc", disc_app, "Discord.exe", false, false).has_value());
         for (int s = 5; s <= 45; s += 5) {
             CHECK(!ge.tick_usage_span(t0 + s, "2026-12-15", "win-pc", disc_app, "Discord.exe", false, false).has_value());
@@ -1083,14 +1091,14 @@ int main() {
         const auto spans = sdb.list_usage_spans({"2026-12-15"});
         CHECK(spans.size() == 1 && spans[0].match_kind == "title" && spans[0].match_text == "Discord" &&
               spans[0].match_app == "alacritty.exe");
-        ServiceGroup stored_rules = make_svc("svc_r", "WhatsApp", 900, "WhatsApp.Root.exe", "^WhatsApp$",
+        CategoryRule stored_rules = make_svc("svc_r", "WhatsApp", 900, "WhatsApp.Root.exe", "^WhatsApp$",
                                              "^https://web\\.whatsapp\\.com/", "^com\\.whatsapp$");
         stored_rules.rules.not_exe = "WhatsApp.Beta.exe";
         stored_rules.rules.not_title = "backup";
         stored_rules.rules.not_url = "/business";
         stored_rules.rules.not_package = "w4b";
-        CHECK(sdb.upsert_service_group(stored_rules));
-        const auto back = sdb.list_service_groups();
+        CHECK(sdb.upsert_category_rule(stored_rules));
+        const auto back = sdb.list_category_rules();
         CHECK(back.size() == 1 && back[0].rules == stored_rules.rules);
     }
 
@@ -1107,7 +1115,63 @@ int main() {
         CHECK(UsageCheckins::marks_reached(1200, 600, 0) == 0);     // always blocked
         CHECK(UsageCheckins::marks_reached(1200, 600, 600) == 0);   // interval >= limit
 
-        ServiceGroup disc = make_svc("svc_disc", "Discord", 3600, "Discord.exe", "", "^https://discord\\.com/", "", false, 600);
+        // Quota meter segmentation: one segment per check-in interval, proportional remainder, single bar otherwise
+        {
+            const auto approx = [](float a, float b) { return std::abs(a - b) < 1e-4f; };
+            // 55 / 60 min, check-in every 10 min -> 6 equal segments: 5 full + 6th half-full
+            const auto disc_seg = compute_meter_segments(3300, 3600, 600);
+            CHECK(disc_seg.size() == 6);
+            for (int i = 0; i < 5; ++i) {
+                CHECK(approx(disc_seg[i].width_frac, 1.0f / 6.0f));
+                CHECK(approx(disc_seg[i].fill_frac, 1.0f));
+            }
+            CHECK(approx(disc_seg[5].width_frac, 1.0f / 6.0f));
+            CHECK(approx(disc_seg[5].fill_frac, 0.5f));
+
+            // 25 / 30 min, check-in every 5 min -> 6 equal segments: 5 full + 6th empty
+            const auto wa_seg = compute_meter_segments(1500, 1800, 300);
+            CHECK(wa_seg.size() == 6);
+            CHECK(approx(wa_seg[4].fill_frac, 1.0f));
+            CHECK(approx(wa_seg[5].fill_frac, 0.0f));
+
+            // Non-divisible limit: 3 / 7 min, check-in every 5 min -> 5/7 segment (60% full) + 2/7 segment (empty)
+            const auto ig_seg = compute_meter_segments(180, 420, 300);
+            CHECK(ig_seg.size() == 2);
+            CHECK(approx(ig_seg[0].width_frac, 5.0f / 7.0f));
+            CHECK(approx(ig_seg[0].fill_frac, 0.6f));
+            CHECK(approx(ig_seg[1].width_frac, 2.0f / 7.0f));
+            CHECK(approx(ig_seg[1].fill_frac, 0.0f));
+
+            // Progress into the remainder segment: 6 / 7 min, check-in every 5 min
+            const auto ig_seg2 = compute_meter_segments(360, 420, 300);
+            CHECK(ig_seg2.size() == 2);
+            CHECK(approx(ig_seg2[0].fill_frac, 1.0f));
+            CHECK(approx(ig_seg2[1].fill_frac, 0.5f));
+
+            // No check-in -> single bar
+            const auto no_ck = compute_meter_segments(600, 900, 0);
+            CHECK(no_ck.size() == 1 && approx(no_ck[0].width_frac, 1.0f) && approx(no_ck[0].fill_frac, 2.0f / 3.0f));
+
+            // Check-in >= limit -> single bar
+            const auto eq_ck = compute_meter_segments(180, 300, 300);
+            CHECK(eq_ck.size() == 1 && approx(eq_ck[0].fill_frac, 0.6f));
+
+            // Always blocked (limit == 0) -> single full bar
+            const auto blk = compute_meter_segments(0, 0, 300);
+            CHECK(blk.size() == 1 && approx(blk[0].width_frac, 1.0f) && approx(blk[0].fill_frac, 1.0f));
+
+            // Too many segments (> 24) -> collapses to single bar
+            const auto many = compute_meter_segments(600, 3600, 60);
+            CHECK(many.size() == 1 && approx(many[0].fill_frac, 1.0f / 6.0f));
+
+            // Clamping out-of-range used values
+            const auto over_u = compute_meter_segments(9000, 3600, 900);
+            CHECK(over_u.size() == 4 && approx(over_u[3].fill_frac, 1.0f));
+            const auto neg_u = compute_meter_segments(-50, 3600, 900);
+            CHECK(neg_u.size() == 4 && approx(neg_u[0].fill_frac, 0.0f));
+        }
+
+        CategoryRule disc = make_svc("svc_disc", "Discord", 3600, "Discord.exe", "", "^https://discord\\.com/", "", 600);
         UsageCheckins ck;
         CHECK(ck.due(disc, 0, "2026-12-18") == 0);       // first look starts from what's passed
         CHECK(ck.due(disc, 599, "2026-12-18") == 0);
@@ -1131,12 +1195,12 @@ int main() {
         // A new day starts over; changing the interval doesn't fire for marks already passed
         CHECK(fresh.due(disc, 0, "2026-12-19") == 0);
         CHECK(fresh.due(disc, 600, "2026-12-19") == 1);
-        ServiceGroup disc5 = disc;
+        CategoryRule disc5 = disc;
         disc5.checkin_every_sec = 300;
         CHECK(fresh.due(disc5, 650, "2026-12-19") == 0);
         CHECK(fresh.due(disc5, 900, "2026-12-19") == 3);
         // Off: never due
-        ServiceGroup off = disc;
+        CategoryRule off = disc;
         off.id = "svc_off";
         off.checkin_every_sec = 0;
         CHECK(fresh.due(off, 0, "2026-12-19") == 0);
@@ -1152,10 +1216,10 @@ int main() {
         CHECK(GuardEngine::checkin_prompt(disc, 3540).message == "1 minute left today.");
 
         ActiveSession idle{};
-        std::vector<ServiceGroup> svcs{disc};
-        std::vector<CategoryRule> rules;
+        std::vector<CategoryRule> svcs{disc};
+        std::vector<CategoryRule> rules = categories::default_rules();
         DecisionCache cache;
-        const auto at_limit = GuardEngine::evaluate({"Discord.exe", "#general - Discord", "", ""}, idle, svcs,
+        const auto at_limit = judge({"Discord.exe", "#general - Discord", "", ""}, idle, svcs,
                                                     {{"svc_disc", 3600}}, rules, cache, false);
         CHECK(at_limit.verdict == GuardVerdict::Block);
         const GuardPrompt bp = GuardEngine::block_prompt(at_limit, "Discord", idle, 600, "Sound is muted.");
@@ -1164,12 +1228,12 @@ int main() {
         CHECK(bp.message == "Daily limit reached. Sound is muted.");
         CHECK(bp.meter_used_sec == 3600 && bp.meter_step_sec == 600);
 
-        ServiceGroup xg = make_svc("svc_x", "X / Twitter", 0, "", "", "^https://(www\\.)?x\\.com", "");
-        const auto always = GuardEngine::evaluate({"chrome.exe", "Home / X", "x.com", "https://x.com"}, idle,
+        CategoryRule xg = make_svc("svc_x", "X / Twitter", 0, "", "", "^https://(www\\.)?x\\.com", "");
+        const auto always = judge({"chrome.exe", "Home / X", "x.com", "https://x.com"}, idle,
                                                   {xg}, {}, rules, cache, false);
         const GuardPrompt ap = GuardEngine::block_prompt(always, "X / Twitter", idle, 0, "");
         CHECK(ap.meta.empty() && ap.meter_limit_sec == 0);
-        CHECK(ap.message == "Always blocked by its service limit.");
+        CHECK(ap.message == "Always blocked by its limit.");
 
         ActiveSession foc{};
         foc.active = true; foc.running = true; foc.title = "Study Physics";
@@ -1188,12 +1252,12 @@ int main() {
         // Stored with the limit; an old database gains the column with check-ins off
         SqliteStore cdb;
         CHECK(cdb.open(":memory:", /*seed_if_empty=*/false));
-        CHECK(cdb.upsert_service_group(disc));
-        auto stored = cdb.list_service_groups();
+        CHECK(cdb.upsert_category_rule(disc));
+        auto stored = cdb.list_category_rules();
         CHECK(stored.size() == 1 && stored[0].checkin_every_sec == 600);
         disc.checkin_every_sec = 0;
-        CHECK(cdb.upsert_service_group(disc));
-        CHECK(cdb.list_service_groups()[0].checkin_every_sec == 0);
+        CHECK(cdb.upsert_category_rule(disc));
+        CHECK(cdb.list_category_rules()[0].checkin_every_sec == 0);
 
         sqlite3* raw = nullptr;
         const char* uri = "file:lucent_checkin_mig?mode=memory&cache=shared";
@@ -1208,19 +1272,20 @@ int main() {
         {
             SqliteStore old_db;
             CHECK(old_db.open(uri, /*seed_if_empty=*/false));
-            auto olds = old_db.list_service_groups();
-            CHECK(olds.size() == 1 && olds[0].name == "Reddit" && olds[0].checkin_every_sec == 0);
+            auto olds = old_db.list_category_rules();
+            CHECK(olds.size() == 1 && olds[0].name == "Reddit" && olds[0].daily_limit_sec == 900 && olds[0].checkin_every_sec == 0);
+            CHECK(olds[0].category == "Mindless Drift"); // where the starting rules put reddit.com
             // Its old links list became a URL rule, and the old column is gone
             CHECK(olds[0].rules == (MatchRules{"", "", "^https?://([^/?#]*\\.)?reddit\\.com([/:?#]|$)", "", "", "", "", ""}));
-            CHECK(old_db.upsert_service_group(olds[0]));
+            CHECK(old_db.upsert_category_rule(olds[0]));
         }
         {
             sqlite3_stmt* st = nullptr;
-            CHECK(sqlite3_prepare_v2(raw, "SELECT links_summary FROM service_groups;", -1, &st, nullptr) != SQLITE_OK);
+            CHECK(sqlite3_prepare_v2(raw, "SELECT id FROM service_groups;", -1, &st, nullptr) != SQLITE_OK);
             sqlite3_finalize(st);
             SqliteStore again;
             CHECK(again.open(uri, /*seed_if_empty=*/false));
-            CHECK(again.list_service_groups().at(0).rules.url == "^https?://([^/?#]*\\.)?reddit\\.com([/:?#]|$)");
+            CHECK(again.list_category_rules().at(0).rules.url == "^https?://([^/?#]*\\.)?reddit\\.com([/:?#]|$)");
         }
         sqlite3_close(raw);
     }
@@ -1310,13 +1375,14 @@ int main() {
         CHECK(rsched.session().context_cluster == "Study Physics");
 
         // Per-block whitelist overrides service quotas & drift at Tier 0
-        ServiceGroup bl_svc = make_svc("svc_bl", "Blender", 0, "blender.exe", "", "", "");
-        std::vector<ServiceGroup> rsvcs{bl_svc};
-        std::vector<CategoryRule> rrules;
+        CategoryRule bl_svc = make_svc("svc_bl", "Blender", 0, "blender.exe", "", "", "");
+        std::vector<CategoryRule> rsvcs{bl_svc};
+        std::vector<CategoryRule> rrules = categories::default_rules();
+        std::erase_if(rrules, [](const CategoryRule& r) { return r.id == "def_05_research"; }); // no rule covers Wikipedia here
         DecisionCache rcache;
         std::unordered_map<std::string, int64_t> rused;
 
-        auto dwl = GuardEngine::evaluate({"blender.exe", "physics_sim.blend", "", ""}, rsched.session(), rsvcs, rused, rrules, rcache, false);
+        auto dwl = judge({"blender.exe", "physics_sim.blend", "", ""}, rsched.session(), rsvcs, rused, rrules, rcache, false);
         CHECK(dwl.verdict == GuardVerdict::Allow);
         CHECK(dwl.source == "task-whitelist");
 
@@ -1336,13 +1402,13 @@ int main() {
         page1_pin.pinned = true;
         rcache.put(page1_pin, &rdb);
 
-        auto dp1 = GuardEngine::evaluate(page1, rsched.session(), rsvcs, rused, rrules, rcache, false);
+        auto dp1 = judge(page1, rsched.session(), rsvcs, rused, rrules, rcache, false);
         CHECK(dp1.verdict == GuardVerdict::Allow);
         CHECK(dp1.source == "hydrogen");
         CHECK(!dp1.needs_ai_check);
 
         // New URL/page/title on the same website misses page1's cache and requests Tier 3 -> Tier 4
-        auto dp2 = GuardEngine::evaluate(page2, rsched.session(), rsvcs, rused, rrules, rcache, false);
+        auto dp2 = judge(page2, rsched.session(), rsvcs, rused, rrules, rcache, false);
         CHECK(dp2.source == "local-allow");
         CHECK(dp2.needs_ai_check);
         CHECK(dp2.cache_target == GuardEngine::build_cache_target(GuardEngine::enrich_target(page2)));
@@ -1350,23 +1416,23 @@ int main() {
         // Tier 3 check failed (offline): page2 blocks from the in-memory set only, and keeps retrying
         const std::string rctx = GuardEngine::session_context_cluster(rsched.session());
         std::unordered_set<std::string> offline{DecisionCache::normalize_key(rctx, dp2.cache_target)};
-        auto dp2_off = GuardEngine::evaluate(page2, rsched.session(), rsvcs, rused, rrules, rcache, false, &offline);
+        auto dp2_off = judge(page2, rsched.session(), rsvcs, rused, rrules, rcache, false, &offline);
         CHECK(dp2_off.verdict == GuardVerdict::Block);
         CHECK(dp2_off.source == "offline");
         CHECK(dp2_off.needs_ai_check);
         CHECK(dp2_off.reason.find("Offline") == 0);
         CHECK(!rcache.lookup(rctx, dp2.cache_target).has_value()); // never cached
         // Other targets and pinned pages are unaffected by page2's offline block
-        CHECK(GuardEngine::evaluate(page1, rsched.session(), rsvcs, rused, rrules, rcache, false, &offline).verdict == GuardVerdict::Allow);
+        CHECK(judge(page1, rsched.session(), rsvcs, rused, rrules, rcache, false, &offline).verdict == GuardVerdict::Allow);
         // Once the set is cleared (check succeeded), page2 is back to allow-while-checking
         offline.clear();
-        CHECK(GuardEngine::evaluate(page2, rsched.session(), rsvcs, rused, rrules, rcache, false, &offline).source == "local-allow");
+        CHECK(judge(page2, rsched.session(), rsvcs, rused, rrules, rcache, false, &offline).source == "local-allow");
 
         // Offline blocks only apply during Focused/Lockdown Work blocks
         ActiveSession idle_rs{};
         std::unordered_set<std::string> offline_idle{DecisionCache::normalize_key(
             GuardEngine::session_context_cluster(idle_rs), GuardEngine::build_cache_target(page2))};
-        CHECK(GuardEngine::evaluate(page2, idle_rs, rsvcs, rused, rrules, rcache, false, &offline_idle).verdict == GuardVerdict::Allow);
+        CHECK(judge(page2, idle_rs, rsvcs, rused, rrules, rcache, false, &offline_idle).verdict == GuardVerdict::Allow);
 
         // Desktop app check: uncertain Tier 3 result is cached as a Block with a clear reason...
         DecisionCache ucache;
@@ -1378,7 +1444,7 @@ int main() {
         amb_entry.confidence = 0.55f;
         amb_entry.source = "decision-2";
         ucache.put(GuardEngine::resolve_tier3_entry(amb_entry), nullptr);
-        auto d_unc = GuardEngine::evaluate(amb_app, rsched.session(), rsvcs, rused, rrules, ucache, false);
+        auto d_unc = judge(amb_app, rsched.session(), rsvcs, rused, rrules, ucache, false);
         CHECK(d_unc.verdict == GuardVerdict::Block);
         CHECK(d_unc.source == "decision-2");
         CHECK(!d_unc.needs_ai_check);
@@ -1391,7 +1457,7 @@ int main() {
         amb_pin.category = "on_task_override";
         amb_pin.pinned = true;
         ucache.put(amb_pin, nullptr);
-        CHECK(GuardEngine::evaluate(amb_app, rsched.session(), rsvcs, rused, rrules, ucache, false).verdict == GuardVerdict::Allow);
+        CHECK(judge(amb_app, rsched.session(), rsvcs, rused, rrules, ucache, false).verdict == GuardVerdict::Allow);
 
         // Browser titles: browser name and unread counters are stripped; browser-only titles are empty
         CHECK(ActivityTracker::clean_browser_title("Thermodynamics - Wikipedia \xE2\x80\x94 Zen Browser") == "Thermodynamics - Wikipedia");
@@ -1408,11 +1474,11 @@ int main() {
         const std::string thermo_url = "https://en.wikipedia.org/wiki/Thermodynamics";
         GuardTarget thermo_win{"zen.exe", "Thermodynamics - Wikipedia \xE2\x80\x94 Zen Browser", "en.wikipedia.org", thermo_url};
         GuardTarget thermo_tab{"browser", "Thermodynamics - Wikipedia", "", thermo_url};
-        auto d_thermo_win = GuardEngine::evaluate(thermo_win, rsched.session(), rsvcs, rused, rrules, rcache, false);
-        auto d_thermo_tab = GuardEngine::evaluate(thermo_tab, rsched.session(), rsvcs, rused, rrules, rcache, false);
+        auto d_thermo_win = judge(thermo_win, rsched.session(), rsvcs, rused, rrules, rcache, false);
+        auto d_thermo_tab = judge(thermo_tab, rsched.session(), rsvcs, rused, rrules, rcache, false);
         CHECK(!d_thermo_win.cache_target.empty());
         CHECK(d_thermo_win.cache_target == d_thermo_tab.cache_target);
-        // Wikipedia is not auto-allowed during a focus block: each article gets a relevance check
+        // A site no rule covers is not auto-allowed during a focus block: each article gets a relevance check
         CHECK(d_thermo_win.needs_ai_check);
         CHECK(d_thermo_tab.needs_ai_check);
 
@@ -1425,46 +1491,48 @@ int main() {
                             GuardVerdict::Block, 0.98f, "decision-2", "distraction", false};
         wcache.put(thermo_ok, nullptr);
         wcache.put(game_blk, nullptr);
-        CHECK(GuardEngine::evaluate(thermo_tab, rsched.session(), rsvcs, rused, rrules, wcache, false).verdict == GuardVerdict::Allow);
-        CHECK(GuardEngine::evaluate(thermo_win, rsched.session(), rsvcs, rused, rrules, wcache, false).verdict == GuardVerdict::Allow);
-        CHECK(GuardEngine::evaluate(game_tab, rsched.session(), rsvcs, rused, rrules, wcache, false).verdict == GuardVerdict::Block);
+        CHECK(judge(thermo_tab, rsched.session(), rsvcs, rused, rrules, wcache, false).verdict == GuardVerdict::Allow);
+        CHECK(judge(thermo_win, rsched.session(), rsvcs, rused, rrules, wcache, false).verdict == GuardVerdict::Allow);
+        CHECK(judge(game_tab, rsched.session(), rsvcs, rused, rrules, wcache, false).verdict == GuardVerdict::Block);
 
-        // A user-defined rule still allows a whole site locally
+        // A Work rule allows a whole site locally, one of the starting rules too
         std::vector<CategoryRule> wiki_rule{CategoryRule{"r_wiki", MatchRules{"", "", "^https://en\\.wikipedia\\.org/", "", "", "", "", ""}, "Work", LifeBucket::Work, 10}};
-        auto d_wiki_rule = GuardEngine::evaluate(game_tab, rsched.session(), rsvcs, rused, wiki_rule, rcache, false);
+        auto d_wiki_rule = judge(game_tab, rsched.session(), rsvcs, rused, wiki_rule, rcache, false);
         CHECK(d_wiki_rule.verdict == GuardVerdict::Allow);
         CHECK(!d_wiki_rule.needs_ai_check);
+        CHECK(judge(game_tab, rsched.session(), rsvcs, rused, categories::default_rules(), rcache, false).source == "local-allow");
+        CHECK(!judge(game_tab, rsched.session(), rsvcs, rused, categories::default_rules(), rcache, false).needs_ai_check);
 
         // A browser in the block's allowed apps does not whitelist every page...
         ActiveSession zen_sess = rsched.session();
         zen_sess.allowed = MatchRules{"zen.exe, Code.exe", "", "", "", "", "", "", ""};
-        auto d_zen = GuardEngine::evaluate(game_tab, zen_sess, rsvcs, rused, rrules, wcache, false);
+        auto d_zen = judge(game_tab, zen_sess, rsvcs, rused, rrules, wcache, false);
         CHECK(d_zen.source != "task-whitelist");
         CHECK(d_zen.verdict == GuardVerdict::Block);
-        CHECK(GuardEngine::evaluate(thermo_win, zen_sess, rsvcs, rused, rrules, rcache, false).source != "task-whitelist");
+        CHECK(judge(thermo_win, zen_sess, rsvcs, rused, rrules, rcache, false).source != "task-whitelist");
         // ...while desktop apps and explicit sites in the list still are
-        CHECK(GuardEngine::evaluate({"Code.exe", "main.cpp", "", ""}, zen_sess, rsvcs, rused, rrules, rcache, false).source == "task-whitelist");
+        CHECK(judge({"Code.exe", "main.cpp", "", ""}, zen_sess, rsvcs, rused, rrules, rcache, false).source == "task-whitelist");
         zen_sess.allowed = MatchRules{"", "", "^https://en\\.wikipedia\\.org/", "", "", "", "", ""};
-        CHECK(GuardEngine::evaluate(game_tab, zen_sess, rsvcs, rused, rrules, wcache, false).source == "task-whitelist");
+        CHECK(judge(game_tab, zen_sess, rsvcs, rused, rrules, wcache, false).source == "task-whitelist");
         // An excluded page is not allowed by the list, so it is judged like any other
         zen_sess.allowed.not_title = "Operative";
-        CHECK(GuardEngine::evaluate(game_tab, zen_sess, rsvcs, rused, rrules, wcache, false).verdict == GuardVerdict::Block);
-        CHECK(GuardEngine::evaluate(thermo_tab, zen_sess, rsvcs, rused, rrules, rcache, false).source == "task-whitelist");
+        CHECK(judge(game_tab, zen_sess, rsvcs, rused, rrules, wcache, false).verdict == GuardVerdict::Block);
+        CHECK(judge(thermo_tab, zen_sess, rsvcs, rused, rrules, rcache, false).source == "task-whitelist");
         // With an exclusion, a whole browser may be allowed
         zen_sess.allowed = MatchRules{"zen.exe", "", "", "", "", "Operative", "", ""};
-        CHECK(GuardEngine::evaluate(thermo_win, zen_sess, rsvcs, rused, rrules, rcache, false).source == "task-whitelist");
+        CHECK(judge(thermo_win, zen_sess, rsvcs, rused, rrules, rcache, false).source == "task-whitelist");
 
         // Browser UI pages (no URL) are allowed without a Tier 3 check
-        auto d_addons = GuardEngine::evaluate({"zen.exe", "Add-ons Manager \xE2\x80\x94 Zen Browser", "", ""},
+        auto d_addons = judge({"zen.exe", "Add-ons Manager \xE2\x80\x94 Zen Browser", "", ""},
                                               rsched.session(), rsvcs, rused, rrules, rcache, false);
         CHECK(d_addons.verdict == GuardVerdict::Allow);
         CHECK(!d_addons.needs_ai_check);
-        CHECK(GuardEngine::evaluate({"zen.exe", "Zen Browser", "", ""}, rsched.session(), rsvcs, rused, rrules, rcache, false).verdict == GuardVerdict::Allow);
+        CHECK(judge({"zen.exe", "Zen Browser", "", ""}, rsched.session(), rsvcs, rused, rrules, rcache, false).verdict == GuardVerdict::Allow);
 
         // An empty target is never checked or matched against the cache
         DecisionCache ecache;
         ecache.put(GuardEntry{rctx, "", GuardVerdict::Block, 0.5f, "decision-2", "uncertain", false}, nullptr);
-        auto d_empty = GuardEngine::evaluate({"", "", "", ""}, rsched.session(), rsvcs, rused, rrules, ecache, false);
+        auto d_empty = judge({"", "", "", ""}, rsched.session(), rsvcs, rused, rrules, ecache, false);
         CHECK(d_empty.verdict == GuardVerdict::Allow);
         CHECK(!d_empty.needs_ai_check);
 
@@ -1474,10 +1542,10 @@ int main() {
         CHECK(topic_req.find("not the site it is on") != std::string::npos);
 
         // If YouTube also has a Service Quota, page1 stays allowed (pinned) while page2 is blocked
-        ServiceGroup yt_svc = make_svc("svc_yt", "YouTube", 900, "", "", "^https://(www\\.)?youtube\\.com/", "", true);
-        std::vector<ServiceGroup> rsvcs_yt{bl_svc, yt_svc};
-        CHECK(GuardEngine::evaluate(page1, rsched.session(), rsvcs_yt, rused, rrules, rcache, false).verdict == GuardVerdict::Allow);
-        CHECK(GuardEngine::evaluate(page2, rsched.session(), rsvcs_yt, rused, rrules, rcache, false).verdict == GuardVerdict::Block);
+        CategoryRule yt_svc = make_svc("svc_yt", "YouTube", 900, "", "", "^https://(www\\.)?youtube\\.com/", "");
+        std::vector<CategoryRule> rsvcs_yt{bl_svc, yt_svc};
+        CHECK(judge(page1, rsched.session(), rsvcs_yt, rused, rrules, rcache, false).verdict == GuardVerdict::Allow);
+        CHECK(judge(page2, rsched.session(), rsvcs_yt, rused, rrules, rcache, false).verdict == GuardVerdict::Block);
 
         // Complete today's occurrence of repeating task -> done today, still scheduled for tomorrow!
         const std::string today_b = SqliteStore::compute_day_bucket(ref_now, 4);
@@ -1495,11 +1563,536 @@ int main() {
         DecisionCache fresh_cache;
         fresh_cache.load_from_store(rdb);
         CHECK(rsched.start_task("t_rep", true, ref_now + 86400)); // Even in 5-min mode, context_cluster stays "Study Physics"!
-        auto dp1_next = GuardEngine::evaluate(page1, rsched.session(), rsvcs, rused, rrules, fresh_cache, false);
+        auto dp1_next = judge(page1, rsched.session(), rsvcs, rused, rrules, fresh_cache, false);
         CHECK(dp1_next.verdict == GuardVerdict::Allow);
         CHECK(!dp1_next.needs_ai_check);
-        auto dp2_next = GuardEngine::evaluate(page2, rsched.session(), rsvcs, rused, rrules, fresh_cache, false);
+        auto dp2_next = judge(page2, rsched.session(), rsvcs, rused, rrules, fresh_cache, false);
         CHECK(dp2_next.needs_ai_check);
+    }
+
+    // Built-in sites match by host: "x.com" is not inside netflix.com or dropbox.com
+    {
+        const auto defaults = categories::default_rules();
+        const auto cat = [&](const std::string& d) {
+            return ActivityTracker::classify("browser", "Page", d, "https://" + d + "/", false, defaults).category;
+        };
+        for (const char* d : {"x.com", "mobile.x.com", "old.reddit.com", "tiktok.com"}) CHECK(cat(d) == "Mindless Drift");
+        for (const char* d : {"dropbox.com", "fedex.com", "xbox.com", "wix.com", "notreddit.com"}) CHECK(cat(d) == "Uncategorized");
+        CHECK(cat("netflix.com") == "Fun");
+        CHECK(cat("m.youtube.com") == "Fun");
+        CHECK(cat("en.wikipedia.org") == "Work");
+    }
+
+    // Patterns in plain words, for every list; one with no plain form is shown as written
+    {
+        const auto plain = [](MatchRules r) { return rule_match::rules_summary(r); };
+        const auto url = [&](const std::string& p) { return plain(MatchRules{"", "", p, "", "", "", "", ""}); };
+        const auto pkg = [&](const std::string& p) { return plain(MatchRules{"", "", "", p, "", "", "", ""}); };
+        const auto title = [&](const std::string& p) { return plain(MatchRules{"", p, "", "", "", "", "", ""}); };
+        CHECK(url(rule_match::site_pattern("ocw.mit.edu")) == "ocw.mit.edu");
+        CHECK(url(rule_match::site_pattern("youtube.com/shorts")) == "youtube.com/shorts");
+        CHECK(url(rule_match::sites_pattern({"x.com", "youtube.com/shorts"})) == "x.com, youtube.com/shorts");
+        CHECK(url("(?:" + rule_match::site_pattern("x.com") + ")|(?:" + rule_match::site_pattern("reddit.com") + ")") == "x.com, reddit.com");
+        CHECK(url("^https://(www\\.|m\\.)?(youtube\\.com/shorts|tiktok\\.com)") == "youtube.com/shorts, tiktok.com");
+        CHECK(url("^https://(www\\.)?(x|instagram)\\.com/") == "x.com, instagram.com");
+        CHECK(url("^https?://[^/?#]*discord") == "URL \xE2\x80\x9C""discord\xE2\x80\x9D");
+        CHECK(url("/direct/") == "URL \xE2\x80\x9C/direct/\xE2\x80\x9D");
+        CHECK(url("watch\\?v=[a-z]+") == "URL watch\\?v=[a-z]+");
+        CHECK(pkg("^com\\.(twitter\\.android|instagram\\.android)$") == "com.twitter.android, com.instagram.android");
+        CHECK(pkg("^com\\.google") == "com.google\xE2\x80\xA6");
+        CHECK(pkg("^com\\..*game") == "Package ^com\\..*game");
+        CHECK(title("[Hh]acker [Nn]ews") == "Window title \xE2\x80\x9Chacker news\xE2\x80\x9D");
+        CHECK(title("(") == "Window title (");
+        CHECK(plain(MatchRules{"Discord.exe", "", rule_match::site_pattern("discord.com"), "^com\\.discord$", "", "", "", ""}) ==
+              "discord.com, Discord.exe, com.discord");
+        CHECK(rule_match::describe(MatchKind::Url, "chrome.exe", "https://www.youtube.com/shorts") == "youtube.com/shorts");
+        CHECK(rule_match::describe(MatchKind::Url, "chrome.exe", "https://x.com/") == "x.com");
+    }
+
+    // The Categories page: rules every install starts with, names, search, filters and time per rule
+    {
+        SqliteStore cdb;
+        CHECK(cdb.open(":memory:", /*seed_if_empty=*/false));
+        CHECK(cdb.list_category_rules().empty());
+        CHECK(cdb.insert_activity_events_bulk({ActivityEvent{0, "2026-12-01", 100, 200, "gimp-2.10.exe", "a.xcf", "", "", "", LifeBucket::Work, false},
+                                               ActivityEvent{0, "2026-12-01", 200, 300, "code.exe", "a.cpp", "", "", "", LifeBucket::Work, false}}) == 2);
+        CHECK(cdb.add_default_category_rules());
+        CHECK(!cdb.add_default_category_rules()); // once
+        auto rules = cdb.list_category_rules();
+        CHECK(rules.size() == 11);
+        for (const auto& r : rules) {
+            CHECK(!r.has_limit() && !r.name.empty());
+            CHECK(rule_match::problem(r.rules).message.empty());
+            CHECK(rule_match::rules_summary(r.rules).find('\\') == std::string::npos); // every one reads in plain words
+        }
+        // Recorded apps keep their own case, and versioned names are found
+        CHECK(ActivityTracker::classify("code.exe", "", "", "", false, rules).category == "Work");
+        CHECK(ActivityTracker::classify("gimp-2.10.exe", "", "", "", false, rules).category == "Hobby");
+        CHECK(ActivityTracker::classify("chrome.exe", "Short", "youtube.com", "https://www.youtube.com/shorts/abc", false, rules).category == "Mindless Drift");
+
+        // A newer rule wins, and gets a name when it has none
+        CategoryRule mine{"cr_yt", MatchRules{"", "", rule_match::site_pattern("youtube.com"), "", "", "", "", ""}, "Study", LifeBucket::Work};
+        CHECK(cdb.upsert_category_rule(mine));
+        rules = cdb.list_category_rules();
+        CHECK(rules.front().id == "cr_yt" && rules.front().name == "youtube.com");
+        const auto mine_cls = ActivityTracker::classify("chrome.exe", "Short", "youtube.com", "https://www.youtube.com/shorts/abc", false, rules);
+        CHECK(mine_cls.category == "Study");
+
+        // Editing keeps a rule's place; a deleted starting rule stays deleted until all data is cleared
+        auto social = *std::find_if(rules.begin(), rules.end(), [](const CategoryRule& r) { return r.name == "Social feeds"; });
+        const int social_place = social.priority;
+        social.name = "Feeds";
+        social.priority = CategoryRule::kNewest;
+        social.daily_limit_sec = 1800;
+        social.checkin_every_sec = 300;
+        CHECK(cdb.upsert_category_rule(social));
+        CHECK(cdb.delete_category_rule("def_09_games"));
+        CHECK(!cdb.add_default_category_rules());
+        cdb.save_settings(cdb.load_settings());
+        CHECK(!cdb.add_default_category_rules());
+        rules = cdb.list_category_rules();
+        CHECK(rules.size() == 11);
+        for (const auto& r : rules) {
+            if (r.id == social.id) CHECK(r.priority == social_place && r.daily_limit_sec == 1800 && r.checkin_every_sec == 300);
+        }
+
+        const std::vector<ActivityEvent> week{
+            ActivityEvent{1, "d", 0, 600, "chrome.exe", "Home / X", "x.com", "https://x.com/home", "", LifeBucket::Work, false},
+            ActivityEvent{2, "d", 600, 1500, "chrome.exe", "Lecture", "youtube.com", "https://www.youtube.com/watch?v=1", "", LifeBucket::Work, false},
+            ActivityEvent{3, "d", 1500, 1800, "chrome.exe", "Tasks", "ticktick.com", "https://ticktick.com/", "", LifeBucket::Work, false},
+            ActivityEvent{4, "d", 1800, 1830, "KiCad.exe", "pcb", "", "", "", LifeBucket::Work, false},
+            ActivityEvent{5, "d", 1830, 2030, "chrome.exe", "Private window", "", "", "", LifeBucket::Work, false},
+            ActivityEvent{6, "d", 2030, 2330, "explorer.exe", "Files", "", "", "", LifeBucket::Work, false},
+            ActivityEvent{7, "d", 2330, 2630, "com.android.launcher3", "Home", "", "", "", LifeBucket::Work, false},
+            ActivityEvent{8, "d", 2630, 2930, "AFK", "", "", "", "", LifeBucket::Rest, true}};
+        ActivityEvent live{4, "d", 1800, 1890, "KiCad.exe", "pcb", "", "", "", LifeBucket::Work, false}; // stored earlier, still open
+        const auto use = categories::usage(week, &live, rules, {"com.android.launcher3"});
+        CHECK(use.seconds_by_rule.at("cr_yt") == 900 && use.seconds_by_rule.at(social.id) == 600);
+        CHECK(use.uncategorized.size() == 2);
+        CHECK(use.uncategorized[0].label == "ticktick.com" && use.uncategorized[0].is_site && use.uncategorized[0].seconds == 300);
+        CHECK(use.uncategorized[1].label == "KiCad.exe" && !use.uncategorized[1].is_site && use.uncategorized[1].seconds == 90);
+
+        const auto all = categories::view(rules, use, {});
+        CHECK(all.rows.size() == 11 && all.counts[0] == 11);
+        CHECK(all.counts[1] + all.counts[2] + all.counts[3] + all.counts[4] == all.counts[0]);
+        CHECK(all.rows[0].rule.id == "cr_yt" && all.rows[1].rule.id == social.id && all.rows[1].seconds == 600);
+        CHECK(all.uncategorized_seconds == 390);
+        const auto ask = [&](const char* text) { categories::Query q; q.text = text; return categories::view(rules, use, q); };
+        const auto found = ask(" ReDDit ");
+        CHECK(found.rows.size() == 1 && found.rows[0].rule.name == "Feeds" && found.uncategorized.empty());
+        CHECK(ask("tick").uncategorized.size() == 1);
+        // An address finds the rules that cover it
+        CHECK(ask("reddit.com/r/books").rows.size() == 1 && ask("https://old.reddit.com/r/Books").rows[0].rule.id == social.id);
+        CHECK(ask("example.com/a").rows.empty());
+        CHECK(ask("Reddit.com/r/Books").rows.size() == 1 && ask("HTTPS://WWW.Reddit.com").rows.size() == 1);
+        categories::Query only{};
+        only.bucket = 3;
+        const auto drift = categories::view(rules, use, only);
+        CHECK(drift.rows.size() == 2 && drift.counts[0] == 11 && drift.limited == 1 && drift.uncategorized.empty());
+        only = {};
+        only.limited = true;
+        const auto limited = categories::view(rules, use, only);
+        CHECK(limited.rows.size() == 1 && limited.rows[0].rule.id == social.id && limited.counts[0] == 1 && limited.counts[4] == 1);
+        CHECK(limited.limited == 1 && all.limited == 1 && limited.uncategorized.empty());
+        // Sorting: by name or category either way, equal ones still by time
+        const auto sorted = [&](categories::Sort by, bool down) {
+            categories::Query q;
+            q.sort = by;
+            q.descending = down;
+            return categories::view(rules, use, q).rows;
+        };
+        CHECK(sorted(categories::Sort::Usage, false).back().rule.id == "cr_yt");
+        const auto names = sorted(categories::Sort::Name, false);
+        CHECK(names.front().rule.name == "3D, art and design" && names.back().rule.name == "youtube.com");
+        CHECK(sorted(categories::Sort::Name, true).front().rule.name == "youtube.com");
+        const auto cats = sorted(categories::Sort::Category, false);
+        CHECK(cats.back().rule.category == "Mindless Drift" && cats[cats.size() - 2].rule.id == social.id);
+        CHECK(sorted(categories::Sort::Category, true).front().rule.id == social.id);
+
+        // The line about the last window
+        const GuardTarget feed{"browser", "Home", "reddit.com", "https://www.reddit.com/"};
+        CHECK(categories::coverage(rules, feed, {{social.id, 200}}) == "counts toward Feeds, 3 of 30 min today");
+        CHECK(categories::coverage(rules, {"code.exe", "main.cpp", "", ""}, {}) == "is covered by Coding tools");
+        CHECK(categories::coverage(rules, {"KiCad.exe", "pcb", "", ""}, {}) == "is not covered by a rule");
+
+        const CategoryRule quick = categories::rule_for_activity("KiCad.exe", false, 1);
+        CHECK(quick.name == "KiCad" && quick.rules.exe == "KiCad.exe" && quick.category == "Hobby" && quick.bucket == LifeBucket::Hobby);
+        CHECK(categories::rule_for_activity("ticktick.com", true, 3).category == "Mindless Drift");
+
+        CHECK(cdb.clear_all_user_data());
+        CHECK(cdb.add_default_category_rules() && cdb.list_category_rules().size() == 11);
+    }
+
+    // Limits kept in a list of their own become part of the category rules, with their recorded use
+    {
+        const char* uri = "file:lucent_limit_merge?mode=memory&cache=shared";
+        sqlite3* raw = nullptr;
+        CHECK(sqlite3_open_v2(uri, &raw, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE | SQLITE_OPEN_URI, nullptr) == SQLITE_OK);
+        SqliteStore old;
+        CHECK(old.open(uri, false));
+        CategoryRule chat{"cr_chat", MatchRules{"Discord.exe", "", "", "", "", "", "", ""}, "Mindless Drift", LifeBucket::Fun, 50};
+        CategoryRule mail{"cr_mail", MatchRules{"", "", rule_match::site_pattern("web.whatsapp.com"), "", "", "", "", ""}, "Communication", LifeBucket::Work, 50};
+        CHECK(old.upsert_category_rule(chat) && old.upsert_category_rule(mail));
+        old.close();
+        const std::string cols = "id, name, daily_limit_sec, checkin_every_sec, match_exe, match_title, match_url, match_package, except_exe, except_title, except_url, except_package";
+        const auto row = [](const std::string& id, const std::string& name, int limit, int every, const std::string& exe, const std::string& url) {
+            return "('" + id + "', '" + name + "', " + std::to_string(limit) + ", " + std::to_string(every) + ", '" + exe + "', '', '" + url + "', '', '', '', '', '')";
+        };
+        const std::string sql =
+            "CREATE TABLE usage_spans (span_id TEXT PRIMARY KEY, service_id TEXT NOT NULL, device_id TEXT NOT NULL, day_bucket TEXT NOT NULL, "
+            "start_epoch_s INTEGER NOT NULL, end_epoch_s INTEGER NOT NULL, contextual_exempt INTEGER NOT NULL DEFAULT 0);"
+            "INSERT INTO usage_spans VALUES ('sp1', 'svc_d', 'pc', '2026-12-22', 1000, 1600, 0), ('sp2', 'svc_x', 'pc', '2026-12-22', 2000, 2300, 0);"
+            "CREATE TABLE service_groups (id TEXT PRIMARY KEY, name TEXT NOT NULL, daily_limit_sec INTEGER, checkin_every_sec INTEGER, match_exe TEXT, "
+            "match_title TEXT, match_url TEXT, match_package TEXT, except_exe TEXT, except_title TEXT, except_url TEXT, except_package TEXT);"
+            "INSERT INTO service_groups (" + cols + ") VALUES " + row("svc_d", "Discord", 3600, 600, "Discord.exe", "") + ", " +
+            row("svc_x", "X", 900, 300, "", rule_match::site_pattern("x.com")) + ", " +
+            row("svc_y", "YouTube", 3600, 900, "", "^https?://((www\\.|m\\.)?youtube\\.com|youtu\\.be)([/?#]|$)") + ", " +
+            row("svc_w", "WhatsApp", 0, 0, "WhatsApp.Root.exe", rule_match::site_pattern("web.whatsapp.com")) + ", " +
+            row("svc_z", "Odd", 60, 0, "odd.exe", "") + ", " + row("svc_e", "Empty", 60, 0, "", "") + ";";
+        CHECK(sqlite3_exec(raw, sql.c_str(), nullptr, nullptr, nullptr) == SQLITE_OK);
+        for (int pass = 0; pass < 2; ++pass) { // reopening changes nothing
+            SqliteStore db2;
+            CHECK(db2.open(uri, false));
+            const auto merged = db2.list_category_rules();
+            CHECK(merged.size() == 6); // two rules, one of them with a limit now, and four new ones
+            const auto get = [&](const std::string& id) {
+                for (const auto& r : merged) if (r.id == id) return r;
+                return CategoryRule{};
+            };
+            const CategoryRule d = get("cr_chat");
+            CHECK(d.name == "Discord" && d.daily_limit_sec == 3600 && d.checkin_every_sec == 600 && d.category == "Mindless Drift");
+            // In memory the activity files last as long as their store
+            if (pass == 0) CHECK(db2.compute_used_seconds("cr_chat", "2026-12-22") == 600 && db2.compute_used_seconds("svc_x", "2026-12-22") == 300);
+            CHECK(get("svc_x").category == "Mindless Drift" && get("svc_x").daily_limit_sec == 900);
+            CHECK(get("svc_y").category == "Fun" && get("svc_y").bucket == LifeBucket::Fun && get("svc_y").checkin_every_sec == 900);
+            CHECK(get("svc_w").category == "Communication" && get("svc_w").daily_limit_sec == 0); // by the existing rule for its site
+            CHECK(get("svc_z").category == "Mindless Drift");
+            CHECK(!get("cr_mail").has_limit());
+            // Limits still come first, so a site they share with an older rule counts
+            CHECK(GuardEngine::find_matching_service(merged, {"browser", "", "", "https://web.whatsapp.com/"})->service.id == "svc_w");
+            CHECK(sqlite3_exec(raw, "SELECT id FROM service_groups;", nullptr, nullptr, nullptr) != SQLITE_OK);
+        }
+        sqlite3_close(raw);
+    }
+
+    // Personal Shelves: four lists to start with, then the user's own
+    {
+        const char* uri = "file:lucent_shelves?mode=memory&cache=shared";
+        sqlite3* raw = nullptr;
+        CHECK(sqlite3_open_v2(uri, &raw, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE | SQLITE_OPEN_URI, nullptr) == SQLITE_OK);
+        // A database from when the four were fixed keeps its items
+        CHECK(sqlite3_exec(raw, "CREATE TABLE shelf_items (id TEXT PRIMARY KEY, shelf_kind INTEGER NOT NULL DEFAULT 0, title TEXT NOT NULL, "
+            "est_minutes INTEGER NOT NULL DEFAULT 25, energy_level TEXT NOT NULL DEFAULT 'Med', progress_cursor TEXT NOT NULL DEFAULT '', "
+            "launch_target TEXT NOT NULL DEFAULT '', tiny_action TEXT NOT NULL DEFAULT '', completed INTEGER NOT NULL DEFAULT 0);"
+            "INSERT INTO shelf_items (id, shelf_kind, title) VALUES ('a', 1, 'Show'), ('b', 3, 'Guitar'), ('c', 0, 'Backups');", nullptr, nullptr, nullptr) == SQLITE_OK);
+        SqliteStore sdb;
+        CHECK(sdb.open(uri, /*seed_if_empty=*/false));
+        auto lists = sdb.list_shelves();
+        CHECK(lists.size() == 4 && lists[0].name == "Pending" && lists[1].name == "To-Watch" && lists[2].name == "To-Play" && lists[3].name == "Hobbies");
+        auto items = sdb.list_shelf_items();
+        CHECK(items.size() == 3 && items[0].id == "c" && items[0].bucket == LifeBucket::Work);
+        CHECK(items[1].id == "a" && items[1].bucket == LifeBucket::Fun && items[2].id == "b" && items[2].bucket == LifeBucket::Hobby);
+
+        // Added last, renamed in place, and time on its items follows its bucket
+        const int books = sdb.upsert_shelf(Shelf{-1, "To-Read", LifeBucket::Hobby});
+        CHECK(books > 3 && sdb.list_shelves().back().id == books);
+        ShelfItem novel{};
+        novel.id = "d"; novel.shelf = books; novel.title = "Novel";
+        CHECK(sdb.upsert_shelf_item(novel));
+        CHECK(sdb.upsert_shelf(Shelf{1, "Shows", LifeBucket::Fun}) == 1);
+        lists = sdb.list_shelves();
+        CHECK(lists.size() == 5 && lists[1].name == "Shows");
+        CHECK(sdb.list_shelf_items().back().title == "Novel" && sdb.list_shelf_items().back().bucket == LifeBucket::Hobby);
+        CHECK(sdb.upsert_shelf(Shelf{-1, "", LifeBucket::Fun}) == -1);
+        CHECK(!SqliteStore::shelf_name_problem(lists, -1, "  ").empty());
+        CHECK(!SqliteStore::shelf_name_problem(lists, -1, "to-read ").empty());
+        CHECK(SqliteStore::shelf_name_problem(lists, books, "To-Read").empty()); // its own name
+
+        // Deleting takes its items too, and stays deleted after a restart; undo puts everything back in place
+        const Shelf shows = lists[1];
+        const ShelfItem show = sdb.list_shelf_items()[1];
+        CHECK(show.id == "a" && sdb.delete_shelf(1));
+        CHECK(sdb.list_shelves().size() == 4 && sdb.list_shelf_items().size() == 3);
+        sdb.close();
+        CHECK(sdb.open(uri, false) && sdb.list_shelves().size() == 4);
+        CHECK(sdb.upsert_shelf(shows) == 1 && sdb.upsert_shelf_item(show));
+        CHECK(sdb.list_shelves()[1].name == "Shows" && sdb.list_shelf_items()[1].id == "a");
+        // All of them can go; an id is never used again
+        for (const Shelf& s : sdb.list_shelves()) CHECK(sdb.delete_shelf(s.id));
+        CHECK(sdb.list_shelves().empty() && sdb.list_shelf_items().empty());
+        CHECK(sdb.upsert_shelf(Shelf{-1, "New", LifeBucket::Work}) > books);
+        CHECK(sdb.clear_all_user_data() && sdb.list_shelves().size() == 4 && sdb.list_shelves()[0].name == "Pending");
+        sdb.close();
+        sqlite3_close(raw);
+    }
+
+    // Activity files: one per device and month beside the database, with totals that always match them
+    {
+        namespace fs = std::filesystem;
+        const fs::path dir = fs::temp_directory_path() / ("lucent_test_" + std::to_string(std::random_device{}()));
+        struct Cleanup { fs::path p; ~Cleanup() { std::error_code ec; fs::remove_all(p, ec); } } cleanup{dir};
+        fs::create_directories(dir);
+        const std::string path = (dir / "lucent.db").string();
+        const auto month_files = [&]() {
+            std::set<std::string> out;
+            for (const auto& e : fs::directory_iterator(dir / "activity")) if (e.path().extension() == ".db") out.insert(e.path().stem().string());
+            return out;
+        };
+        const auto raw_sql = [](const fs::path& file, const std::string& sql) {
+            sqlite3* raw = nullptr;
+            const bool ok = sqlite3_open(file.string().c_str(), &raw) == SQLITE_OK &&
+                            sqlite3_exec(raw, sql.c_str(), nullptr, nullptr, nullptr) == SQLITE_OK;
+            sqlite3_close(raw);
+            return ok;
+        };
+        // What the totals say must be what adding up the events one by one says, for any range and search
+        const auto same_as_events = [](const SqliteStore& db, const std::vector<std::string>& days, const std::string& filter) {
+            const auto evs = db.list_activity_events(days, filter);
+            const ActivitySummary a = db.activity_summary(days, filter, 1000), b = ActivityTracker::summarize(evs, nullptr, 1000);
+            const auto by_label = [](const auto& list) {
+                std::map<std::string, int64_t> m;
+                for (const auto& i : list) m[i.label] += i.seconds;
+                return m;
+            };
+            const auto by_cat = [](const ActivitySummary& s) {
+                std::map<std::string, int64_t> m;
+                for (const auto& c : s.categories) m[c.category] += c.seconds;
+                return m;
+            };
+            bool ok = a.active_seconds == b.active_seconds && a.afk_seconds == b.afk_seconds && a.work_seconds == b.work_seconds &&
+                      a.hobby_seconds == b.hobby_seconds && a.fun_seconds == b.fun_seconds && a.drift_seconds == b.drift_seconds &&
+                      by_label(a.top_apps) == by_label(b.top_apps) && by_label(a.top_domains) == by_label(b.top_domains) &&
+                      by_cat(a) == by_cat(b) && a.timeline.empty() == evs.empty() && a.timeline.size() <= 600;
+            if (filter.empty()) {
+                std::map<std::string, int64_t> hours, whole;
+                for (const auto& h : db.list_hour_totals(days)) hours[h.day_bucket + h.category + (h.is_afk ? "*" : "")] += h.end_epoch_s - h.start_epoch_s;
+                for (const auto& e : evs) whole[e.day_bucket + e.category + (e.is_afk ? "*" : "")] += e.end_epoch_s - e.start_epoch_s;
+                int64_t windows = 0, all = 0;
+                for (const auto& w : db.list_window_totals(days)) windows += w.end_epoch_s - w.start_epoch_s;
+                for (const auto& [k, v] : whole) all += v;
+                ok = ok && hours == whole && windows == all;
+            }
+            return ok;
+        };
+
+        std::vector<std::string> all_days;
+        std::string device;
+        ActivityEvent open_ev;
+        {
+            SqliteStore st;
+            CHECK(st.open(path, false));
+            CHECK(st.add_default_category_rules());
+            auto rules = st.list_category_rules();
+            device = st.device_id();
+            CHECK(device.rfind("desktop-", 0) == 0);
+            CHECK(month_files().empty() && st.activity_summary({}).active_seconds == 0);
+            CHECK(!st.upsert_activity_event(open_ev)); // no day, no time
+
+            // 100 days over four months, with windows coming back, sites, away time and events over several hours
+            std::mt19937 rng(7);
+            const std::vector<std::pair<std::string, std::string>> apps{{"Code.exe", ""}, {"chrome.exe", "reddit.com"}, {"chrome.exe", "ocw.mit.edu"},
+                                                                       {"blender.exe", ""}, {"explorer.exe", ""}, {"KiCad.exe", ""}, {"AFK", ""}};
+            const auto pick = [&](int n) { return static_cast<int>(rng() % static_cast<unsigned>(n)); };
+            const auto make = [&](const std::string& day, int64_t at, int secs) {
+                const auto& [app, site] = apps[static_cast<size_t>(pick(7))];
+                ActivityEvent ev{0, day, at, at + secs, app, "Title " + std::to_string(pick(40)), site, site.empty() ? "" : "https://" + site + "/", "", LifeBucket::Work, app == "AFK"};
+                const auto c = ActivityTracker::classify(ev.app_exe, ev.window_title, ev.domain, ev.url, ev.is_afk, rules);
+                ev.category = c.category;
+                ev.bucket = c.bucket;
+                return ev;
+            };
+            const int64_t noon = local_epoch_at(local_day_of(1765800000), 12 * 60);
+            std::vector<ActivityEvent> bulk;
+            for (int d = 0; d < 100; ++d) {
+                int64_t at = noon - d * 86400;
+                const std::string day = SqliteStore::compute_day_bucket(at, 4);
+                all_days.push_back(day);
+                for (int i = 0; i < 40; ++i) {
+                    const int secs = 1 + pick(i == 0 ? 9000 : 300);
+                    bulk.push_back(make(day, at, secs));
+                    at += secs;
+                }
+            }
+            CHECK(st.insert_activity_events_bulk(bulk) == 4000);
+            std::set<std::string> want;
+            for (const auto& d : all_days) want.insert(device + "-" + d.substr(0, 7));
+            CHECK(want.size() >= 4 && month_files() == want);
+            const std::vector<std::string> today{all_days[0]}, week(all_days.begin(), all_days.begin() + 7), month(all_days.begin(), all_days.begin() + 30);
+            const auto check_all = [&](const SqliteStore& s) {
+                for (const auto& days : {today, week, month, std::vector<std::string>{}}) {
+                    for (const char* f : {"", "CODE", "title 1", "reddit", "drift", "%", "nothing here"}) {
+                        if (!same_as_events(s, days, f)) return false;
+                    }
+                }
+                return true;
+            };
+            CHECK(check_all(st) && st.list_activity_events({}).size() == 4000);
+            CHECK(st.activity_summary({}, "nothing here").timeline.empty() && st.activity_summary({}, "%").active_seconds == 0);
+
+            // The event of the window in use grows, changes title, and can be taken back
+            open_ev = make(today[0], noon + 40000, 1);
+            CHECK(st.upsert_activity_event(open_ev) && open_ev.id > 0);
+            for (const int secs : {30, 4000, 9000}) {
+                open_ev.end_epoch_s = open_ev.start_epoch_s + secs;
+                open_ev.window_title = "Growing " + std::to_string(secs);
+                const int64_t id = open_ev.id;
+                CHECK(st.upsert_activity_event(open_ev) && open_ev.id == id && same_as_events(st, today, ""));
+            }
+            CHECK(st.list_activity_events(today).size() == 41 && st.list_activity_events(today, "growing 9000").size() == 1);
+            ActivityEvent brief = make(today[0], noon + 60000, 1);
+            CHECK(st.upsert_activity_event(brief) && brief.id > 0);
+            brief.end_epoch_s = brief.start_epoch_s;
+            CHECK(st.upsert_activity_event(brief) && st.list_activity_events(today).size() == 41 && check_all(st));
+
+            // A new rule moves history, and only what it covers
+            const int64_t code = st.activity_summary({}, "code.exe").active_seconds;
+            CHECK(code > 0 && st.upsert_category_rule(CategoryRule{"cr_c", MatchRules{"Code.exe", "", "", "", "", "", "", ""}, "Craft", LifeBucket::Hobby}));
+            rules = st.list_category_rules();
+            CHECK(st.reclassify_activity_events(rules) == static_cast<int>(st.list_activity_events({}, "code.exe").size()));
+            CHECK(st.reclassify_activity_events(rules) == 0 && check_all(st));
+            CHECK(st.activity_summary({}, "craft").active_seconds == code);
+
+            // Progress reads the hours as it would the events
+            ProgressOptions opts{};
+            for (const int range : {1, 7, 30, 0}) {
+                opts.range_days = range;
+                const auto days = range == 0 ? std::vector<std::string>{} : SqliteStore::compute_recent_day_buckets(noon, 60, 4);
+                const auto a = ActivityTracker::compute_progress(noon, 4, opts, {}, st.list_hour_totals(days));
+                const auto b = ActivityTracker::compute_progress(noon, 4, opts, {}, st.list_activity_events(days));
+                CHECK(a.work_seconds == b.work_seconds && a.hobby_seconds == b.hobby_seconds && a.drift_seconds == b.drift_seconds &&
+                      a.qualified_days == b.qualified_days && a.intentional_pct == b.intentional_pct && a.prior_drift_seconds == b.prior_drift_seconds);
+            }
+
+            // Limit use: the open span is replaced as it grows; other devices' time counts once
+            const std::string day = today[0];
+            CHECK(st.add_usage_span({"s1", "lim", "", day, 1000, 1060, false}));
+            CHECK(st.add_usage_span({"s1", "lim", "", day, 1000, 1600, false}));
+            CHECK(st.list_usage_spans({day}).size() == 1 && st.compute_used_seconds("lim", day) == 600);
+            CHECK(st.add_usage_span({"s2", "lim", "phone-1", day, 1300, 1900, false}) && st.compute_used_seconds("lim", day) == 900);
+            CHECK(st.add_usage_span({"s3", "lim", "", day, 5000, 6000, true}) && st.compute_used_seconds("lim", day) == 900);
+            CHECK(month_files().count("phone-1-" + day.substr(0, 7)) == 1);
+            const auto lim = st.list_limit_totals({day});
+            CHECK(lim.size() == 1 && lim[0].service_id == "lim" && lim[0].end_epoch_s - lim[0].start_epoch_s == 900);
+            CHECK(st.list_limit_totals({all_days[1]}).empty() && st.compute_used_seconds("lim", all_days[1]) == 0);
+        }
+
+        // Closed, every file is whole; deleted, outdated or damaged totals are worked out again
+        for (const auto& e : fs::recursive_directory_iterator(dir)) CHECK(e.path().extension() == ".db" || e.is_directory());
+        const fs::path this_month = dir / "activity" / (device + "-" + all_days[0].substr(0, 7) + ".db");
+        int64_t before = 0;
+        for (int pass = 0; pass < 5; ++pass) {
+            if (pass == 1) CHECK(fs::remove(dir / "activity-totals.db"));
+            if (pass == 2) CHECK(raw_sql(this_month, "UPDATE events SET secs=secs+5 WHERE id=1; UPDATE about SET value=value+1 WHERE key='changes';"));
+            if (pass == 3) { std::ofstream bad(dir / "activity-totals.db", std::ios::binary | std::ios::trunc); bad << std::string(9000, 'x'); }
+            if (pass == 4) CHECK(fs::remove(dir / "activity" / (device + "-" + all_days.back().substr(0, 7) + ".db")));
+            SqliteStore st;
+            CHECK(st.open(path, false) && st.device_id() == device);
+            const auto sum = st.activity_summary({});
+            const int64_t total = sum.active_seconds + sum.afk_seconds;
+            if (pass == 1 || pass == 3) CHECK(total == before);
+            if (pass == 2) CHECK(total > before && (total - before) % 5 == 0);
+            if (pass == 4) CHECK(total > 0 && total < before);
+            before = total;
+            CHECK(same_as_events(st, {}, "") && same_as_events(st, {all_days[0]}, "") && same_as_events(st, {}, "title 2"));
+            CHECK(st.compute_used_seconds("lim", all_days[0]) == 900 && st.activity_summary({}, "craft").active_seconds > 0);
+        }
+
+        // Deleting all data takes the files too, and recording goes on
+        {
+            SqliteStore st;
+            CHECK(st.open(path, false) && st.clear_all_user_data());
+            CHECK(month_files().empty() && st.activity_summary({}).active_seconds == 0 && st.list_limit_totals({}).empty());
+            CHECK(st.compute_used_seconds("lim", all_days[0]) == 0);
+            open_ev.end_epoch_s += 10; // stored before, still open
+            CHECK(st.upsert_activity_event(open_ev) && st.list_activity_events({}).size() == 1 && same_as_events(st, {}, ""));
+            CHECK(month_files().size() == 1);
+        }
+    }
+
+    // Activity kept in the database itself moves to files once, with time that was counted twice taken out
+    {
+        const auto ev = [](int64_t id, int64_t a, int64_t b, const char* app) {
+            return ActivityEvent{id, "2026-12-01", a, b, app, "", "", "", "", LifeBucket::Work, false};
+        };
+        const auto shape = [](const std::vector<ActivityEvent>& list) {
+            std::string out;
+            for (const auto& e : list) out += e.app_exe + std::to_string(e.start_epoch_s) + "-" + std::to_string(e.end_epoch_s) + " ";
+            return out;
+        };
+        // Switches within one second, repeats of one window, a gap, and one event inside another
+        CHECK(shape(ActivityTracker::without_overlaps({ev(1, 10, 11, "a"), ev(2, 10, 11, "b"), ev(3, 10, 11, "a"), ev(4, 11, 12, "a"), ev(5, 11, 15, "a")})) == "a10-15 ");
+        CHECK(shape(ActivityTracker::without_overlaps({ev(2, 40, 50, "b"), ev(1, 10, 100, "a"), ev(3, 45, 60, "c"), ev(4, 200, 210, "a")})) ==
+              "a10-40 b40-45 c45-60 a60-100 a200-210 ");
+        CHECK(shape(ActivityTracker::without_overlaps({ev(1, 10, 20, "a"), ev(2, 10, 12, "b"), ev(3, 5, 5, "c")})) == "b10-12 a12-20 ");
+        CHECK(ActivityTracker::without_overlaps({}).empty());
+
+        // The recorder no longer makes them: of windows used within one second only the last keeps it
+        ActivityTracker live;
+        const auto see = [&](int64_t at, const char* app) { return live.on_sample({at, "2026-12-01", app, "t", "", "", false}, {}); };
+        CHECK(!see(1000, "a.exe") && !see(1000, "b.exe") && !see(1000, "a.exe") && !see(1000, "c.exe"));
+        const auto c_fin = see(1003, "d.exe");
+        CHECK(c_fin && c_fin->app_exe == "c.exe" && c_fin->start_epoch_s == 1000 && c_fin->end_epoch_s == 1001);
+        live.current_event_mut()->id = 77; // stored in the meantime: returned with no length, to be removed
+        const auto d_fin = see(1003, "e.exe");
+        CHECK(d_fin && d_fin->id == 77 && d_fin->end_epoch_s == d_fin->start_epoch_s);
+
+        namespace fs = std::filesystem;
+        const fs::path dir = fs::temp_directory_path() / ("lucent_move_" + std::to_string(std::random_device{}()));
+        struct Cleanup { fs::path p; ~Cleanup() { std::error_code ec; fs::remove_all(p, ec); } } cleanup{dir};
+        fs::create_directories(dir);
+        const std::string path = (dir / "lucent.db").string();
+        const std::string old_tables =
+            "CREATE TABLE IF NOT EXISTS activity_events (id INTEGER PRIMARY KEY AUTOINCREMENT, day_bucket TEXT NOT NULL, start_epoch_s INTEGER NOT NULL, "
+            "end_epoch_s INTEGER NOT NULL, app_exe TEXT NOT NULL, window_title TEXT NOT NULL, domain TEXT NOT NULL DEFAULT '', "
+            "url TEXT NOT NULL DEFAULT '', category TEXT NOT NULL DEFAULT 'Uncategorized', bucket INTEGER NOT NULL DEFAULT 0, is_afk INTEGER NOT NULL DEFAULT 0);"
+            "CREATE TABLE IF NOT EXISTS usage_spans (span_id TEXT PRIMARY KEY, service_id TEXT NOT NULL, device_id TEXT NOT NULL, day_bucket TEXT NOT NULL, "
+            "start_epoch_s INTEGER NOT NULL, end_epoch_s INTEGER NOT NULL, contextual_exempt INTEGER NOT NULL DEFAULT 0);";
+        const auto raw = [&](const std::string& sql) {
+            sqlite3* rdb = nullptr;
+            const bool ok = sqlite3_open(path.c_str(), &rdb) == SQLITE_OK && sqlite3_exec(rdb, sql.c_str(), nullptr, nullptr, nullptr) == SQLITE_OK;
+            sqlite3_close(rdb);
+            return ok;
+        };
+        const int64_t nov = local_epoch_at(local_day_of(1764000000), 12 * 60), dec = nov + 20 * 86400;
+        const std::string nov_day = SqliteStore::compute_day_bucket(nov, 4), dec_day = SqliteStore::compute_day_bucket(dec, 4);
+        CHECK(nov_day.substr(0, 7) != dec_day.substr(0, 7));
+        const auto row = [](const std::string& day, int64_t at, int secs, const std::string& app) {
+            return "INSERT INTO activity_events (day_bucket, start_epoch_s, end_epoch_s, app_exe, window_title) VALUES ('" + day + "', " +
+                   std::to_string(at) + ", " + std::to_string(at + secs) + ", '" + app + "', 'w');";
+        };
+        CHECK(raw(old_tables + row(nov_day, nov, 100, "Code.exe") + row(nov_day, nov + 100, 1, "Code.exe") + row(nov_day, nov + 100, 1, "Code.exe") +
+                  row(dec_day, dec, 60, "KiCad.exe") + row("odd", dec + 60, 40, "KiCad.exe") +
+                  "INSERT INTO usage_spans VALUES ('sp', 'lim', 'windows-pc', '" + dec_day + "', 1000, 1600, 0), ('sq', 'lim', 'windows-pc', '" + dec_day + "', 1500, 1700, 0);"));
+        {
+            // The files cannot be made: everything stays where it was
+            std::ofstream(dir / "activity") << "in the way";
+            SqliteStore st;
+            CHECK(st.open(path, false) && st.list_activity_events({}).empty());
+            st.close();
+            CHECK(raw("SELECT id FROM activity_events; SELECT span_id FROM usage_spans;"));
+            CHECK(fs::remove(dir / "activity"));
+        }
+        for (int pass = 0; pass < 2; ++pass) { // once
+            SqliteStore st;
+            CHECK(st.open(path, false));
+            CHECK(st.activity_summary({}).active_seconds == 201 && st.activity_summary({nov_day}).active_seconds == 101);
+            CHECK(st.list_activity_events({}).size() == 2 && st.compute_used_seconds("lim", dec_day) == 700);
+            st.close();
+            CHECK(!raw("SELECT id FROM activity_events;") && !raw("SELECT span_id FROM usage_spans;"));
+        }
+        // Cut short after November, as by a power cut: it goes on with December and adds nothing twice
+        std::string dev;
+        { SqliteStore st; CHECK(st.open(path, false)); dev = st.device_id(); }
+        CHECK(raw(old_tables + row(nov_day, nov, 500, "Code.exe") + row(dec_day, dec + 500, 50, "KiCad.exe") + "UPDATE device SET activity_import='cut';"));
+        {
+            sqlite3* m = nullptr;
+            CHECK(sqlite3_open((dir / "activity" / (dev + "-" + nov_day.substr(0, 7) + ".db")).string().c_str(), &m) == SQLITE_OK);
+            CHECK(sqlite3_exec(m, "INSERT INTO about VALUES ('import cut', 1);", nullptr, nullptr, nullptr) == SQLITE_OK);
+            sqlite3_close(m);
+            SqliteStore st;
+            CHECK(st.open(path, false));
+            CHECK(st.activity_summary({nov_day}).active_seconds == 101 && st.activity_summary({}).active_seconds == 251);
+        }
     }
 
     // Session restore keeps 5-min mode; stopping a block does not resurrect it on next launch
@@ -1552,12 +2145,54 @@ int main() {
         CHECK(text::json_unescape("\\ud800x") == "\xEF\xBF\xBDx"); // lone surrogate -> U+FFFD
         CHECK(text::json_unescape("\\u12") == "\\u12");          // truncated escape kept verbatim
 
-        // ActivityWatch import keeps non-ASCII titles intact
-        const std::string aw = R"({"events":[{"timestamp":"2026-12-15T10:00:00Z","duration":60,"data":{"app":"code.exe","title":"Caf\u00e9 notes"}}]})";
-        const auto evs = ActivityTracker::import_activitywatch_json(aw, 4, {});
-        CHECK(evs.size() == 1 && evs[0].window_title == "Caf\xC3\xA9 notes");
     }
 
+    // Text fields: cursor, selection and editing anywhere in the text
+    {
+        namespace te = text_edit;
+        std::wstring s = L"docs\\.google\\.com";
+        te::State st;                                   // a field starts with the cursor at its end
+        te::insert(st, s, L"!", 100);
+        CHECK(s == L"docs\\.google\\.com!" && st.caret == s.size());
+        CHECK(te::erase(st, s, /*forward=*/false, /*word=*/false) && s == L"docs\\.google\\.com");
+        te::step(st, s, /*forward=*/false, /*word=*/true, /*extend=*/false);
+        CHECK(st.caret == s.size() - 3);                // before "com"
+        te::step(st, s, false, true, false);
+        te::step(st, s, false, true, false);
+        CHECK(st.caret == 6);                           // before "google"
+        te::step(st, s, true, true, /*extend=*/true);
+        CHECK(te::selected(st, s) == L"google");
+        te::insert(st, s, L"mozilla", 100);
+        CHECK(s == L"docs\\.mozilla\\.com" && st.caret == 13 && !te::has_selection(st));
+        te::move_to(st, s, 0, false);
+        CHECK(!te::erase(st, s, false, false));         // nothing before the start
+        CHECK(te::erase(st, s, /*forward=*/true, true) && s == L"\\.mozilla\\.com");
+        // Left and Right close a selection on the side moved toward
+        st = {5, 2};
+        te::step(st, s, false, false, false);
+        CHECK(st.caret == 2 && st.anchor == 2);
+        st = {2, 5};
+        te::step(st, s, true, false, false);
+        CHECK(st.caret == 5 && st.anchor == 5);
+        const auto w = te::word_at(s, 4);
+        CHECK(s.substr(w.first, w.second - w.first) == L"mozilla");
+        // The limit counts what stays; pasted line breaks are dropped
+        std::wstring n = L"12";
+        te::State ns{0, n.size()};
+        te::insert(ns, n, L"3\n45", 3);
+        CHECK(n == L"345");
+        // Text replaced underneath: positions past the end mean the end
+        te::State far_{40, 40};
+        std::wstring shorter = L"ab";
+        CHECK(te::erase(far_, shorter, false, false) && shorter == L"a");
+        // Never inside a surrogate pair
+        std::wstring emoji = std::wstring{L'a', static_cast<wchar_t>(0xD83D), static_cast<wchar_t>(0xDE00), L'z'};
+        te::State es{4, 4};
+        te::step(es, emoji, false, false, false);
+        te::step(es, emoji, false, false, false);
+        CHECK(es.caret == 1);
+        CHECK(te::erase(es, emoji, true, false) && emoji == L"az");
+    }
     // One privacy list for activity, browser and keystroke telemetry
     CHECK(ActivityTracker::is_sensitive_window("firefox.exe", "Mozilla Firefox Private Browsing"));
     CHECK(ActivityTracker::is_sensitive_window("Dashlane.exe", "Vault"));

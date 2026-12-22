@@ -294,7 +294,7 @@ void AppWindow::cal_clear_selection() {
 void AppWindow::cal_close_popovers() {
     if (focused_field_ == TextFieldId::QuickTitle) {
         focused_field_ = TextFieldId::None;
-        field_all_selected_ = false;
+        caret_to_end();
     }
     cal_qa_.open = false;
     cal_scope_ = CalScope{};
@@ -1676,7 +1676,7 @@ bool AppWindow::cal_mouse_down(float x, float y) {
         if (pt_in_rect(x, y, b.rect)) return false;
     }
     focused_field_ = TextFieldId::None;
-    field_all_selected_ = false;
+    caret_to_end();
 
     const float m = cal_minute_at(y);
     for (auto it = cal_event_hits_.rbegin(); it != cal_event_hits_.rend(); ++it) {
@@ -1758,7 +1758,7 @@ void AppWindow::cal_mouse_up(float x, float y) {
         cal_qa_ = CalQuickAdd{true, cal_first_ + d.day_idx, s, e, 0, {}};
         in_quick_title_.clear();
         focused_field_ = TextFieldId::QuickTitle;
-        field_all_selected_ = false;
+        caret_to_end();
         request_redraw();
         return;
     }

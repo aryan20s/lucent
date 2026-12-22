@@ -584,7 +584,7 @@ std::optional<ShelfItem> SchedulerEngine::pick_free_time_suggestion(
 
     for (const auto& s : items) {
         if (s.completed) continue;
-        const bool is_fun_or_hobby = (s.kind == ShelfKind::ToWatch || s.kind == ShelfKind::ToPlay || s.kind == ShelfKind::Hobby);
+        const bool is_fun_or_hobby = s.bucket != LifeBucket::Work;
         const bool fits_time = (max_minutes <= 0) || (s.est_minutes <= max_minutes);
         if (prefer_fun == is_fun_or_hobby && fits_time) {
             preferred.push_back(s);

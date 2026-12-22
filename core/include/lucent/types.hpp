@@ -21,13 +21,6 @@ enum class LifeBucket : int {
     Rest = 3
 };
 
-enum class ShelfKind : int {
-    Pending = 0,
-    ToWatch = 1,
-    ToPlay = 2,
-    Hobby = 3
-};
-
 enum class TriggerType : int {
     Clock = 0,
     PcUnlock = 1,
@@ -194,9 +187,21 @@ struct HabitTrigger {
     int64_t last_fired_epoch_s = 0;
 };
 
+// One of the user's own lists in Personal Shelves. A new database has Pending, To-Watch, To-Play and
+// Hobbies (ids 0 to 3), which can be renamed and deleted like any other.
+struct Shelf {
+    int id = -1; // below 0: not saved yet
+    std::string name;
+    LifeBucket bucket = LifeBucket::Fun; // what time spent on its items counts as
+    int position = -1; // order of the lists; below 0 puts a new one last
+};
+// To-Watch: its items count episodes unless told otherwise.
+inline constexpr int kWatchShelf = 1;
+
 struct ShelfItem {
     std::string id;
-    ShelfKind kind = ShelfKind::Pending;
+    int shelf = 0;                         // Shelf::id
+    LifeBucket bucket = LifeBucket::Work;  // its shelf's, filled in when read
     std::string title;
     int est_minutes = 25;
     std::string energy_level = "Med"; // Low | Med | High
@@ -204,18 +209,6 @@ struct ShelfItem {
     std::string launch_target;
     std::string tiny_action;
     bool completed = false;
-};
-
-struct ServiceGroup {
-    std::string id;
-    std::string name;
-    int daily_limit_sec = 900;
-    int sitting_limit_sec = 300;
-    int cooldown_sec = 1800;
-    int reset_hour_local = 4;
-    bool exempt_when_on_task = false;
-    int checkin_every_sec = 0; // pause for a check-in every N seconds of use; 0 = off
-    MatchRules rules;          // what counts toward it
 };
 
 struct UsageSpan {
@@ -275,7 +268,7 @@ struct AppSettings {
     PadConfig default_pad{};
 };
 
-// Phase 4: Native ActivityWatch Replacement data types
+// Activity tracking data types
 struct ActivityEvent {
     int64_t id = 0; // 0 => insert new row; >0 => update existing coalesced row in-place
     std::string day_bucket;
@@ -295,7 +288,13 @@ struct CategoryRule {
     MatchRules rules;
     std::string category = "Work";
     LifeBucket bucket = LifeBucket::Work;
-    int priority = 100;
+    static constexpr int kNewest = -2147483647 - 1;
+    int priority = kNewest; // lower wins. kNewest: a new rule goes before every other, a stored one keeps its place
+    std::string name;       // never empty once stored (see categories::default_name)
+    int daily_limit_sec = -1;   // time a day before it is blocked; 0 blocks always, below 0 is no limit
+    int checkin_every_sec = 0;  // with a limit: pause for a check-in every N seconds of use; 0 = off
+
+    bool has_limit() const noexcept { return daily_limit_sec >= 0; }
 };
 
 struct ActivityItemTotal {
@@ -502,16 +501,6 @@ inline const char* bucket_label(LifeBucket b) noexcept {
     case LifeBucket::Rest:  return "Rest";
     }
     return "Work";
-}
-
-inline const char* shelf_kind_label(ShelfKind k) noexcept {
-    switch (k) {
-    case ShelfKind::Pending: return "Pending";
-    case ShelfKind::ToWatch: return "To-Watch";
-    case ShelfKind::ToPlay:  return "To-Play";
-    case ShelfKind::Hobby:   return "Hobbies";
-    }
-    return "Pending";
 }
 
 inline const char* trigger_type_label(TriggerType t) noexcept {

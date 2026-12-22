@@ -21,17 +21,6 @@ bool is_set(std::string_view field) noexcept {
     return std::any_of(field.begin(), field.end(), [](char c) { return !std::isspace(static_cast<unsigned char>(c)); });
 }
 
-int rank(MatchKind k) noexcept {
-    switch (k) {
-    case MatchKind::Exe:
-    case MatchKind::Package: return 3;
-    case MatchKind::Url:     return 2;
-    case MatchKind::Title:   return 1;
-    case MatchKind::None:    break;
-    }
-    return 0;
-}
-
 const char* field_label(MatchKind k) noexcept {
     switch (k) {
     case MatchKind::Exe:     return "Windows apps";
@@ -275,6 +264,165 @@ void sort_and_cap(std::vector<MatchPreviewRow>& rows, size_t max_rows) {
     if (rows.size() > max_rows) rows.resize(max_rows);
 }
 
+// ---- Patterns in plain words --------------------------------------------------------------------
+
+constexpr const char* kOpenQuote = "\xE2\x80\x9C";
+constexpr const char* kCloseQuote = "\xE2\x80\x9D";
+constexpr const char* kEllipsis = "\xE2\x80\xA6";
+
+std::string quoted(std::string_view s) { return kOpenQuote + std::string(s) + kCloseQuote; }
+
+// The texts a simple pattern stands for. It reads literals, escapes, alternatives and optional
+// subdomain groups; anything that repeats or picks from a range has no plain form.
+class PlainReader {
+public:
+    static constexpr char kStart = '\x01', kEnd = '\x02';
+    static constexpr size_t kMaxTexts = 64;
+
+    explicit PlainReader(std::string_view p) : p_(p) {}
+
+    std::optional<std::vector<std::string>> read() {
+        auto out = alternatives();
+        if (!ok_ || i_ != p_.size() || out.empty()) return std::nullopt;
+        return out;
+    }
+
+private:
+    std::vector<std::string> alternatives() {
+        std::vector<std::string> out = sequence();
+        while (ok_ && i_ < p_.size() && p_[i_] == '|') {
+            ++i_;
+            for (auto& s : sequence()) out.push_back(std::move(s));
+        }
+        if (out.size() > kMaxTexts) ok_ = false;
+        return out;
+    }
+
+    std::vector<std::string> sequence() {
+        std::vector<std::string> out{std::string()};
+        while (ok_ && i_ < p_.size() && p_[i_] != '|' && p_[i_] != ')') {
+            bool group = false;
+            std::vector<std::string> part = item(group);
+            if (!ok_) break;
+            if (i_ < p_.size() && std::strchr("*+{?", p_[i_])) {
+                // "(www\.)?" is an optional subdomain: the name reads the same without it
+                const bool subdomain = group && p_[i_] == '?' &&
+                    std::all_of(part.begin(), part.end(), [](const std::string& s) { return !s.empty() && s.back() == '.'; });
+                if (!subdomain) { ok_ = false; break; }
+                ++i_;
+                continue;
+            }
+            std::vector<std::string> next;
+            if (out.size() * part.size() > kMaxTexts) { ok_ = false; break; }
+            for (const auto& a : out) for (const auto& b : part) next.push_back(a + b);
+            out = std::move(next);
+        }
+        return out;
+    }
+
+    std::vector<std::string> item(bool& group) {
+        const char c = p_[i_++];
+        if (c == '^') return {std::string(1, kStart)};
+        if (c == '$') return {std::string(1, kEnd)};
+        if (c == '(') {
+            group = true;
+            if (p_.substr(i_, 2) == "?:") i_ += 2;
+            else if (i_ < p_.size() && p_[i_] == '?') { ok_ = false; return {}; }
+            auto out = alternatives();
+            if (i_ >= p_.size() || p_[i_] != ')') { ok_ = false; return {}; }
+            ++i_;
+            return out;
+        }
+        if (c == '[') {
+            // "[Ss]team": one letter in either case
+            if (i_ + 2 < p_.size() && p_[i_ + 2] == ']' &&
+                std::isalpha(static_cast<unsigned char>(p_[i_])) && p_[i_] != p_[i_ + 1] &&
+                std::tolower(static_cast<unsigned char>(p_[i_])) == std::tolower(static_cast<unsigned char>(p_[i_ + 1]))) {
+                const char lower = static_cast<char>(std::tolower(static_cast<unsigned char>(p_[i_])));
+                i_ += 3;
+                return {std::string(1, lower)};
+            }
+            ok_ = false;
+            return {};
+        }
+        if (c == '\\') {
+            if (i_ >= p_.size()) { ok_ = false; return {}; }
+            const char e = p_[i_++];
+            if (e == 'b') return {std::string()};
+            if (std::isalnum(static_cast<unsigned char>(e))) { ok_ = false; return {}; }
+            return {std::string(1, e)};
+        }
+        if (std::strchr("*+?{}]", c)) { ok_ = false; return {}; }
+        return {std::string(1, c)}; // a bare "." is read as the dot it nearly always stands for
+    }
+
+    std::string_view p_;
+    size_t i_ = 0;
+    bool ok_ = true;
+};
+
+void replace_all(std::string& s, std::string_view from, std::string_view to) {
+    for (size_t at = 0; (at = s.find(from, at)) != std::string::npos; at += to.size()) s.replace(at, from.size(), to);
+}
+
+std::vector<std::string> plain_pattern(MatchKind kind, const std::string& pattern) {
+    const std::string raw = text::trim_ascii(pattern);
+    if (raw.empty()) return {};
+    std::string p = raw;
+    if (kind == MatchKind::Url) {
+        // The parts every site pattern shares: the scheme, any subdomain, and where the host ends
+        replace_all(p, "([^/?#]*\\.)?", "");
+        for (const char* scheme : {"^https?://", "^https://", "^http://", "^http(s)?://"}) {
+            replace_all(p, std::string(scheme) + "[^/?#]*", "");
+            replace_all(p, scheme, "^");
+        }
+        for (const char* end : {"([/:?#]|$)", "([/?#]|$)", "(/|$)", "(/|\\?|$)"}) replace_all(p, end, "$");
+    }
+    std::vector<std::string> out;
+    if (const auto texts = PlainReader(p).read()) {
+        for (std::string t : *texts) {
+            const bool start = !t.empty() && t.front() == PlainReader::kStart;
+            const bool end = !t.empty() && t.back() == PlainReader::kEnd;
+            t.erase(std::remove_if(t.begin(), t.end(), [](char c) { return c == PlainReader::kStart || c == PlainReader::kEnd; }), t.end());
+            if (kind == MatchKind::Url) {
+                if (start && t.rfind("www.", 0) == 0) t.erase(0, 4);
+                while (start && !t.empty() && t.back() == '/') t.pop_back();
+                if (!t.empty() && !(start && t.find('.') != std::string::npos)) t = "URL " + quoted(t);
+            } else if (kind == MatchKind::Package) {
+                if (!t.empty()) t = (start ? "" : kEllipsis) + t + (end ? "" : kEllipsis);
+            } else if (!t.empty()) {
+                t = "window title " + quoted(t);
+            }
+            if (t.empty()) { out.clear(); break; }
+            push_unique(out, std::move(t));
+        }
+    }
+    if (out.empty()) {
+        out.push_back((kind == MatchKind::Url ? "URL " : kind == MatchKind::Package ? "package " : "window title ") + raw);
+    }
+    return out;
+}
+
+std::vector<std::string> plain_fields(const std::string& exe, const std::string& title, const std::string& url, const std::string& package) {
+    std::vector<std::string> out = plain_pattern(MatchKind::Url, url);
+    for (const auto& e : rule_match::exe_names(exe)) push_unique(out, e);
+    for (auto& s : plain_pattern(MatchKind::Package, package)) push_unique(out, std::move(s));
+    for (auto& s : plain_pattern(MatchKind::Title, title)) push_unique(out, std::move(s));
+    return out;
+}
+
+std::string join_plain(const std::vector<std::string>& v) {
+    std::string out;
+    for (const auto& s : v) out += (out.empty() ? "" : ", ") + s;
+    return out;
+}
+
+// A line that starts with one of our own words starts with a capital; an app's name keeps its case.
+std::string line_start(std::string s) {
+    if (s.rfind("window title ", 0) == 0 || s.rfind("package ", 0) == 0) s[0] = static_cast<char>(s[0] - 'a' + 'A');
+    return s;
+}
+
 } // namespace
 
 std::string_view match_kind_key(MatchKind kind) noexcept {
@@ -425,6 +573,17 @@ std::string site_pattern(const std::string& domain) {
     return page_regex(text::to_lower_ascii(domain));
 }
 
+std::string sites_pattern(const std::vector<std::string>& sites) {
+    if (sites.empty()) return {};
+    if (sites.size() == 1) return page_regex(text::to_lower_ascii(sites[0]));
+    std::string alts;
+    for (const std::string& site : sites) {
+        const std::string lo = text::to_lower_ascii(site);
+        alts += (alts.empty() ? "" : "|") + regex_escape(lo) + (lo.find('/') == std::string::npos ? "([/:?#]|$)" : "");
+    }
+    return "^https?://([^/?#]*\\.)?(" + alts + ")";
+}
+
 MatchRules rules_for_activity(const std::string& label, bool is_site) {
     MatchRules r;
     if (is_site) r.url = site_pattern(label);
@@ -447,17 +606,14 @@ GuardTarget activity_target(const std::string& app, const std::string& title, co
     return t;
 }
 
-std::optional<MatchedService> find(const std::vector<ServiceGroup>& services, const GuardTarget& t) {
-    std::optional<MatchedService> best;
-    for (const auto& svc : services) {
-        RuleMatch m = match(svc.rules, t);
+std::optional<MatchedService> find(const std::vector<CategoryRule>& rules, const GuardTarget& t) {
+    for (const auto& r : rules) {
+        RuleMatch m = match(r.rules, t);
         if (!m) continue;
-        if (!best || rank(m.kind) > rank(best->match.kind)) {
-            best = MatchedService{svc, std::move(m)};
-            if (rank(best->match.kind) == 3) break; // nothing outranks an app match
-        }
+        if (!r.has_limit()) return std::nullopt;
+        return MatchedService{r, std::move(m)};
     }
-    return best;
+    return std::nullopt;
 }
 
 std::vector<WindowTime> window_times(const std::vector<ActivityEvent>& events) {
@@ -590,14 +746,20 @@ MatchRules from_category_pattern(const std::string& pattern, const std::string& 
 }
 
 std::string describe(MatchKind kind, std::string_view app, std::string_view text) {
-    static constexpr const char* kOpen = "\xE2\x80\x9C";
-    static constexpr const char* kClose = "\xE2\x80\x9D";
     switch (kind) {
     case MatchKind::Exe:     return std::string(text.empty() ? app : text);
     case MatchKind::Package: return std::string(app.empty() ? text : app);
-    case MatchKind::Url:     return "URL " + std::string(kOpen) + std::string(text) + kClose;
+    case MatchKind::Url: {
+        // The part of the address the pattern found: "https://www.youtube.com/shorts" reads "youtube.com/shorts"
+        const size_t scheme = text.find("://");
+        if (scheme == std::string_view::npos) return "URL " + quoted(text);
+        std::string_view site = text.substr(scheme + 3);
+        if (site.rfind("www.", 0) == 0) site.remove_prefix(4);
+        while (!site.empty() && std::strchr("/:?#", site.back())) site.remove_suffix(1);
+        return site.find('.') == std::string_view::npos ? "URL " + quoted(text) : std::string(site);
+    }
     case MatchKind::Title: {
-        std::string s = "Window title " + std::string(kOpen) + std::string(text) + kClose;
+        std::string s = "Window title " + quoted(text);
         if (!app.empty()) s += " in " + std::string(app);
         return s;
     }
@@ -606,61 +768,25 @@ std::string describe(MatchKind kind, std::string_view app, std::string_view text
     return "Earlier rules";
 }
 
-std::string rules_summary(const MatchRules& r) {
-    std::string out;
-    const auto add = [&](const char* before, const std::string& s) { out += (out.empty() ? "" : ",  ") + std::string(before) + s; };
-    const MatchRules t = tidy(r);
-    if (!t.exe.empty()) add("", t.exe);
-    if (!t.title.empty()) add("title ", t.title);
-    if (!t.url.empty()) add("URL ", t.url);
-    if (!t.package.empty()) add("package ", t.package);
-    if (!t.not_exe.empty()) add("except ", t.not_exe);
-    if (!t.not_title.empty()) add("except title ", t.not_title);
-    if (!t.not_url.empty()) add("except URL ", t.not_url);
-    if (!t.not_package.empty()) add("except package ", t.not_package);
-    // It starts a line; a leading exe name keeps its case
-    if (t.exe.empty() && !out.empty()) out[0] = static_cast<char>(std::toupper(static_cast<unsigned char>(out[0])));
-    return out;
+std::vector<std::string> plain_matches(const MatchRules& r) {
+    return plain_fields(r.exe, r.title, r.url, r.package);
 }
 
 std::string matches_summary(const MatchRules& r) {
-    return rules_summary(MatchRules{r.exe, r.title, r.url, r.package, {}, {}, {}, {}});
+    return line_start(join_plain(plain_matches(r)));
 }
 
 std::string exclusions_summary(const MatchRules& r) {
-    return rules_summary(MatchRules{{}, {}, {}, {}, r.not_exe, r.not_title, r.not_url, r.not_package});
+    const std::string s = join_plain(plain_fields(r.not_exe, r.not_title, r.not_url, r.not_package));
+    return s.empty() ? s : "Except " + s;
 }
 
-std::unordered_map<std::string, std::vector<MatchPreviewRow>> counted(const std::vector<UsageSpan>& spans) {
-    std::unordered_map<std::string, std::vector<MatchPreviewRow>> out;
-    for (const auto& sp : spans) {
-        if (sp.contextual_exempt || sp.end_epoch_s <= sp.start_epoch_s) continue;
-        auto& rows = out[sp.service_id];
-        const MatchKind kind = match_kind_from_key(sp.match_kind);
-        auto it = std::find_if(rows.begin(), rows.end(), [&](const MatchPreviewRow& r) {
-            return r.kind == kind && r.app == sp.match_app && r.text == sp.match_text;
-        });
-        if (it == rows.end()) it = rows.insert(rows.end(), MatchPreviewRow{kind, sp.match_app, sp.match_text, 0});
-        it->seconds += sp.end_epoch_s - sp.start_epoch_s;
-    }
-    for (auto& [id, rows] : out) {
-        std::stable_sort(rows.begin(), rows.end(),
-                         [](const MatchPreviewRow& a, const MatchPreviewRow& b) { return a.seconds > b.seconds; });
-    }
-    return out;
-}
-
-std::string row_subtitle(const ServiceGroup& g, const std::vector<MatchPreviewRow>* counted_rows, size_t max_items,
-                         std::string (*duration)(int64_t seconds)) {
-    if (!counted_rows || counted_rows->empty()) return rules_summary(g.rules);
-    std::string sub = "Today: ";
-    const size_t n = std::min(max_items, counted_rows->size());
-    for (size_t k = 0; k < n; ++k) {
-        const MatchPreviewRow& c = (*counted_rows)[k];
-        sub += (k ? ", " : "") + describe(c.kind, c.app, c.text) + " (" + duration(c.seconds) + ")";
-    }
-    if (counted_rows->size() > n) sub += ", " + std::to_string(counted_rows->size() - n) + " more";
-    return sub;
+std::string rules_summary(const MatchRules& r) {
+    const std::string m = matches_summary(r);
+    std::string x = exclusions_summary(r);
+    if (m.empty() || x.empty()) return m + x;
+    x[0] = 'e';
+    return m + ", " + x;
 }
 
 } // namespace rule_match

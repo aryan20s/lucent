@@ -6,6 +6,7 @@ import android.content.res.ColorStateList
 import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Paint
+import android.graphics.Path
 import android.graphics.RectF
 import android.graphics.Typeface
 import android.graphics.drawable.ColorDrawable
@@ -22,6 +23,7 @@ import android.view.WindowManager
 import android.view.inputmethod.EditorInfo
 import android.widget.EditText
 import android.widget.FrameLayout
+import android.widget.HorizontalScrollView
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.Switch
@@ -29,6 +31,7 @@ import android.widget.TextView
 import com.lucent.app.R
 import kotlin.math.ceil
 import kotlin.math.min
+import kotlin.math.round
 
 /** Layout rhythm shared by every screen, the Android counterpart of the desktop theme constants. */
 object Dims {
@@ -340,6 +343,17 @@ object Ui {
         return if (h in 0..23 && mi in 0..59) h * 60 + mi else -1
     }
 
+    /** Options that fill the row, or scroll sideways when they need more; the chosen one is in view. */
+    fun scrolling(seg: Segmented): HorizontalScrollView = HorizontalScrollView(seg.context).apply {
+        isFillViewport = true
+        isHorizontalScrollBarEnabled = false
+        addView(seg)
+        post {
+            val on = seg.getChildAt(seg.selected) ?: return@post
+            scrollTo(maxOf(0, on.left - (width - on.width) / 2), 0)
+        }
+    }
+
     fun count(n: Int, one: String, many: String) = "$n ${if (n == 1) one else many}"
 }
 
@@ -350,7 +364,7 @@ object Ui {
 class LabeledField(
     ctx: Context, label: String?, hint: String, value: String = "",
     inputType: Int = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_CAP_SENTENCES,
-    multiline: Boolean = false, trailing: View? = null
+    multiline: Boolean = false, trailing: View? = null, wraps: Boolean = false
 ) {
     val view: LinearLayout = Ui.vbox(ctx).apply { layoutParams = Ui.lp().apply { bottomMargin = ctx.px(12) } }
     val edit: EditText = EditText(ctx).apply {
@@ -367,6 +381,11 @@ class LabeledField(
             maxLines = 1
             isSingleLine = true
             imeOptions = EditorInfo.IME_ACTION_NEXT
+            if (wraps) {
+                // Still one line of text, shown on as many as it needs
+                setHorizontallyScrolling(false)
+                maxLines = Int.MAX_VALUE
+            }
         }
     }
     private val message: TextView = Ui.text(ctx, "", TextType.Small, R.color.accent_pink).apply {
@@ -450,10 +469,20 @@ class Segmented(
     }
 }
 
-/** A horizontal meter: filled fraction with an optional target tick. */
-class MeterView(ctx: Context, private var fraction: Float, private var color: Int, private val targetFrac: Float = -1f) : View(ctx) {
+/** A horizontal meter: filled fraction with an optional target tick, or segmented by check-in interval. */
+class MeterView(
+    ctx: Context,
+    private var fraction: Float,
+    private var color: Int,
+    private val targetFrac: Float = -1f,
+    private val usedSec: Long = 0L,
+    private val limitSec: Long = 0L,
+    private val stepSec: Int = 0
+) : View(ctx) {
     private val paint = Paint(Paint.ANTI_ALIAS_FLAG)
     private val r = RectF()
+    private val fillRect = RectF()
+    private val clipPath = Path()
 
     init {
         minimumHeight = ctx.px(8)
@@ -469,21 +498,75 @@ class MeterView(ctx: Context, private var fraction: Float, private var color: In
         setMeasuredDimension(MeasureSpec.getSize(widthMeasureSpec), context.px(8))
     }
 
-    override fun onDraw(canvas: Canvas) {
-        val h = height.toFloat()
-        val rad = h / 2f
+    private fun drawSegment(canvas: Canvas, x0: Float, x1: Float, h: Float, fillFrac: Float) {
+        val segW = x1 - x0
+        if (segW <= 0.5f) return
+        val rad = min(h / 2f, segW / 2f)
         paint.color = 0x1FFFFFFF
-        r.set(0f, 0f, width.toFloat(), h)
+        r.set(x0, 0f, x1, h)
         canvas.drawRoundRect(r, rad, rad, paint)
-        val f = fraction.coerceIn(0f, 1f)
-        if (f > 0f) {
-            paint.color = color
-            r.set(0f, 0f, maxOf(h, width * f), h)
+        val f = fillFrac.coerceIn(0f, 1f)
+        if (f <= 0f) return
+        paint.color = color
+        if (f >= 0.999f) {
             canvas.drawRoundRect(r, rad, rad, paint)
+            return
         }
+        val fw = segW * f
+        if (fw >= 2f * rad) {
+            fillRect.set(x0, 0f, x0 + fw, h)
+            canvas.drawRoundRect(fillRect, rad, rad, paint)
+        } else if (fw > 0.25f) {
+            canvas.save()
+            clipPath.reset()
+            clipPath.addRoundRect(r, rad, rad, Path.Direction.CW)
+            canvas.clipPath(clipPath)
+            fillRect.set(x0, 0f, x0 + maxOf(fw, 1.5f), h)
+            canvas.drawRoundRect(fillRect, rad, rad, paint)
+            canvas.restore()
+        }
+    }
+
+    override fun onDraw(canvas: Canvas) {
+        val w = width.toFloat()
+        val h = height.toFloat()
+        if (w <= 0.5f || h <= 0.5f) return
+
+        val segCount = if (limitSec > 0L && stepSec > 0 && stepSec.toLong() < limitSec) {
+            val n = ((limitSec + stepSec - 1L) / stepSec).toInt()
+            if (n in 2..24) n else 1
+        } else {
+            1
+        }
+
+        if (segCount > 1) {
+            val step = stepSec.toLong()
+            var gap = context.pxf(4f)
+            if (w - gap * (segCount - 1) < segCount * context.pxf(6f)) gap = context.pxf(2f)
+            val span = w - gap * (segCount - 1)
+            val rem = limitSec - (segCount - 1).toLong() * step
+            val minSegW = span * minOf(step, rem).toFloat() / limitSec.toFloat()
+            if (span >= segCount * context.pxf(4f) && minSegW >= context.pxf(2.5f)) {
+                val used = usedSec.coerceIn(0L, limitSec)
+                var x = 0f
+                for (i in 0 until segCount) {
+                    val s0 = i.toLong() * step
+                    val s1 = minOf(limitSec, s0 + step)
+                    val rawX1 = if (i + 1 == segCount) w else x + span * (s1 - s0).toFloat() / limitSec.toFloat()
+                    val sx0 = if (i == 0) 0f else round(x)
+                    val sx1 = if (i + 1 == segCount) w else maxOf(sx0 + 1f, round(rawX1))
+                    val fill = ((used - s0).toFloat() / maxOf(1L, s1 - s0).toFloat()).coerceIn(0f, 1f)
+                    drawSegment(canvas, sx0, sx1, h, fill)
+                    x = rawX1 + gap
+                }
+                return
+            }
+        }
+
+        drawSegment(canvas, 0f, w, h, fraction)
         if (targetFrac in 0f..1f) {
             paint.color = 0xCCF6FBFF.toInt()
-            val x = width * targetFrac
+            val x = w * targetFrac
             canvas.drawRect(x - context.pxf(1f), 0f, x + context.pxf(1f), h, paint)
         }
     }

@@ -40,6 +40,21 @@ struct GuardPrompt {
     int meter_step_sec = 0;       // > 0: one segment per step (the check-in interval)
 };
 
+// One segment of a daily-limit progress bar (split by check-in intervals when enabled).
+struct MeterSegment {
+    int64_t start_sec = 0;
+    int64_t end_sec = 0;
+    float width_frac = 1.0f; // share of the bar span, in (0, 1]
+    float fill_frac = 0.0f;  // progress inside this segment, in [0, 1]
+};
+
+// Splits a quota bar into one segment per check-in interval (or a single segment when always
+// blocked, check-ins are off / >= limit, or there would be more than `max_segments` segments).
+std::vector<MeterSegment> compute_meter_segments(int64_t used_sec,
+                                                 int64_t limit_sec,
+                                                 int step_sec,
+                                                 int max_segments = 24);
+
 // Usage check-ins: a service with a daily limit pauses every `checkin_every_sec` of use and asks
 // before going on. Marks fall strictly below the limit, where the Daily Limit block takes over.
 class UsageCheckins {
@@ -49,7 +64,7 @@ public:
 
     // The mark waiting for an answer for `svc`, or 0. The first look at a service on a day (or after
     // its interval changes) starts from the marks already passed, so a restart never replays them.
-    int due(const ServiceGroup& svc, int64_t used_sec, const std::string& day_bucket);
+    int due(const CategoryRule& svc, int64_t used_sec, const std::string& day_bucket);
     void acknowledge(const std::string& service_id, int mark);
 
 private:
@@ -62,14 +77,14 @@ private:
 };
 
 // Pure portable C++20 Phase 5 Guard & Quota Engine:
-//  - Matches live foreground apps and pages to services by their separate rules (rule_match.hpp)
+//  - Matches live foreground apps and pages to the category rules that have a limit (rule_match.hpp)
 //  - Coalesces foreground UsageSpans in RAM (0 SQLite writes/sec; flushed on switch or 60s batch)
 //  - Evaluates honest multi-tier verdicts: System Safe -> Utility Unlock -> Daily Quotas ->
 //    Persistent DecisionCache -> Focused/Lockdown Drift rules -> Optional Async Gemini API
 class GuardEngine {
 public:
-    // The service `target` counts toward (browser titles cleaned first), and which field matched.
-    static std::optional<MatchedService> find_matching_service(const std::vector<ServiceGroup>& services,
+    // The limited rule `target` counts toward, and which field matched.
+    static std::optional<MatchedService> find_matching_service(const std::vector<CategoryRule>& rules,
                                                                const GuardTarget& target);
 
     static bool is_system_safe_app(const std::string& app_exe);
@@ -96,15 +111,14 @@ public:
     // check failed. Those targets block (in memory only) until a later check succeeds.
     static GuardDecision evaluate(const GuardTarget& target,
                                   const ActiveSession& session,
-                                  const std::vector<ServiceGroup>& services,
-                                  const std::unordered_map<std::string, int64_t>& used_sec_by_service,
-                                  const std::vector<CategoryRule>& user_rules,
+                                  const std::vector<CategoryRule>& rules,
+                                  const std::unordered_map<std::string, int64_t>& used_sec_by_rule,
                                   const DecisionCache& cache,
                                   bool utility_unlocked,
                                   const std::unordered_set<std::string>* offline_blocked = nullptr);
 
     // Card text for a usage check-in at `used_sec`.
-    static GuardPrompt checkin_prompt(const ServiceGroup& svc, int64_t used_sec);
+    static GuardPrompt checkin_prompt(const CategoryRule& svc, int64_t used_sec);
     // Card text for a blocked target. `muted_note` ("Sound is muted.") follows the message when set;
     // `checkin_every_sec` splits a reached limit's meter into the same segments its check-ins used.
     static GuardPrompt block_prompt(const GuardDecision& dec, const std::string& title, const ActiveSession& session,

@@ -27,6 +27,7 @@ import android.view.WindowManager
 import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityWindowInfo
 import android.widget.FrameLayout
+import android.widget.ScrollView
 import com.lucent.app.LucentCore
 import com.lucent.app.MainActivity
 import com.lucent.app.R
@@ -247,13 +248,16 @@ class LucentGuardService : AccessibilityService() {
 
     /**
      * Apps that are never blocked, whatever a limit or block says. Without them a rule that matches
-     * too much could stop calls and alarms, or keep the user from turning the guard off or removing
-     * Lucent.
+     * too much could stop calls, emergency help and alarms, or keep the user from turning the guard
+     * off or removing Lucent. The Wi-Fi sign-in page is how a phone "blocked until Gemini is
+     * reachable" gets back online.
      */
     private fun essentialApps(): Set<String> {
         val out = hashSetOf(
             packageName, "android", "com.android.systemui", "com.android.settings",
             "com.android.phone", "com.android.server.telecom", "com.android.emergency",
+            "com.google.android.apps.safetyhub", "com.sec.android.app.safetyassurance",
+            "com.android.captiveportallogin", "com.google.android.captiveportallogin",
             "com.android.dialer", "com.google.android.dialer", "com.samsung.android.dialer",
             "com.android.incallui", "com.samsung.android.incallui",
             "com.android.cellbroadcastreceiver", "com.google.android.cellbroadcastreceiver",
@@ -343,8 +347,15 @@ class LucentGuardService : AccessibilityService() {
         val limit = p.optLong("limit")
         if (limit > 0) {
             val used = p.optLong("used")
+            val step = p.optInt("step")
             val over = used >= limit
-            card.addView(MeterView(ctx, (used.toFloat() / limit).coerceIn(0f, 1f), col(if (over) R.color.accent_pink else R.color.accent_mint)),
+            val meterColor = col(when {
+                checkin -> R.color.accent_amber
+                over -> R.color.accent_pink
+                else -> R.color.accent_mint
+            })
+            card.addView(MeterView(ctx, (used.toFloat() / limit).coerceIn(0f, 1f), meterColor,
+                usedSec = used, limitSec = limit, stepSec = step),
                 Ui.lp().apply { topMargin = px(14) })
         }
 
@@ -383,9 +394,12 @@ class LucentGuardService : AccessibilityService() {
             btn("Emergency Exit…", Btn.Neutral) { openLucent("exit", null); clearShield() }
         }
         buttons.forEachIndexed { i, b -> card.addView(b, Ui.lp().apply { topMargin = px(if (i == 0) 18 else 8) }) }
-        root.addView(card, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.CENTER).apply {
+        // On a short screen (landscape, large text, under a call banner) the card scrolls to its last button
+        val holder = FrameLayout(ctx)
+        holder.addView(card, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.CENTER).apply {
             leftMargin = px(20); rightMargin = px(20)
         })
+        root.addView(ScrollView(ctx).apply { isFillViewport = true; addView(holder) })
 
         val lp = WindowManager.LayoutParams(
             WindowManager.LayoutParams.MATCH_PARENT, WindowManager.LayoutParams.MATCH_PARENT,

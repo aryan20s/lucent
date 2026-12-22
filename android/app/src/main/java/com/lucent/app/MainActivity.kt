@@ -22,7 +22,6 @@ import com.lucent.app.alarm.Reminders
 import com.lucent.app.ui.Btn
 import com.lucent.app.ui.ButtonSize
 import com.lucent.app.ui.Dialogs
-import com.lucent.app.ui.GuardPage
 import com.lucent.app.ui.Page
 import com.lucent.app.ui.QaSeed
 import com.lucent.app.ui.SchedulePage
@@ -41,10 +40,9 @@ class MainActivity : Activity() {
         const val TAB_TODAY = 0
         const val TAB_SCHEDULE = 1
         const val TAB_SHELVES = 2
-        const val TAB_GUARD = 3
-        const val TAB_STATS = 4
-        const val TAB_SETTINGS = 5
-        private val TAB_NAMES = listOf("Today", "Schedule", "Shelves", "Guard", "Statistics")
+        const val TAB_STATS = 3
+        const val TAB_SETTINGS = 4
+        private val TAB_NAMES = listOf("Today", "Schedule", "Shelves", "Statistics")
 
         /** True while the app is in front; the alarm receiver then leaves Block Complete to it. */
         @Volatile var inFront = false
@@ -177,7 +175,6 @@ class MainActivity : Activity() {
         page = when (idx) {
             TAB_SCHEDULE -> SchedulePage(this)
             TAB_SHELVES -> ShelvesPage(this)
-            TAB_GUARD -> GuardPage(this)
             TAB_STATS -> StatsPage(this)
             TAB_SETTINGS -> SettingsPage(this)
             else -> TodayPage(this)

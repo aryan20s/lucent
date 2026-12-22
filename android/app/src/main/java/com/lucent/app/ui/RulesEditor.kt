@@ -19,12 +19,12 @@ import com.lucent.app.R
 import com.lucent.app.RecentApp
 
 /**
- * The match-rules editor of the limit, block and category dialogs, as on the desktop: one section per
+ * The match-rules editor of the rule and block dialogs, as on the desktop: one section per
  * kind of rule, each with a match field and an "except" field. App fields are typed in like any other;
  * they also suggest recent apps, narrowed by what is being typed.
  */
 class RulesEditor(private val host: MainActivity, initial: MatchRules, private val mode: Mode) {
-    enum class Mode { Limit, Whitelist, Category }
+    enum class Mode { Rule, Whitelist }
 
     private class Kind(val key: String, val label: String, val allowedLabel: String, val menu: String, val hint: String)
 
@@ -47,7 +47,7 @@ class RulesEditor(private val host: MainActivity, initial: MatchRules, private v
     private val recent: List<RecentApp> by lazy { LucentCore.recentApps() }
     private val sections: List<Section>
     private val emptyLabel = label("Allowed apps and sites")
-    private val addRule = Ui.button(host, "Add Rule ▾") {}
+    private val addRule = Ui.button(host, "Add Match ▾") {}
     private val problem = Ui.text(host, "", TextType.Small, R.color.accent_pink)
     private val preview = Ui.vbox(host)
     private var attempted = false
@@ -127,7 +127,7 @@ class RulesEditor(private val host: MainActivity, initial: MatchRules, private v
         }
         val chevron = if (apps.isEmpty()) null
             else Ui.button(host, "▾", Btn.Flat, ButtonSize.Icon) {}.apply { contentDescription = "Recent apps" }
-        val f = LabeledField(host, null, hint, value, INPUT, trailing = chevron)
+        val f = LabeledField(host, null, hint, value, INPUT, trailing = chevron, wraps = true)
         val suggest = chevron?.let { AppSuggestions(f.edit, apps) }?.also { suggestions.add(it) }
         chevron?.setOnClickListener { suggest?.toggle() }
         f.edit.setOnFocusChangeListener { _, focused -> if (!focused) suggest?.close() }
@@ -162,7 +162,7 @@ class RulesEditor(private val host: MainActivity, initial: MatchRules, private v
         emptyLabel.visibility = if (mode == Mode.Whitelist && shown.isEmpty()) View.VISIBLE else View.GONE
 
         val r = rules()
-        val c = LucentCore.checkRules(r, whitelist = mode == Mode.Whitelist, preview = mode == Mode.Limit)
+        val c = LucentCore.checkRules(r, whitelist = mode == Mode.Whitelist, preview = mode == Mode.Rule)
         // An untouched dialog is not told off; a field's problem is told under that field
         // Nor is an app name still being typed, while the list offers to complete it
         val told = c.problem.isNotEmpty() && (attempted || !r.isEmpty) && suggestions.none { it.completing }
@@ -175,7 +175,7 @@ class RulesEditor(private val host: MainActivity, initial: MatchRules, private v
         }
 
         preview.removeAllViews()
-        preview.visibility = if (mode == Mode.Limit && c.problem.isEmpty()) View.VISIBLE else View.GONE
+        preview.visibility = if (mode == Mode.Rule && c.problem.isEmpty()) View.VISIBLE else View.GONE
         if (preview.visibility == View.VISIBLE) {
             part("Last 7 days", c.totalSec, c.rows)
             if (c.excludedSec > 0) part("Excluded", c.excludedSec, c.excludedRows)

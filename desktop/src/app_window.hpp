@@ -5,6 +5,8 @@
 #include "audio_win.hpp"
 #include "guard_overlay_win.hpp"
 #include "lucent/activity.hpp"
+#include "lucent/categories.hpp"
+#include "lucent/text_edit.hpp"
 #include "lucent/decision_cache.hpp"
 #include "lucent/guard_engine.hpp"
 #include "lucent/scheduler.hpp"
@@ -44,8 +46,7 @@ enum class NavPage : int {
     Schedule = 1,
     Shelves = 2,
     Stats = 3,
-    Guard = 4,
-    Settings = 5
+    Settings = 4
 };
 
 enum class ModalKind : int {
@@ -53,14 +54,13 @@ enum class ModalKind : int {
     NewBlock = 1,
     NewHabit = 2,
     NewShelfItem = 3,
-    NewQuota = 4,
+    EditShelf = 4,
     SoftBlockEnd = 5,
     BarrierTriage = 6,
     ShutdownRitual = 7,
     EmergencyExit = 8,
     CalibrateMouse = 9,
     ConfirmClearData = 10,
-    CategoryRules = 11,
     EditCategoryRule = 12,
     ProgressGoals = 13,
     GuardAppeal = 14
@@ -87,12 +87,13 @@ enum class TextFieldId : int {
     ShelfTiny,
     ShelfLaunch,
     ShelfProgress,
-    QuotaName,
-    QuotaMins,
-    GuardTestInput,
+    ShelfName,
+    LimitMins,
     ExitReason,
     MouseCpiInput,
     ActivityFilter,
+    CategorySearch,
+    CatRuleName,
     CatName,
     AppealReason,
     BlockDuration, // composer: custom length in minutes
@@ -171,6 +172,7 @@ private:
     void reload_cache();
     void refresh_service_usage_cache();
     void refresh_activity_summary();
+    void store_current_activity();
     void refresh_progress_summary();
     void reclassify_and_refresh();
     void persist_settings();
@@ -188,15 +190,13 @@ private:
     void open_guard_appeal_modal(const GuardShieldEvent& ev);
     void submit_guard_appeal();
     void dispatch_async_gemini_check(const std::string& ctx, const std::string& dod,
-                                     const GuardTarget& tgt, bool update_tester_ui);
+                                     const GuardTarget& tgt);
     void dispatch_async_hydrogen_exit_reflection(int64_t exit_row_id,
                                                  const std::string& task_title,
                                                  const std::string& justification,
                                                  const std::vector<EmergencyExitRecord>& prior_exits);
     void process_completed_gemini_results();
-    void import_activitywatch_file();
     void set_activity_tracking(bool on); // Settings switch and the empty Activity cards
-    void export_activity_file();
     void save_window_geometry();
     void update_window_title();
     bool animations_enabled() const noexcept;
@@ -208,7 +208,13 @@ private:
     void open_edit_task(const TaskBlock& t);
     void open_edit_habit(const HabitTrigger& h);
     void open_edit_shelf(const ShelfItem& s);
-    void open_edit_quota(const ServiceGroup& g);
+    void open_edit_shelf_list(const Shelf& s);
+    void delete_shelf_list(const Shelf& s);
+    const Shelf* shelf_list(int id) const;
+    int editing_shelf_list() const; // the id being edited, or -1 for a new one
+    // One button per list, sharing the row while their names fit, else flowing onto more rows
+    std::vector<D2D1_RECT_F> shelf_choice_rects(float l, float y, float r, float h);
+    float draw_shelf_choices(float l, float y, float r, float h, int selected, const char* id_prefix, std::function<void(int)> on_select);
     void open_edit_category_rule(const CategoryRule& r);
     // Categorizes one app or site from the activity lists: its own rule if there is one, else a new one.
     void open_quick_categorize(const std::string& label, bool is_site,
@@ -226,7 +232,6 @@ private:
     bool route_footer_key(WPARAM vk);
     void submit_active_modal();
     void perform_undo();
-    void run_guard_rule_tester();
     std::string build_real_coach_digest() const;
 
     void render(bool uncapped_present = false);
@@ -348,10 +353,18 @@ private:
     float measure_text_wrapped(std::wstring_view s, float w, IDWriteTextFormat* fmt);
     float draw_page_shelves(D2D1_RECT_F view, float y);
     float draw_page_stats(D2D1_RECT_F view, float y);
-    float draw_page_guard(D2D1_RECT_F view, float y);
     float draw_page_settings(D2D1_RECT_F view, float y);
     float draw_stats_progress(D2D1_RECT_F view, float y);
     float draw_stats_activity(D2D1_RECT_F view, float y);
+    // The Categories tab (app_window_categories.cpp)
+    float draw_stats_categories(D2D1_RECT_F view, float y);
+    void refresh_category_usage(); // time per rule, from the last 7 days; then the view
+    void refresh_category_view();  // after a search, filter or sort change
+    void refresh_last_window();    // what the last window counts toward
+    void draw_sort_header(D2D1_RECT_F r, std::wstring_view label, categories::Sort key, const char* id, bool trailing);
+    void show_category_rules();    // clears the search and filters
+    void categorize_activity(const categories::Uncategorized& item, int bucket);
+    void delete_category_rule(const CategoryRule& rule);
     float draw_stats_input(D2D1_RECT_F view, float y);
     // Progress statistics, one function per card (each returns the y below it)
     float draw_progress_kpis(D2D1_RECT_F view, float y);
@@ -386,7 +399,7 @@ private:
         bool enabled = true;
     };
     void draw_modal(float w, float h);
-    float modal_height(bool compact, float err_h) const;
+    float modal_height(bool compact, float err_h);
     void draw_dialog_title(const DialogFrame& f, float y, std::wstring_view title, const char* close_id,
                            float h = 28.0f, std::function<void()> on_close = {});
     D2D1_RECT_F dialog_footer_row(const DialogFrame& f) const noexcept;
@@ -417,7 +430,7 @@ private:
     // Inline message that wraps; returns its height.
     float draw_inline_message_wrapped(float x, float y, float w, std::wstring_view msg, int severity);
     void draw_modal_shelf_item(const DialogFrame& f);
-    void draw_modal_quota(const DialogFrame& f);
+    void draw_modal_shelf_list(const DialogFrame& f);
     // Match rules, shared by the limit, block and category dialogs (app_window_rules.cpp)
     struct FormRhythm {
         float label_h, label_step, field_h, choice_h, gap;
@@ -451,23 +464,41 @@ private:
     std::vector<const WindowTime*> app_suggestions();
     void pick_app_suggestion(const std::string& app);
     void rule_text_edited();
+    std::string typed_app_entry();
     bool app_suggestions_key(WPARAM vk);
     bool app_suggestions_press(float x, float y);
     bool app_suggestions_wheel(int delta);
     void draw_app_suggestions(float h);
     // Dialogs whose body scrolls (wheel, Page Up/Down, scrollbar)
     bool modal_scrolls() const noexcept {
-        return modal_ == ModalKind::NewBlock || modal_ == ModalKind::NewHabit || modal_ == ModalKind::CategoryRules ||
-               modal_ == ModalKind::NewQuota || modal_ == ModalKind::EditCategoryRule;
+        return modal_ == ModalKind::NewBlock || modal_ == ModalKind::NewHabit ||
+               modal_ == ModalKind::EditCategoryRule;
     }
+    struct FieldLayout {
+        std::wstring text;
+        float room = 0.0f;
+        Microsoft::WRL::ComPtr<IDWriteTextLayout> layout;
+        float w = 0.0f, h = 0.0f; // the text's own size
+        float x = 0.0f, y = 0.0f; // where it was drawn
+    };
     void field_text_changed(); // after any edit of the focused field
+    text_edit::State& edit_state(); // edit_ for the focused field: its end when focus has just moved there
+    void caret_to_end();
+    void select_all_text();
+    size_t field_position(TextFieldId id, float x, float y) const;
+    bool field_edit_key(WPARAM vk, bool ctrl, bool shift);
+    size_t field_max_length() const;
+    FieldLayout& field_layout(TextFieldId id, const std::wstring& value, float room);
+    float rule_field_height(TextFieldId id, float width, float one_line_h);
+    float rule_field_trail(TextFieldId id) const; // room for the recent-apps chevron
+    std::wstring reset_time_label() const;
+    bool over_text_field(float x, float y) const;
     void draw_modal_soft_block_end(const DialogFrame& f);
     void draw_modal_barrier_triage(const DialogFrame& f);
     void draw_modal_shutdown(const DialogFrame& f);
     void draw_modal_emergency_exit(const DialogFrame& f);
     void draw_modal_calibrate_mouse(const DialogFrame& f);
     void draw_modal_confirm_clear(const DialogFrame& f);
-    void draw_modal_category_rules(const DialogFrame& f);
     void draw_modal_edit_category_rule(const DialogFrame& f);
     void draw_modal_progress_goals(const DialogFrame& f);
     void draw_modal_guard_appeal(const DialogFrame& f);
@@ -678,8 +709,8 @@ private:
     SqliteStore::PersistedTelemetry telemetry_{};
     std::vector<TaskBlock> tasks_;
     std::vector<HabitTrigger> habits_;
-    std::vector<ShelfItem> shelves_;
-    std::vector<ServiceGroup> services_;
+    std::vector<Shelf> shelf_lists_;  // the user's lists, in order
+    std::vector<ShelfItem> shelves_;  // the items on all of them
     std::vector<CategoryRule> category_rules_;
     std::vector<EmergencyExitRecord> exits_;
     std::unordered_map<std::string, int64_t> service_used_sec_;
@@ -706,7 +737,6 @@ private:
         GuardTarget target{};
         std::string task_id;
         std::string norm_key;
-        bool update_tester_ui = false;
     };
     struct PendingExitReflection {
         int64_t exit_row_id = 0;
@@ -725,7 +755,6 @@ private:
     std::deque<PendingAppealResult> ai_appeals_;
     struct PendingGeminiFailure {
         std::string norm_key;
-        bool update_tester_ui = false;
     };
     std::deque<PendingGeminiFailure> ai_failed_;
     std::unordered_map<std::string, int64_t> ai_inflight_;
@@ -770,7 +799,6 @@ private:
     D2D1_RECT_F strict_help_pop_rect_{};
     D2D1_RECT_F strict_help_rect_{};
     bool modal_submit_attempted_ = false;
-    bool return_to_categories_modal_ = false;
 
     int comp_bucket_ = 0;
     int comp_dur_min_ = 25;
@@ -898,15 +926,17 @@ private:
     int today_sugg_idx_ = -1;
     std::optional<ShelfItem> today_sugg_;
 
-    int shelf_tab_ = 0;
-    int comp_shelf_kind_ = 0;
+    int shelf_id_ = 0;          // the list shown
+    int comp_shelf_id_ = 0;     // the list of the item being edited
+    int comp_shelf_bucket_ = 2; // of the list being edited
+    std::wstring in_shelf_name_;
     std::wstring in_shelf_title_;
     std::wstring in_shelf_tiny_;
     std::wstring in_shelf_launch_;
     std::wstring in_shelf_progress_;
     std::string editing_id_; // Empty = creating new item; non-empty = editing existing ID
 
-    int stats_mode_ = 0;  // 0 = Progress, 1 = Activity (ActivityWatch), 2 = Input (Keyboard & Mouse)
+    int stats_mode_ = 0;  // 0 = Progress, 1 = Activity, 2 = Categories, 3 = Input (Keyboard & Mouse)
     int stats_range_ = 0; // 0 = Today, 1 = 7 Days, 2 = 30 Days, 3 = All
     int stats_tab_ = 0;   // Input sub-tab: 0 = Keyboard, 1 = Mouse Move, 2 = Mouse Clicks
     int hovered_key_idx_ = -1;
@@ -928,12 +958,29 @@ private:
     int comp_goal_baseline_min_ = 15;
 
     // Manual Activity Category Rule modal state
+    std::wstring in_cat_rule_name_;
     std::wstring in_cat_name_;
     int comp_cat_bucket_ = 0; // 0 = Work, 1 = Hobby, 2 = Fun, 3 = Mindless Drift
 
-    std::wstring in_quota_name_;
-    std::wstring in_quota_mins_ = L"15";
-    int comp_quota_checkin_min_ = 0; // check in every N minutes; 0 = off
+    // Categories tab: search, filters, and the rows as finished text
+    struct CategoryRowText {
+        std::wstring name, matches, exclusions, category, time;
+    };
+    std::wstring in_category_search_;
+    int category_bucket_ = 0; // 0 = All, 1 = Work, 2 = Hobby, 3 = Fun, 4 = Mindless Drift
+    bool category_limited_ = false; // only rules with a daily limit
+    categories::Sort category_sort_ = categories::Sort::Usage;
+    bool category_descending_ = true;
+    bool category_loose_open_ = false;
+    categories::Usage category_usage_;
+    categories::View category_view_;
+    std::vector<CategoryRowText> category_rows_;
+
+    // The rule dialog's daily limit
+    bool comp_limited_ = false;
+    std::wstring in_limit_mins_ = L"15"; // 0 blocks always
+    int comp_checkin_min_ = 0;           // check in every N minutes; 0 = off
+    bool reveal_limit_ = false;          // a limit was just chosen: scroll its fields into view
     // Match rules of the open dialog: match and except per kind; a kind shows once added
     std::array<std::wstring, 8> in_rules_{};
     uint8_t rule_rows_ = 0;                 // shown kinds: bit 0 exe, 1 title, 2 URL, 3 package
@@ -945,13 +992,10 @@ private:
     RulesProblem rules_problem_{};
     AppSuggest suggest_{};
     bool reveal_focus_ = false;             // scroll the focused field into view on the next frame
-    // The live window's service and why it counts (Guard page), and today's time per reason
-    std::optional<MatchedService> live_match_;
-    std::unordered_map<std::string, std::vector<MatchPreviewRow>> service_counted_;
-    std::unordered_map<std::string, std::wstring> service_subtitle_w_;
-    std::wstring in_guard_test_;
-    std::wstring guard_test_result_;
-    bool guard_test_allowed_ = true;
+    // The last window that was not Lucent, and the rule it falls under (Categories tab)
+    GuardTarget last_target_{};
+    std::wstring last_name_w_;
+    std::wstring last_rule_w_;
 
     int exit_tab_ = 0;
     std::wstring in_exit_reason_;
@@ -962,7 +1006,17 @@ private:
     double cal_measured_cpi_ = 0.0;
 
     TextFieldId focused_field_ = TextFieldId::None;
-    bool field_all_selected_ = false;
+    // The focused field's cursor and selection
+    text_edit::State edit_{};
+    TextFieldId edit_field_ = TextFieldId::None; // the field edit_ belongs to
+    float edit_scroll_x_ = 0.0f;                 // a one-line field scrolls to keep its cursor in view
+    uint64_t caret_ms_ = 0;                      // when the cursor last moved; it blinks from there
+    bool dragging_text_ = false;
+    uint64_t last_click_ms_ = 0;
+    int click_run_ = 0;
+    float last_click_x_ = 0.0f, last_click_y_ = 0.0f;
+    // Text of each field as it was last drawn, for the cursor, the mouse and the wrapped height
+    std::unordered_map<int, FieldLayout> field_layouts_;
     bool clipping_hits_ = false;
     bool modal_clipping_hits_ = false;
     bool tracking_mouse_ = false;

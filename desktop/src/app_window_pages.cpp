@@ -68,7 +68,7 @@ float AppWindow::draw_page_today(D2D1_RECT_F view, float y) {
         std::vector<const ShelfItem*> pref, fall;
         for (const auto& s : shelves_) {
             if (s.completed) continue;
-            const bool is_fun = (s.kind == ShelfKind::ToWatch || s.kind == ShelfKind::ToPlay || s.kind == ShelfKind::Hobby);
+            const bool is_fun = s.bucket != LifeBucket::Work;
             if (settings_.off_duty == is_fun && s.est_minutes <= 60) pref.push_back(&s);
             else fall.push_back(&s);
         }
@@ -278,17 +278,13 @@ float AppWindow::draw_page_today(D2D1_RECT_F view, float y) {
             const float sby = sc.bottom - kCardPadding - kButtonH;
             float sbx = sl;
             draw_button(D2D1::RectF(sbx, sby, sbx + 78.0f, sby + kButtonH), L"Open", "sg_go", 0, [this, item]() {
-                const LifeBucket bkt = (item.kind == ShelfKind::Pending) ? LifeBucket::Work
-                    : (item.kind == ShelfKind::Hobby ? LifeBucket::Hobby : LifeBucket::Fun);
-                sched_.start_ad_hoc(item.title, item.tiny_action, item.launch_target, bkt,
+                sched_.start_ad_hoc(item.title, item.tiny_action, item.launch_target, item.bucket,
                                     Strictness::L1_Gentle, item.est_minutes, settings_.default_pad, false, now_epoch(), "shelf");
                 if (!item.launch_target.empty()) PlatformWin::launch_target(item.launch_target);
                 refresh_sightline();
             }); sbx += 78.0f + kMediumSpacing;
             draw_button(D2D1::RectF(sbx, sby, sbx + 58.0f, sby + kButtonH), L"5 min", "sg_5", 0, [this, item]() {
-                const LifeBucket bkt = (item.kind == ShelfKind::Pending) ? LifeBucket::Work
-                    : (item.kind == ShelfKind::Hobby ? LifeBucket::Hobby : LifeBucket::Fun);
-                sched_.start_ad_hoc(item.title, item.tiny_action, item.launch_target, bkt,
+                sched_.start_ad_hoc(item.title, item.tiny_action, item.launch_target, item.bucket,
                                     Strictness::L1_Gentle, 5, settings_.default_pad, true, now_epoch(), "shelf");
                 if (!item.launch_target.empty()) PlatformWin::launch_target(item.launch_target);
                 refresh_sightline();
@@ -302,25 +298,73 @@ float AppWindow::draw_page_today(D2D1_RECT_F view, float y) {
     return max_y + 8.0f;
 }
 
+std::vector<D2D1_RECT_F> AppWindow::shelf_choice_rects(float l, float y, float r, float h) {
+    constexpr float kGap = 6.0f;
+    const size_t n = shelf_lists_.size();
+    std::vector<float> widths;
+    float widest = 0.0f;
+    for (const Shelf& s : shelf_lists_) {
+        widths.push_back(std::clamp(std::ceil(measure_text_w(to_wide(s.name), fmt_small_center_.Get())) + 28.0f, 64.0f, std::min(240.0f, r - l)));
+        widest = std::max(widest, widths.back());
+    }
+    const float share = n == 0 ? 0.0f : ((r - l) - kGap * static_cast<float>(n - 1)) / static_cast<float>(n);
+    std::vector<D2D1_RECT_F> out;
+    float x = l;
+    for (const float natural : widths) {
+        const float w = widest <= share ? share : natural;
+        if (x > l && x + w > r + 0.5f) { x = l; y += h + kGap; }
+        out.push_back(D2D1::RectF(x, y, x + w, y + h));
+        x += w + kGap;
+    }
+    return out;
+}
+
+float AppWindow::draw_shelf_choices(float l, float y, float r, float h, int selected, const char* id_prefix, std::function<void(int)> on_select) {
+    const auto rects = shelf_choice_rects(l, y, r, h);
+    for (size_t i = 0; i < rects.size(); ++i) {
+        const Shelf& s = shelf_lists_[i];
+        draw_button_dyn(rects[i], to_wide(s.name), id_prefix + std::to_string(s.id), s.id == selected ? 5 : 0, [on_select, id = s.id]() { on_select(id); });
+    }
+    return rects.empty() ? y : rects.back().bottom;
+}
+
 float AppWindow::draw_page_shelves(D2D1_RECT_F view, float y) {
-    draw_text(L"Personal Shelves", D2D1::RectF(view.left, y, view.right - 126.0f, y + kPageHeaderH), fmt_h1_.Get(), kTextPrimary);
-    draw_button(header_button(view.right, y, 114.0f), L"Add Item…", "sh_new", 1, [this]() { open_modal(ModalKind::NewShelfItem); });
+    draw_text(L"Personal Shelves", D2D1::RectF(view.left, y, view.left + 220.0f, y + kPageHeaderH), fmt_h1_.Get(), kTextPrimary);
+    const Shelf* list = shelf_list(shelf_id_);
+    float hx = view.right;
+    const auto header_action = [&](float bw, const wchar_t* label, const char* id, int style, std::function<void()> fn) {
+        draw_button(header_button(hx, y, bw), label, id, style, std::move(fn));
+        hx -= bw + kMediumSpacing;
+    };
+    if (list) header_action(100.0f, L"Add Item…", "sh_new", 1, [this]() { open_modal(ModalKind::NewShelfItem); });
+    // A narrow window has no room beside the title: the list actions get their own row
+    const float title_w = measure_text_w(L"Personal Shelves", fmt_h1_.Get()) + kLargeSpacing;
+    if (list && view.left + title_w > hx - 104.0f - 100.0f - kMediumSpacing) {
+        y = below_page_header(y);
+        hx = view.left + 100.0f + 104.0f + kMediumSpacing;
+    }
+    header_action(104.0f, L"Add Shelf…", "sh_nl", list ? 0 : 1, [this]() { open_modal(ModalKind::EditShelf); });
+    if (list) header_action(100.0f, L"Edit Shelf…", "sh_el", 0, [this, s = *list]() { open_edit_shelf_list(s); });
     y = below_page_header(y);
 
-    const wchar_t* tabs[4] = {L"Pending", L"To-Watch", L"To-Play", L"Hobbies"};
-    draw_segmented(D2D1::RectF(view.left, y, view.right, y + kButtonH), {tabs[0], tabs[1], tabs[2], tabs[3]},
-                   shelf_tab_, "sht_", [this](int i) { shelf_tab_ = i; }, kMediumSpacing);
-    y += kButtonH + kSectionSpacing;
+    if (!list) {
+        const D2D1_RECT_F none = D2D1::RectF(view.left, y, view.right, y + 148.0f);
+        draw_glass_card(none);
+        draw_placeholder_message(none, L"No shelves", L"Shelves hold things to do, watch, or play in free time.",
+                                 L"Add Shelf…", "sh_emp_list", [this]() { open_modal(ModalKind::EditShelf); });
+        return none.bottom + 8.0f;
+    }
+    y = draw_shelf_choices(view.left, y, view.right, kButtonH, shelf_id_, "sht_", [this](int id) { shelf_id_ = id; }) + kSectionSpacing;
 
     std::vector<ShelfItem> filtered;
-    for (const auto& it : shelves_) if (static_cast<int>(it.kind) == shelf_tab_) filtered.push_back(it);
+    for (const auto& it : shelves_) if (it.shelf == list->id) filtered.push_back(it);
 
     if (filtered.empty()) {
         D2D1_RECT_F empty = D2D1::RectF(view.left, y, view.right, y + 148.0f);
         draw_glass_card(empty);
         draw_placeholder_message(
             empty,
-            std::wstring(L"No items in ") + tabs[shelf_tab_],
+            L"No items in " + to_wide(list->name),
             L"Save items here for free-time suggestions.",
             L"Add Item…", "sh_emp_add", [this]() { open_modal(ModalKind::NewShelfItem); });
         return empty.bottom + 8.0f;
@@ -329,7 +373,7 @@ float AppWindow::draw_page_shelves(D2D1_RECT_F view, float y) {
     for (const auto& it : filtered) {
         D2D1_RECT_F card = D2D1::RectF(view.left, y, view.right, y + 66.0f);
         draw_glass_card(card);
-        const bool has_prog = (it.kind == ShelfKind::ToWatch || !it.progress_cursor.empty());
+        const bool has_prog = (it.shelf == kWatchShelf || !it.progress_cursor.empty());
 
         // Trailing controls, right to left: [×][Edit][Open][5 min][+1]
         const D2D1_RECT_F del_r = centered_in_row(card, card.right - kCardPadding, kRowButtonH, kRowButtonH);
@@ -368,9 +412,7 @@ float AppWindow::draw_page_shelves(D2D1_RECT_F view, float y) {
             else if (!PlatformWin::launch_target(it.launch_target)) show_toast(L"Could not open target. Check the path or address.");
         });
         draw_button_dyn(five_r, L"5 min", "s5_" + it.id, 0, [this, it]() {
-            const LifeBucket bkt = (it.kind == ShelfKind::Pending) ? LifeBucket::Work
-                : (it.kind == ShelfKind::Hobby ? LifeBucket::Hobby : LifeBucket::Fun);
-            sched_.start_ad_hoc(it.title, it.tiny_action, it.launch_target, bkt,
+            sched_.start_ad_hoc(it.title, it.tiny_action, it.launch_target, it.bucket,
                                 Strictness::L1_Gentle, 5, settings_.default_pad, true, now_epoch(), "shelf");
             if (!it.launch_target.empty()) PlatformWin::launch_target(it.launch_target);
             refresh_sightline();
@@ -405,32 +447,28 @@ float AppWindow::draw_page_stats(D2D1_RECT_F view, float y) {
     auto copy_digest = [this]() {
         if (PlatformWin::copy_to_clipboard(hwnd_, build_real_coach_digest())) show_toast(L"Coach digest copied to clipboard");
     };
-    header_action(118.0f, L"Copy Digest", "st_cpy", 1, copy_digest);
+    if (stats_mode_ == 2) header_action(108.0f, L"Add Rule…", "st_cadd", 1, [this]() { open_modal(ModalKind::EditCategoryRule); });
+    else header_action(118.0f, L"Copy Digest", "st_cpy", 1, copy_digest);
     if (stats_mode_ == 0) {
         header_action(84.0f, L"Goals…", "st_gls", 0, [this]() { open_modal(ModalKind::ProgressGoals); });
-    } else if (stats_mode_ == 1) {
-        header_action(108.0f, L"Categories…", "st_cat", 0, [this]() { open_modal(ModalKind::CategoryRules); });
-        if (w >= 620.0f) {
-            header_action(82.0f, L"Export…", "st_exp", 0, [this]() { export_activity_file(); });
-            header_action(82.0f, L"Import…", "st_imp", 0, [this]() { import_activitywatch_file(); });
-        }
-    } else {
+    } else if (stats_mode_ == 3) {
         header_action(98.0f, L"Calibrate…", "st_cal", 0, [this]() { open_modal(ModalKind::CalibrateMouse); });
     }
     y = below_page_header(y);
 
-    // Row 2: Segmented mode switcher (Progress | Activity | Input) on left; range selector on right
+    // Row 2: Segmented mode switcher (Progress | Activity | Categories | Input) on left; range selector on right
     constexpr float kSegGap = 6.0f;
-    draw_segmented(D2D1::RectF(view.left, y, view.left + 88.0f + 84.0f + 68.0f + 2.0f * kSegGap, y + kButtonH), {L"Progress", L"Activity", L"Input"},
+    draw_segmented(D2D1::RectF(view.left, y, view.left + 84.0f + 80.0f + 96.0f + 64.0f + 3.0f * kSegGap, y + kButtonH), {L"Progress", L"Activity", L"Categories", L"Input"},
                    stats_mode_, "st_m", [this](int i) {
         stats_mode_ = i;
         if (i == 0) refresh_progress_summary();
         else if (i == 1) refresh_activity_summary();
-    }, kSegGap, {88.0f, 84.0f, 68.0f});
+        else if (i == 2) refresh_category_usage();
+    }, kSegGap, {84.0f, 80.0f, 96.0f, 64.0f});
 
     if (stats_mode_ == 0 || stats_mode_ == 1) {
         constexpr float kRangesW = 64.0f + 68.0f + 74.0f + 48.0f + 3.0f * kSegGap;
-        const bool wrap_ranges = (w < 544.0f);
+        const bool wrap_ranges = (w < 342.0f + kRangesW + kLargeSpacing);
         if (wrap_ranges) y += kButtonH + kMediumSpacing;
         const float rl = wrap_ranges ? view.left : (view.right - kRangesW);
         draw_segmented(D2D1::RectF(rl, y, rl + kRangesW, y + kButtonH), {L"Today", L"7 Days", L"30 Days", L"All"},
@@ -445,6 +483,7 @@ float AppWindow::draw_page_stats(D2D1_RECT_F view, float y) {
     switch (stats_mode_) {
     case 0:  return draw_stats_progress(view, y);
     case 1:  return draw_stats_activity(view, y);
+    case 2:  return draw_stats_categories(view, y);
     default: return draw_stats_input(view, y);
     }
 }
@@ -492,7 +531,7 @@ std::vector<ProgressInsight> progress_insights(const ProgressSummary& ps) {
     }
     if (ps.quota_tracked_days > 0) {
         out.push_back({
-            L"Within service limits",
+            L"Within limits",
             std::to_wstring(ps.quota_within_days) + L" of " + count_label(ps.quota_tracked_days, L" day", L" days"),
             (ps.quota_within_days == ps.quota_tracked_days) ? kAccentMint : kAccentCyan
         });
@@ -879,7 +918,7 @@ float AppWindow::draw_recent_sessions_card(D2D1_RECT_F view, float y) {
     return wc.bottom + 8.0f;
 }
 
-// Activity: ActivityWatch replacement + manual category rules
+// Activity: where the time went
 float AppWindow::draw_stats_activity(D2D1_RECT_F view, float y) {
     const float w = view.right - view.left;
     const bool has_filter = !in_activity_filter_.empty();
@@ -901,17 +940,6 @@ float AppWindow::draw_stats_activity(D2D1_RECT_F view, float y) {
         {L"Away",           format_duration_hm(activity_summary_.afk_seconds),    kTextSecondary}
     };
     y = draw_kpi_grid(view, y, kpis, 560.0f);
-    auto cat_color = [](const std::string& cat, LifeBucket b, bool afk) -> D2D1_COLOR_F {
-        if (afk) return rgba(120, 144, 174, 0.35f);
-        if (cat == "Mindless Drift") return kBucketDrift;
-        if (cat == "Work") return kBucketWork;
-        if (cat == "Hobby") return kBucketHobby;
-        if (cat == "Fun") return kBucketFun;
-        if (cat == "Communication") return kAccentAmber;
-        if (b == LifeBucket::Hobby || b == LifeBucket::Fun) return bucket_color(b);
-        return rgba(154, 186, 224, 0.72f);
-    };
-
     // Timeline Card
     timeline_hits_.clear();
     D2D1_RECT_F tlc = D2D1::RectF(view.left, y, view.right, y + 126.0f);
@@ -952,7 +980,7 @@ float AppWindow::draw_stats_activity(D2D1_RECT_F view, float y) {
             const float x0 = bx0 + static_cast<float>((static_cast<double>(ev.start_epoch_s - min_t) / span_s) * bw);
             const float x1 = std::max(x0 + 2.0f, bx0 + static_cast<float>((static_cast<double>(ev.end_epoch_s - min_t) / span_s) * bw));
             D2D1_RECT_F seg = D2D1::RectF(x0, bar_well.top + 3.0f, std::min(bar_well.right - 3.0f, x1), bar_well.bottom - 3.0f);
-            brush_->SetColor(cat_color(ev.category, ev.bucket, ev.is_afk));
+            brush_->SetColor(category_color(ev.category, ev.bucket, ev.is_afk));
             dc_->FillRoundedRectangle(D2D1::RoundedRect(seg, 3.0f, 3.0f), brush_.Get());
             timeline_hits_.push_back(TimelineHit{clip_hit_rect(seg), {}});
         }
@@ -992,7 +1020,7 @@ float AppWindow::draw_stats_activity(D2D1_RECT_F view, float y) {
             brush_->SetColor(rgba(255, 255, 255, 0.06f));
             dc_->FillRoundedRectangle(D2D1::RoundedRect(track, 5.0f, 5.0f), brush_.Get());
             const float fw = std::max(4.0f, (track.right - track.left) * std::clamp(pct, 0.0f, 1.0f));
-            brush_->SetColor(cat_color(c.category, c.bucket, false));
+            brush_->SetColor(category_color(c.category, c.bucket, false));
             dc_->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(track.left, track.top, track.left + fw, track.bottom), 5.0f, 5.0f), brush_.Get());
             wchar_t pb[40]{};
             std::swprintf(pb, 40, L"%s (%d%%)", format_duration_hm(c.seconds).c_str(), static_cast<int>(std::round(pct * 100.0f)));
@@ -1013,15 +1041,13 @@ float AppWindow::draw_stats_activity(D2D1_RECT_F view, float y) {
             draw_text(L"Click category to edit", card_title_band(card, card.left + 148.0f, pr), fmt_small_right_.Get(), kTextMuted);
         }
         if (items.empty()) {
-            // One way forward: turn tracking on, or bring in earlier history
             const std::string eid = std::string(id_prefix) + "emp";
             const D2D1_RECT_F er = D2D1::RectF(card.left, card.top + 40.0f, card.right, card.bottom - 8.0f);
             if (!settings_.activity_tracking_enabled) {
                 draw_placeholder_message(er, L"Tracking is off", L"Turn it on to record active apps and websites.",
                                          L"Turn On Tracking", eid.c_str(), [this]() { set_activity_tracking(true); });
             } else {
-                draw_placeholder_message(er, empty_title, empty_desc,
-                                         L"Import…", eid.c_str(), [this]() { import_activitywatch_file(); });
+                draw_placeholder_message(er, empty_title, empty_desc, {}, nullptr, {});
             }
             return;
         }
@@ -1039,7 +1065,7 @@ float AppWindow::draw_stats_activity(D2D1_RECT_F view, float y) {
 
             // Clickable 1-click category pill button!
             D2D1_RECT_F cbtn = D2D1::RectF(cat_l, ry, cat_r, ry + 20.0f);
-            const D2D1_COLOR_F cc = cat_color(it.category, it.bucket, false);
+            const D2D1_COLOR_F cc = category_color(it.category, it.bucket, false);
             const std::string bid = std::string(id_prefix) + std::to_string(i);
             const uint64_t bh = hash_id(bid.c_str(), bid.size());
             const bool hov = pt_in_rect(mouse_x_, mouse_y_, clip_hit_rect(cbtn));
@@ -1223,163 +1249,6 @@ float AppWindow::draw_stats_input(D2D1_RECT_F view, float y) {
     return hm.bottom + 8.0f;
 }
 
-float AppWindow::draw_page_guard(D2D1_RECT_F view, float y) {
-    draw_text(L"Guard & Quotas", D2D1::RectF(view.left, y, view.right - 130.0f, y + kPageHeaderH), fmt_h1_.Get(), kTextPrimary);
-    draw_button(header_button(view.right, y, 118.0f), L"Add Limit…", "gq_add", 1, [this]() { open_modal(ModalKind::NewQuota); });
-    y = below_page_header(y);
-
-    const int64_t now_s = now_epoch();
-    if (utility_unlock_until_epoch_ > now_s) {
-        const int rem_m = std::max(1, static_cast<int>((utility_unlock_until_epoch_ - now_s + 59) / 60));
-        draw_inline_message(
-            D2D1::RectF(view.left, y, view.right, y + 36.0f),
-            L"Utility access unlocked (" + std::to_wstring(rem_m) + L" min remaining)", 3);
-        y += 36.0f + kSectionSpacing;
-    }
-
-    // 14 above, 18 label, 20 title, then the service it counts toward and why (18), 14 below
-    const bool counts = live_match_.has_value();
-    D2D1_RECT_F fgc = D2D1::RectF(view.left, y, view.right, y + (counts ? 90.0f : 72.0f));
-    draw_glass_card(fgc);
-    const float fl = fgc.left + kCardPadding, fr = fgc.right - kCardPadding;
-    draw_text(L"Active Window", D2D1::RectF(fl, fgc.top + 14.0f, fgc.right - 220.0f, fgc.top + 32.0f), fmt_small_.Get(), kAccentCyan);
-    // Domain and app as two trailing columns
-    draw_segments_right({to_wide(live_snap_.domain), to_wide(live_fg_.exe_name)},
-                        D2D1::RectF(fgc.right - 320.0f, fgc.top + 14.0f, fr, fgc.top + 32.0f), fmt_mono_.Get(), kTextMuted);
-    const std::wstring fg_txt = to_wide(
-        live_fg_.window_title.empty()
-            ? (live_fg_.exe_name.empty() ? "Windows" : live_fg_.exe_name)
-            : live_fg_.window_title);
-    draw_text(fg_txt, D2D1::RectF(fl, fgc.top + 34.0f, fr, fgc.top + 56.0f), fmt_body_.Get(), kTextPrimary);
-    if (counts) {
-        const RuleMatch& m = live_match_->match;
-        draw_text(to_wide("Counts toward " + live_match_->service.name + ": " + rule_match::describe(m.kind, "", m.text)),
-                  D2D1::RectF(fl, fgc.top + 56.0f, fr, fgc.top + 74.0f), fmt_small_.Get(), kTextSecondary);
-    }
-    y = fgc.bottom + kSectionSpacing;
-
-    // 12 above the name, 18 name, 16 links, 10 gap, 4 bar, 12 below
-    constexpr float kQuotaRowH = 72.0f;
-    const float qh = services_.empty() ? 156.0f : list_card_height(services_.size(), kQuotaRowH);
-    D2D1_RECT_F qc = D2D1::RectF(view.left, y, view.right, y + qh);
-    draw_glass_card(qc);
-    draw_text(L"Daily Service Quotas", card_title_band(qc, qc.left + kCardPadding, qc.right - 130.0f), fmt_h2_.Get(), kTextSecondary);
-    draw_text(L"Resets at 04:00", card_title_band(qc, qc.right - 130.0f, qc.right - kCardPadding), fmt_small_right_.Get(), kTextMuted);
-
-    const std::string day_b = sched_.day_bucket(now_s);
-    if (services_.empty()) {
-        draw_placeholder_message(
-            D2D1::RectF(qc.left, qc.top + 40.0f, qc.right, qc.bottom - 8.0f),
-            L"No service limits configured",
-            L"Set a daily minute quota for distracting sites or apps.",
-            L"Add Limit…", "gq_emp_add", [this]() { open_modal(ModalKind::NewQuota); });
-    } else {
-        float qy = qc.top + kCardHeaderH;
-        int row_idx = 0;
-        for (const auto& g : services_) {
-            // ZERO SQLite queries in render(): read cached DB seconds + live RAM delta!
-            int64_t used_s = 0;
-            if (auto it = service_used_sec_.find(g.id); it != service_used_sec_.end()) used_s = it->second;
-            used_s += guard_engine_.open_span_extra_seconds(g.id, day_b);
-
-            const bool always_blocked = (g.daily_limit_sec <= 0);
-            const int used_m = static_cast<int>(used_s / 60);
-            const int lim_m = std::max(0, g.daily_limit_sec / 60);
-            const bool over = always_blocked || (used_s >= g.daily_limit_sec);
-            D2D1_RECT_F r = D2D1::RectF(qc.left + kCardPadding, qy, qc.right - kCardPadding, qy + kQuotaRowH);
-            if (over) {
-                draw_glass_well(r, true, kCornerRadius);
-            } else if (row_idx % 2 == 1) {
-                brush_->SetColor(kRowAltBg);
-                dc_->FillRoundedRectangle(D2D1::RoundedRect(r, kCornerRadius, kCornerRadius), brush_.Get());
-            } else {
-                draw_glass_well(r, false, kCornerRadius);
-            }
-
-            // Trailing controls, right to left: [×][Edit] then the usage readout
-            const D2D1_RECT_F del_r = centered_in_row(r, r.right - kRowPadX, kRowButtonH, kRowButtonH);
-            const D2D1_RECT_F edit_r = centered_in_row(r, del_r.left - kRowBtnGap, 56.0f, kRowButtonH);
-            const float usage_r = edit_r.left - kRowBtnGap;
-            const float right_res = (r.right - usage_r) + 100.0f;
-            // Links, then the check-in interval in its own trailing column of the same line
-            const bool has_checkin = !always_blocked && g.checkin_every_sec > 0;
-            constexpr float kCheckinW = 150.0f;
-            const float links_r = r.right - right_res - (has_checkin ? kCheckinW + kLargeSpacing : 0.0f);
-            draw_text(to_wide(g.name), D2D1::RectF(r.left + kRowPadX, r.top + 12.0f, r.right - right_res, r.top + 30.0f), fmt_body_.Get(), kTextPrimary);
-            // What counted today and why (the largest two), or the rules while nothing has
-            const auto st_it = service_subtitle_w_.find(g.id);
-            if (st_it != service_subtitle_w_.end()) {
-                draw_text(st_it->second, D2D1::RectF(r.left + kRowPadX, r.top + 30.0f, links_r, r.top + 46.0f), fmt_small_.Get(), kTextMuted);
-            }
-            if (has_checkin) {
-                draw_text(L"Check-in every " + std::to_wstring(g.checkin_every_sec / 60) + L" min",
-                          D2D1::RectF(r.right - right_res - kCheckinW, r.top + 30.0f, r.right - right_res, r.top + 46.0f),
-                          fmt_small_right_.Get(), kTextMuted);
-            }
-
-            // Usage bar under the text, spanning the text column
-            D2D1_RECT_F bar = D2D1::RectF(r.left + kRowPadX, r.top + 56.0f, r.right - right_res, r.top + 60.0f);
-            brush_->SetColor(rgba(255, 255, 255, 0.07f));
-            dc_->FillRoundedRectangle(D2D1::RoundedRect(bar, 2.0f, 2.0f), brush_.Get());
-            const float ratio = always_blocked
-                ? 1.0f
-                : std::clamp(static_cast<float>(used_s) / static_cast<float>(std::max(1, g.daily_limit_sec)), 0.0f, 1.0f);
-            if (ratio > 0.005f) {
-                brush_->SetColor(over ? kAccentPink : kAccentMint);
-                dc_->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(bar.left, bar.top, bar.left + (bar.right - bar.left) * ratio, bar.bottom), 2.0f, 2.0f), brush_.Get());
-            }
-
-            wchar_t ub[32]{};
-            if (always_blocked) {
-                wcscpy_s(ub, L"Blocked");
-            } else {
-                std::swprintf(ub, 32, L"%d / %d min", used_m, lim_m);
-            }
-            draw_text(ub, D2D1::RectF(r.right - right_res, r.top, usage_r, r.bottom),
-                      fmt_mono_right_.Get(), over ? kAccentPink : kAccentMint);
-
-            const size_t gi = static_cast<size_t>(row_idx);
-            draw_button_dyn(edit_r, L"Edit…", "qe_" + g.id, 0, [this, gi]() {
-                if (gi < services_.size()) open_edit_quota(services_[gi]);
-            });
-            draw_button_dyn(del_r, L"×", "qd_" + g.id, 6, [this, gi]() {
-                if (gi >= services_.size()) return;
-                const ServiceGroup copy = services_[gi];
-                delete_with_undo(L"Service limit deleted",
-                    [this, id = copy.id]() { db_.delete_service_group(id); reload_cache(); },
-                    [this, copy]() { db_.upsert_service_group(copy); reload_cache(); });
-            });
-            qy += kQuotaRowH + kRowGap;
-            ++row_idx;
-        }
-    }
-    y = qc.bottom + kSectionSpacing;
-
-    // Input row, then the inline result below it; 18 padding all round
-    constexpr float kFieldH = 34.0f;
-    const float res_h = guard_test_result_.empty() ? 0.0f : (kLargeSpacing + 36.0f);
-    D2D1_RECT_F tc = D2D1::RectF(view.left, y, view.right, y + kCardHeaderH + kFieldH + res_h + kCardPadding);
-    draw_glass_card(tc);
-    const float tl = tc.left + kCardPadding, tr = tc.right - kCardPadding;
-    draw_text(L"Test Rule Matching", card_title_band(tc, tl, tc.left + 210.0f), fmt_h2_.Get(), kTextSecondary);
-    const std::wstring ai_stat = (gemini_key_available_ ? L"Local rules & Gemini" : L"Local rules & quotas") +
-                                 (guard_cache_.size() > 0 ? (L"  (" + std::to_wstring(guard_cache_.size()) + L" cached)") : L"");
-    draw_text(ai_stat, card_title_band(tc, tc.left + 214.0f, tr), fmt_small_right_.Get(), kTextMuted);
-
-    const float fy = tc.top + kCardHeaderH;
-    draw_text_input(D2D1::RectF(tl, fy, tr - 84.0f - kMediumSpacing, fy + kFieldH),
-                    TextFieldId::GuardTestInput, in_guard_test_, L"Enter an app, domain, or window title (e.g. discord.exe or x.com)");
-    draw_button(D2D1::RectF(tr - 84.0f, fy, tr, fy + kFieldH), L"Check", "gt_chk", 0, [this]() {
-        run_guard_rule_tester();
-    });
-    if (!guard_test_result_.empty()) {
-        const float ry = fy + kFieldH + kLargeSpacing;
-        draw_inline_message(D2D1::RectF(tl, ry, tr, ry + 36.0f),
-                            guard_test_result_, guard_test_allowed_ ? 3 : 2);
-    }
-    return tc.bottom + 8.0f;
-}
-
 void AppWindow::set_activity_tracking(bool on) {
     settings_.activity_tracking_enabled = on;
     if (on && !qa_mode_) activity_watcher_.start(hwnd_, kMsgActivityChg, kMsgBrowserAct, true);
@@ -1422,7 +1291,7 @@ float AppWindow::draw_page_settings(D2D1_RECT_F view, float y) {
     draw_toggle_row(D2D1::RectF(l, ry, r, ry + rh), L"Track active apps and websites", L"", settings_.activity_tracking_enabled, "st_act", [this]() {
         set_activity_tracking(!settings_.activity_tracking_enabled);
     }); ry += rstep;
-    draw_toggle_row(D2D1::RectF(l, ry, r, ry + rh), L"Enforce service limits and focus blocking", L"", settings_.guard_enforcement_enabled, "st_grd", [this]() {
+    draw_toggle_row(D2D1::RectF(l, ry, r, ry + rh), L"Enforce limits and focus blocking", L"", settings_.guard_enforcement_enabled, "st_grd", [this]() {
         settings_.guard_enforcement_enabled = !settings_.guard_enforcement_enabled;
         if (!settings_.guard_enforcement_enabled) {
             guard_overlay_.dismiss();
@@ -1451,7 +1320,7 @@ float AppWindow::draw_page_settings(D2D1_RECT_F view, float y) {
         D2D1_RECT_F dr = D2D1::RectF(l, ry, r, ry + rh);
         draw_glass_well(dr, false, kCornerRadius);
         draw_text(L"Local data", D2D1::RectF(dr.left + kRowPadX, dr.top + 7.0f, dr.right - 156.0f, dr.top + 27.0f), fmt_body_.Get(), kTextPrimary);
-        draw_text(L"Blocks, habits, shelves, quotas, activity, and statistics", D2D1::RectF(dr.left + kRowPadX, dr.top + 27.0f, dr.right - 156.0f, dr.bottom - 6.0f), fmt_small_.Get(), kTextMuted);
+        draw_text(L"Blocks, habits, shelves, limits, activity, and statistics", D2D1::RectF(dr.left + kRowPadX, dr.top + 27.0f, dr.right - 156.0f, dr.bottom - 6.0f), fmt_small_.Get(), kTextMuted);
         draw_button(centered_in_row(dr, dr.right - kRowPadX, 132.0f, kRowButtonH), L"Delete All Data…", "st_clr", 6, [this]() {
             open_modal(ModalKind::ConfirmClearData);
         });

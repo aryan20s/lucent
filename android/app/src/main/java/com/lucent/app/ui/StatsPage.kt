@@ -3,20 +3,18 @@ package com.lucent.app.ui
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
-import android.content.Intent
 import android.view.Gravity
 import android.view.View
 import android.view.ViewGroup
 import android.view.inputmethod.EditorInfo
 import android.widget.LinearLayout
-import android.widget.PopupMenu
 import com.lucent.app.LucentCore
 import com.lucent.app.MainActivity
 import com.lucent.app.R
 import org.json.JSONArray
 import org.json.JSONObject
 
-/** Statistics: Progress (consistency, momentum, balance) and Activity (where the time went). */
+/** Statistics: Progress (consistency, momentum, balance), Activity (where the time went) and Categories (the rules that sort it). */
 class StatsPage(host: MainActivity) : Page(host) {
     companion object {
         var mode = 0
@@ -25,6 +23,14 @@ class StatsPage(host: MainActivity) : Page(host) {
         private val RANGE_DAYS = intArrayOf(1, 7, 30, 0)
         private const val DRIFT = "Mindless Drift"
         private const val AWAY_COLOR = 0x8C7890AE.toInt()
+
+        /** The colour of a category wherever it shows: a custom one takes its life bucket's. */
+        fun categoryColor(ctx: Context, cat: String, bucket: Int): Int = when {
+            cat == DRIFT -> Ui.BUCKET_COLORS[3]
+            cat == "Communication" -> ctx.col(R.color.accent_amber)
+            cat == "System" || bucket !in 0..2 -> 0xB89ABAE0.toInt() // in no life bucket
+            else -> Ui.BUCKET_COLORS[bucket]
+        }
     }
 
     private val days get() = RANGE_DAYS[range]
@@ -32,22 +38,22 @@ class StatsPage(host: MainActivity) : Page(host) {
     override fun build(): View {
         val ctx = host
         val (scroll, content) = Ui.page(ctx)
-        // A phone header holds two actions: Progress shows Goals… and Copy Digest; Activity keeps
-        // Categories… in view and puts the digest and the file actions in one menu
         val actions = mutableListOf<View>()
         if (mode == 0) {
             actions.add(Ui.button(ctx, "Goals…") { Dialogs.goals(host) })
             actions.add(Ui.button(ctx, "Copy Digest", Btn.Primary) { copyDigest() })
+        } else if (mode == 1) {
+            actions.add(Ui.button(ctx, "Copy Digest", Btn.Primary) { copyDigest() })
         } else {
-            actions.add(Ui.button(ctx, "Categories…") { Dialogs.categories(host) })
-            val more = Ui.button(ctx, "⋮", Btn.Neutral, ButtonSize.Icon) {}
-            more.contentDescription = "More actions"
-            more.setOnClickListener { fileMenu(more) }
-            actions.add(more)
+            actions.add(Ui.button(ctx, "Add Rule…", Btn.Primary) { Dialogs.categoryRule(host, null) })
         }
         content.addView(Ui.pageHeader(ctx, "Statistics", actions))
-        content.addView(Segmented(ctx, listOf("Progress", "Activity"), mode) { mode = it; host.refresh() }
+        content.addView(Segmented(ctx, listOf("Progress", "Activity", "Categories"), mode) { mode = it; host.refresh() }
             .apply { layoutParams = Ui.lp().apply { bottomMargin = ctx.px(8) } })
+        if (mode == 2) {
+            CategoriesTab(host, content)
+            return scroll
+        }
         content.addView(Segmented(ctx, listOf("Today", "7 Days", "30 Days", "All"), range) { range = it; host.refresh() }
             .apply { layoutParams = Ui.lp().apply { bottomMargin = ctx.px(Dims.CARD_GAP) } })
         if (mode == 0) progress(content) else activity(content)
@@ -195,7 +201,7 @@ class StatsPage(host: MainActivity) : Page(host) {
         if (wins > 0) out.add(Triple("5-minute breakthroughs", Ui.count(wins, "start", "starts") + " (${Ui.hm(ps.optLong("breakthrough_sec"))})", R.color.accent_mint))
         val qd = ps.optInt("quota_days")
         val qw = ps.optInt("quota_within")
-        if (qd > 0) out.add(Triple("Within service limits", "$qw of " + Ui.count(qd, "day", "days"), if (qw == qd) R.color.accent_mint else R.color.accent_cyan))
+        if (qd > 0) out.add(Triple("Within limits", "$qw of " + Ui.count(qd, "day", "days"), if (qw == qd) R.color.accent_mint else R.color.accent_cyan))
         val best = ps.optString("best_window")
         if (best.isNotEmpty()) out.add(Triple("Peak focus window", "$best (${ps.optInt("best_window_pct")}%)", R.color.accent_cyan))
         val habits = ps.optInt("habits"); val shelf = ps.optInt("shelf"); val off = ps.optInt("off_duty")
@@ -247,16 +253,7 @@ class StatsPage(host: MainActivity) : Page(host) {
 
     // ---- Activity -----------------------------------------------------------------------------
 
-    private fun categoryColor(cat: String, bucket: Int, afk: Boolean): Int = when {
-        afk -> AWAY_COLOR
-        cat == DRIFT -> Ui.BUCKET_COLORS[3]
-        cat == "Work" -> Ui.BUCKET_COLORS[0]
-        cat == "Hobby" -> Ui.BUCKET_COLORS[1]
-        cat == "Fun" -> Ui.BUCKET_COLORS[2]
-        cat == "Communication" -> host.col(R.color.accent_amber)
-        bucket == 1 || bucket == 2 -> Ui.BUCKET_COLORS[bucket]
-        else -> 0xB89ABAE0.toInt()
-    }
+    private fun categoryColor(cat: String, bucket: Int, afk: Boolean): Int = if (afk) AWAY_COLOR else Companion.categoryColor(host, cat, bucket)
 
     private fun shown(s: String) = if (s == "AFK") "Away" else s
 
@@ -354,7 +351,7 @@ class StatsPage(host: MainActivity) : Page(host) {
                     host.refresh()
                 })
             } else {
-                card.addView(Ui.placeholder(ctx, emptyTitle, emptyBody, "Import…") { import() })
+                card.addView(Ui.placeholder(ctx, emptyTitle, emptyBody))
             }
             content.addView(card)
             return
@@ -374,7 +371,7 @@ class StatsPage(host: MainActivity) : Page(host) {
                     val rule = LucentCore.categoryRuleFor(raw, isSite = !apps)
                     // A new rule starts from the category shown on the pill
                     Dialogs.categoryRule(host, if (rule.id.isNotEmpty() || cat.isEmpty() || cat == "Uncategorized") rule
-                        else rule.copy(category = cat, bucket = e.optInt("bucket")))
+                        else rule.copy(category = cat, bucket = if (cat == DRIFT) 3 else e.optInt("bucket")))
                 }
                 contentDescription = "Category $cat for $name. Change"
                 minHeight = ctx.px(32)
@@ -396,56 +393,5 @@ class StatsPage(host: MainActivity) : Page(host) {
         val cm = host.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
         cm.setPrimaryClip(ClipData.newPlainText("Lucent Coach Digest", LucentCore.nDigest(days)))
         host.toast("Coach digest copied to clipboard")
-    }
-
-    private fun fileMenu(anchor: View) {
-        val m = PopupMenu(host, anchor)
-        m.menu.add(0, 0, 0, "Copy Digest")
-        m.menu.add(0, 1, 1, "Import ActivityWatch…")
-        m.menu.add(0, 2, 2, "Export CSV…")
-        m.menu.add(0, 3, 3, "Export JSON…")
-        m.setOnMenuItemClickListener {
-            when (it.itemId) {
-                0 -> copyDigest()
-                1 -> import()
-                2 -> export(true)
-                3 -> export(false)
-            }
-            true
-        }
-        m.show()
-    }
-
-    private fun import() {
-        val i = Intent(Intent.ACTION_OPEN_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE).setType("*/*")
-            .putExtra(Intent.EXTRA_MIME_TYPES, arrayOf("application/json", "text/plain", "application/octet-stream"))
-        host.pickDocument(i) { uri ->
-            if (uri == null) return@pickDocument
-            val text = runCatching { host.contentResolver.openInputStream(uri)?.use { it.readBytes().toString(Charsets.UTF_8) } }.getOrNull()
-            if (text == null) {
-                host.toast("Could not open the selected file. Check file permissions and try again.")
-                return@pickDocument
-            }
-            val n = LucentCore.nImportActivity(text)
-            if (n <= 0) host.toast("No ActivityWatch events found. Export a bucket JSON file and try again.")
-            else { host.refresh(); host.toast("Imported $n activity events") }
-        }
-    }
-
-    private fun export(csv: Boolean) {
-        val i = Intent(Intent.ACTION_CREATE_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE)
-            .setType(if (csv) "text/csv" else "application/json")
-            .putExtra(Intent.EXTRA_TITLE, if (csv) "lucent-activity.csv" else "lucent-activity.json")
-        host.pickDocument(i) { uri ->
-            if (uri == null) return@pickDocument
-            val data = LucentCore.nExportActivity(days, csv)
-            val ok = runCatching { host.contentResolver.openOutputStream(uri, "wt")?.use { it.write(data.toByteArray(Charsets.UTF_8)) } != null }.getOrDefault(false)
-            if (!ok) {
-                host.toast("Could not write the export file. Choose a writable folder and try again.")
-                return@pickDocument
-            }
-            val n = if (csv) maxOf(0, data.trimEnd().lines().size - 1) else runCatching { JSONArray(data).length() }.getOrDefault(0)
-            host.toast("Exported $n events " + if (csv) "(CSV)" else "(JSON)")
-        }
     }
 }

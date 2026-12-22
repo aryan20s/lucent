@@ -16,9 +16,9 @@ import com.lucent.app.MainActivity
 import com.lucent.app.MatchRules
 import com.lucent.app.PadAudioPlayer
 import com.lucent.app.PadTuning
-import com.lucent.app.QuotaService
 import com.lucent.app.R
 import com.lucent.app.SessionState
+import com.lucent.app.Shelf
 import com.lucent.app.ShelfItem
 import com.lucent.app.alarm.IntentLauncher
 import com.lucent.app.service.Ai
@@ -304,7 +304,7 @@ object Dialogs {
         dlg.show()
     }
 
-    // ---- Habits, shelves, limits -------------------------------------------------------------------
+    // ---- Habits, shelves -------------------------------------------------------------------
 
     private val HABIT_TRIGGERS = intArrayOf(1, 2, 3)
 
@@ -347,12 +347,47 @@ object Dialogs {
         if (h == null) title.edit.requestFocus()
     }
 
-    fun shelfItem(host: MainActivity, item: ShelfItem?, kindForNew: Int) {
+    /** Add Shelf / Edit Shelf: one of the user's own lists. [shown] receives the list to show. */
+    fun shelfList(host: MainActivity, shelf: Shelf?, shown: (Int) -> Unit) {
+        val dlg = LucentDialog(host, if (shelf != null) "Edit Shelf" else "Add Shelf")
+        val name = LabeledField(host, "Shelf name", "To-Read", shelf?.name ?: "")
+        dlg.add(name.view)
+        var bucket = shelf?.bucket ?: 2
+        dlg.add(label(host, "Time on its items counts as"))
+        dlg.add(gap(Segmented(host, listOf("Work", "Hobby", "Fun"), bucket) { bucket = it }, host))
+        if (shelf != null) {
+            val n = LucentCore.shelves().count { it.shelf == shelf.id }
+            if (n > 0) dlg.add(gap(Ui.text(host, "Deleting this shelf also deletes its " + if (n == 1) "item." else "$n items.", TextType.Small, R.color.text_muted), host))
+            dlg.leadingAction("Delete") {
+                dlg.dismiss()
+                LucentCore.nDeleteShelfList(shelf.id)
+                host.deleted(shelf.name + (if (n > 0) " and " + Ui.count(n, "item", "items") else "") + " deleted")
+            }
+        }
+        dlg.action(if (shelf != null) "Save Changes" else "Add Shelf", Btn.Primary) {
+            val r = JSONObject(LucentCore.nSaveShelfList(JSONObject().put("id", shelf?.id ?: -1).put("name", name.value).put("bucket", bucket).toString()))
+            val problem = r.optString("problem")
+            if (problem.isNotEmpty()) {
+                name.error(problem)
+                name.edit.requestFocus()
+                return@action
+            }
+            shown(r.optInt("id"))
+            dlg.dismiss()
+            host.changed()
+        }
+        dlg.cancel()
+        dlg.show()
+        if (shelf == null) name.edit.requestFocus()
+    }
+
+    fun shelfItem(host: MainActivity, item: ShelfItem?, shelfForNew: Int) {
         val dlg = LucentDialog(host, if (item != null) "Edit Shelf Item" else "Add Shelf Item")
-        var kind = item?.kind ?: kindForNew
-        val progress = LabeledField(host, "Progress", "Ep 1", item?.progress ?: if (kind == 1) "Ep 1" else "")
+        val lists = LucentCore.shelfLists()
+        var shelf = item?.shelf ?: shelfForNew
+        val progress = LabeledField(host, "Progress", "Ep 1", item?.progress ?: if (shelf == LucentCore.WATCH_SHELF) "Ep 1" else "")
         dlg.add(label(host, "Shelf"))
-        dlg.add(gap(Segmented(host, LucentCore.SHELF_KINDS, kind) { kind = it }, host))
+        dlg.add(gap(Ui.scrolling(Segmented(host, lists.map { it.name }, lists.indexOfFirst { it.id == shelf }) { shelf = lists[it].id }), host))
         val title = LabeledField(host, "Title", "Title of show, game, hobby, or task", item?.title ?: "")
         val row = Ui.hbox(host).apply { gravity = android.view.Gravity.TOP }
         row.addView(title.view, Ui.lp(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply { bottomMargin = host.px(12) })
@@ -376,7 +411,7 @@ object Dialogs {
                 title.edit.requestFocus()
                 return@action
             }
-            LucentCore.nSaveShelf(JSONObject().put("id", item?.id ?: "").put("kind", kind).put("title", title.value)
+            LucentCore.nSaveShelf(JSONObject().put("id", item?.id ?: "").put("shelf", shelf).put("title", title.value)
                 .put("progress", progress.value).put("tiny", tiny.value).put("launch", launch.value).toString())
             dlg.dismiss()
             host.changed()
@@ -386,138 +421,84 @@ object Dialogs {
         if (item == null) title.edit.requestFocus()
     }
 
-    private val QUOTA_MINUTES = intArrayOf(0, 15, 30, 60)
-    private val CHECKIN_MINUTES = intArrayOf(0, 5, 10, 15, 30)
-
-    fun limit(host: MainActivity, svc: QuotaService?) {
-        val dlg = LucentDialog(host, if (svc != null) "Edit Limit" else "Add Limit")
-        val name = LabeledField(host, "Service name", "WhatsApp", svc?.name ?: "")
-        dlg.add(name.view)
-
-        val editor = RulesEditor(host, svc?.rules ?: MatchRules(), RulesEditor.Mode.Limit)
-        dlg.add(editor.view)
-        dlg.onBack = editor::closeSuggestions
-
-        val mins = LabeledField(host, null, "0", ((svc?.limitSec ?: 900) / 60).toString(), InputType.TYPE_CLASS_NUMBER)
-        dlg.add(label(host, "Daily limit"))
-        lateinit var presets: Segmented
-        presets = Segmented(host, listOf("Block Always", "15 min", "30 min", "60 min"), QUOTA_MINUTES.indexOf(mins.value.toIntOrNull() ?: -1)) {
-            mins.edit.setText(QUOTA_MINUTES[it].toString())
-        }
-        dlg.add(gap(presets, host))
-        val minsRow = Ui.hbox(host)
-        minsRow.addView(mins.view, Ui.lp(host.px(88)).apply { bottomMargin = 0 })
-        minsRow.addView(Ui.text(host, "minutes per day (0 blocks always; resets at 0${LucentCore.settings.resetHour}:00)", TextType.Small, R.color.text_muted),
-            Ui.lp(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply { marginStart = host.px(10) })
-        dlg.add(gap(minsRow, host))
-        watch(mins) {
-            val i = QUOTA_MINUTES.indexOf(mins.value.toIntOrNull() ?: -1)
-            if (i != presets.selected) presets.select(i, false)
-        }
-        var checkin = (svc?.checkinSec ?: 0) / 60
-        dlg.add(label(host, "Check in every"))
-        dlg.add(gap(Segmented(host, listOf("Off", "5 min", "10 min", "15 min", "30 min"), CHECKIN_MINUTES.indexOf(checkin)) {
-            checkin = CHECKIN_MINUTES[it]
-        }, host))
-        if (svc != null) {
-            dlg.leadingAction("Delete") {
-                dlg.dismiss()
-                LucentCore.nDeleteService(svc.id)
-                host.deleted("Service limit deleted")
-            }
-        }
-        dlg.action(if (svc != null) "Save Changes" else "Save Limit", Btn.Primary) {
-            name.error(null)
-            mins.error(null)
-            val badRule = editor.validate()
-            if (name.value.isEmpty()) {
-                name.error("Enter a service name.")
-                name.edit.requestFocus()
-                return@action
-            }
-            if (badRule != null) {
-                badRule.requestFocus()
-                return@action
-            }
-            val m = mins.value.toIntOrNull()
-            if (m == null || m !in 0..600) {
-                mins.error("Enter a daily limit in minutes (0–600; 0 blocks always).")
-                mins.edit.requestFocus()
-                return@action
-            }
-            val id = LucentCore.nSaveService(JSONObject().put("name", name.value).put("rules", editor.rules().toJson())
-                .put("id", svc?.id ?: "").put("limit_min", m).put("checkin_min", checkin).toString())
-            if (id.isEmpty()) return@action
-            dlg.dismiss()
-            host.changed()
-        }
-        dlg.cancel()
-        dlg.show()
-        if (svc == null) name.edit.requestFocus()
-    }
-
     // ---- Statistics --------------------------------------------------------------------------------
 
     private val RULE_BUCKETS = listOf("Work", "Hobby", "Fun", "Mindless Drift")
     private val DEFAULT_CATEGORY_NAMES = setOf("", "Work", "Hobby", "Fun", "Mindless Drift", "Communication", "System", "Uncategorized")
 
-    fun categories(host: MainActivity) {
-        val dlg = LucentDialog(host, "Activity Categories")
-        val list = Ui.vbox(host)
-        dlg.add(list)
-        fun fill() {
-            list.removeAllViews()
-            val rules = LucentCore.categoryRules()
-            if (rules.isEmpty()) {
-                list.addView(Ui.placeholder(host, "No custom category rules",
-                    "Override default categories or tap any category in Top Apps and Top Websites.", "Add Rule…") {
-                    dlg.dismiss(); categoryRule(host, null)
-                })
-                return
-            }
-            for (r in rules) {
-                val drift = r.category == "Mindless Drift"
-                val color = Ui.BUCKET_COLORS[if (drift) 3 else r.bucket.coerceIn(0, 2)]
-                list.addView(Ui.row(host, r.matches, r.exclusions, listOf(
-                    Ui.pill(host, r.category, color),
-                    Ui.button(host, "×", Btn.Neutral, ButtonSize.Icon) {
-                        LucentCore.nDeleteCategoryRule(r.id)
-                        fill()
-                        host.refresh()
-                        host.toast("Category rule removed") { if (LucentCore.nUndo()) { fill(); host.refresh() } }
-                    }.apply { contentDescription = "Remove ${r.matches}" }
-                )) { dlg.dismiss(); categoryRule(host, r) })
-            }
-        }
-        fill()
-        dlg.action("Add Rule…", Btn.Primary) { dlg.dismiss(); categoryRule(host, null) }
-        dlg.cancel("Close")
-        dlg.show()
-    }
+    private val LIMIT_MINUTES = intArrayOf(-1, 0, 15, 30, 60) // -1: no limit
+    private val CHECKIN_MINUTES = intArrayOf(0, 5, 10, 15, 30)
 
-    /** Categorize Activity / Edit Category Rule. A [rule] without an id is a new one, filled in from a tapped app or site. */
+    /** Add Rule / Edit Rule. A [rule] without an id is a new one, filled in from a tapped app or site. */
     fun categoryRule(host: MainActivity, rule: CategoryRuleItem?) {
         val editing = !rule?.id.isNullOrEmpty()
-        val dlg = LucentDialog(host, if (editing) "Edit Category Rule" else "Categorize Activity")
-        val editor = RulesEditor(host, rule?.rules ?: MatchRules(), RulesEditor.Mode.Category)
+        val dlg = LucentDialog(host, if (editing) "Edit Rule" else "Add Rule")
+        val ruleName = LabeledField(host, "Rule name", "Lecture sites", rule?.name ?: "")
+        dlg.add(ruleName.view)
+        val editor = RulesEditor(host, rule?.rules ?: MatchRules(), RulesEditor.Mode.Rule)
         dlg.add(editor.view)
         dlg.onBack = editor::closeSuggestions
-        var bucket = when {
-            rule == null -> 0
-            rule.category == "Mindless Drift" -> 3
-            else -> rule.bucket.coerceIn(0, 2)
-        }
+        var bucket = rule?.bucket?.coerceIn(0, 3) ?: 0
         val name = LabeledField(host, "Category label (shown in charts & breakdowns)", "Work, Study, 3D Art, Gaming, or Mindless Drift",
             rule?.category ?: "Work")
         dlg.add(label(host, "Life bucket"))
         dlg.add(gap(Segmented(host, RULE_BUCKETS, bucket) {
-            // Keep a custom label; replace one that is still a built-in default
-            if (name.value in DEFAULT_CATEGORY_NAMES) name.edit.setText(RULE_BUCKETS[it])
+            // Keep a custom label; replace one that is still a built-in default. Drift is known by its label
+            if (it == 3 || name.value in DEFAULT_CATEGORY_NAMES) name.edit.setText(RULE_BUCKETS[it])
             bucket = it
         }, host))
         dlg.add(name.view)
+
+        var limited = rule?.hasLimit == true
+        val mins = LabeledField(host, null, "45", ((rule?.limitSec?.takeIf { it >= 0 } ?: 900) / 60).toString(), InputType.TYPE_CLASS_NUMBER)
+        mins.edit.contentDescription = "Minutes a day"
+        mins.edit.filters = arrayOf(android.text.InputFilter.LengthFilter(3))
+        var checkin = (rule?.checkinSec ?: 0) / 60
+        val timed = Ui.vbox(host) // the minutes and check-ins of a limit that is not a plain block
+        fun preset() = if (limited) LIMIT_MINUTES.indexOf(mins.value.toIntOrNull() ?: -2) else 0
+        fun showTimed() {
+            timed.visibility = if (limited && (mins.value != "0" || mins.edit.hasFocus())) View.VISIBLE else View.GONE
+        }
+        dlg.add(label(host, "Daily limit"))
+        val presets = Segmented(host, listOf("None", "Block", "15 min", "30 min", "60 min"), preset()) {
+            limited = it > 0
+            mins.edit.clearFocus()
+            if (it > 0) mins.edit.setText(LIMIT_MINUTES[it].toString())
+            mins.error(null)
+            showTimed()
+            // The minutes and check-ins open below: bring them into view
+            if (timed.visibility == View.VISIBLE) timed.post { timed.requestRectangleOnScreen(android.graphics.Rect(0, 0, timed.width, timed.height)) }
+        }
+        dlg.add(gap(presets, host))
+        val minsRow = Ui.hbox(host)
+        minsRow.addView(mins.view, Ui.lp(host.px(80)).apply { bottomMargin = 0 })
+        val reset = String.format(java.util.Locale.US, "%02d:00", LucentCore.settings.resetHour)
+        minsRow.addView(Ui.text(host, "minutes a day for everything this rule matches. Resets at $reset.", TextType.Small, R.color.text_muted),
+            Ui.lp(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply { marginStart = host.px(10) })
+        timed.addView(gap(minsRow, host))
+        timed.addView(label(host, "Check in every"))
+        timed.addView(gap(Segmented(host, listOf("Off", "5 min", "10 min", "15 min", "30 min"), CHECKIN_MINUTES.indexOf(checkin)) {
+            checkin = CHECKIN_MINUTES[it]
+        }, host))
+        dlg.add(timed)
+        watch(mins) { if (limited && preset() != presets.selected) presets.select(preset(), false) }
+        showTimed()
+
+        if (editing) {
+            dlg.leadingAction("Delete") {
+                dlg.dismiss()
+                LucentCore.nDeleteCategoryRule(rule.id)
+                host.deleted("${rule.name} deleted")
+            }
+        }
         dlg.action(if (editing) "Save Changes" else "Save Rule", Btn.Primary) {
+            ruleName.error(null)
             name.error(null)
+            if (ruleName.value.isEmpty()) {
+                ruleName.error("Enter a name for this rule.")
+                ruleName.edit.requestFocus()
+                return@action
+            }
             editor.validate()?.let {
                 it.requestFocus()
                 return@action
@@ -527,8 +508,15 @@ object Dialogs {
                 name.edit.requestFocus()
                 return@action
             }
+            val limit = if (limited) mins.value.toIntOrNull() ?: -2 else -1
+            if (limited && limit !in 0..600) {
+                mins.error("0 to 600")
+                mins.edit.requestFocus()
+                return@action
+            }
             val n = LucentCore.nSaveCategoryRule(JSONObject().put("id", rule?.id ?: "").put("rules", editor.rules().toJson())
-                .put("bucket", bucket).put("category", name.value).toString())
+                .put("name", ruleName.value).put("bucket", bucket).put("category", name.value)
+                .put("limit_min", limit).put("checkin_min", checkin).toString())
             dlg.dismiss()
             host.refresh()
             if (n > 0) host.toast("Recategorized " + Ui.count(n, "activity event", "activity events"))
@@ -580,7 +568,7 @@ object Dialogs {
 
     fun deleteAll(host: MainActivity) {
         val dlg = LucentDialog(host, "Delete All Local Data")
-        dlg.add(Ui.inlineMessage(host, "Permanently delete all blocks, habits, shelf items, quotas, and statistics?", R.color.accent_pink))
+        dlg.add(Ui.inlineMessage(host, "Permanently delete all blocks, habits, shelf items, limits, and statistics?", R.color.accent_pink))
         dlg.add(Ui.text(host, "This action cannot be undone.", TextType.Small, R.color.text_secondary))
         dlg.action("Delete All Data", Btn.Destructive) {
             LucentCore.nClearAllData()

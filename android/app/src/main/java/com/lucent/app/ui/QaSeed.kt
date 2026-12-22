@@ -3,7 +3,6 @@ package com.lucent.app.ui
 import com.lucent.app.LucentCore
 import com.lucent.app.MatchRules
 import com.lucent.app.RepeatRule
-import org.json.JSONArray
 import org.json.JSONObject
 
 /**
@@ -30,25 +29,24 @@ object QaSeed {
         LucentCore.nSaveHabit(JSONObject().put("title", "Review the plan for tomorrow").put("trigger", 3).toString())
 
         fun shelf(kind: Int, title: String, progress: String = "", tiny: String = "") =
-            LucentCore.nSaveShelf(JSONObject().put("kind", kind).put("title", title).put("progress", progress).put("tiny", tiny).toString())
+            LucentCore.nSaveShelf(JSONObject().put("shelf", kind).put("title", title).put("progress", progress).put("tiny", tiny).toString())
         shelf(0, "Reply to lab partner", tiny = "Write the first sentence")
         shelf(1, "Nature documentary", "Ep 3")
         shelf(2, "Puzzle platformer", "Chapter 2")
         shelf(3, "Guitar: F chord", tiny = "Play it slowly ten times")
 
-        LucentCore.nSaveService(JSONObject().put("name", "Short-Form Video")
+        LucentCore.nSaveCategoryRule(JSONObject().put("name", "Short-Form Video")
             .put("rules", MatchRules(url = "^https://(www\\.|m\\.)?(youtube\\.com/shorts|tiktok\\.com)", pkg = "^com\\.zhiliaoapp\\.musically$").toJson())
-            .put("limit_min", 15).put("checkin_min", 5).toString())
-        LucentCore.nSaveService(JSONObject().put("name", "Social")
+            .put("bucket", 3).put("limit_min", 15).put("checkin_min", 5).toString())
+        LucentCore.nSaveCategoryRule(JSONObject().put("name", "Social")
             .put("rules", MatchRules(url = "^https://(www\\.)?(x|instagram)\\.com/", pkg = "^com\\.(twitter\\.android|instagram\\.android)$",
-                notUrl = "/direct/").toJson()).put("limit_min", 30).toString())
-        LucentCore.nSaveCategoryRule(JSONObject().put("rules", MatchRules(title = "Blender").toJson()).put("bucket", 1).put("category", "3D Art").toString())
+                notUrl = "/direct/").toJson()).put("bucket", 3).put("limit_min", 30).toString())
+        LucentCore.nSaveCategoryRule(JSONObject().put("rules", MatchRules(title = "Blender").toJson()).put("name", "Blender").put("bucket", 1).put("category", "3D Art").toString())
 
         // Yesterday's activity, for the app suggestions and the limit preview
-        val events = JSONArray()
         var at = System.currentTimeMillis() / 1000 - 86400
         fun used(app: String, title: String, minutes: Int, url: String = "") {
-            events.put(JSONObject().put("start_epoch_s", at).put("duration", minutes * 60).put("app", app).put("title", title).put("url", url))
+            LucentCore.nQaActivity(app, title, url, at, minutes * 60)
             at += minutes * 60
         }
         used("com.google.android.youtube", "YouTube", 48)
@@ -59,7 +57,6 @@ object QaSeed {
         used("com.google.android.apps.messaging", "Messages", 6)
         used("com.android.settings", "Settings", 3)
         used("com.google.android.calendar", "Calendar", 2)
-        LucentCore.nImportActivity(JSONObject().put("events", events).toString())
 
         LucentCore.startTask(study, false)
         LucentCore.nGuardSample(JSONObject().put("app", "com.android.chrome").put("label", "Chrome")

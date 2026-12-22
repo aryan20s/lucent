@@ -8,7 +8,6 @@
 #include <wtsapi32.h>
 
 #include <cstring>
-#include <fstream>
 #include <sstream>
 #include <thread>
 
@@ -61,6 +60,7 @@ AppWindow::AppWindow(bool use_memory_db) : memory_db_(use_memory_db), sched_(db_
 
     const std::string db_path = use_memory_db ? std::string(":memory:") : PlatformWin::default_db_path();
     db_.open(db_path, /*seed_if_empty=*/false);
+    if (db_.add_default_category_rules()) db_.reclassify_activity_events(db_.list_category_rules());
     settings_ = db_.load_settings();
     sched_.set_reset_hour(settings_.daily_reset_hour);
     const std::string day_b = sched_.day_bucket(now_epoch());
@@ -112,13 +112,15 @@ void AppWindow::reload_cache() {
     cal_event_hits_.clear();
     tasks_ = db_.list_tasks();
     habits_ = db_.list_habits();
+    shelf_lists_ = db_.list_shelves();
     shelves_ = db_.list_shelf_items();
-    services_ = db_.list_service_groups();
+    if (!shelf_list(shelf_id_)) shelf_id_ = shelf_lists_.empty() ? 0 : shelf_lists_.front().id;
     category_rules_ = db_.list_category_rules();
     exits_ = db_.list_emergency_exits(10);
     refresh_service_usage_cache();
     refresh_activity_summary();
     refresh_progress_summary();
+    if (page_ == NavPage::Stats && stats_mode_ == 2) refresh_category_usage();
     sync_browser_guard_policy();
     refresh_sightline();
     request_redraw();
@@ -126,21 +128,10 @@ void AppWindow::reload_cache() {
 
 void AppWindow::refresh_service_usage_cache() {
     service_used_sec_.clear();
-    service_counted_.clear();
-    service_subtitle_w_.clear();
     if (!db_.is_open()) return;
     const std::string day_b = sched_.day_bucket(now_epoch());
-    for (const auto& g : services_) {
-        service_used_sec_[g.id] = db_.compute_used_seconds(g.id, day_b);
-    }
-    // Why today's time counted: seconds per service, rule kind, app and matched text
-    service_counted_ = rule_match::counted(db_.list_usage_spans({day_b}));
-    for (const auto& g : services_) {
-        const auto ct = service_counted_.find(g.id);
-        const std::string sub = rule_match::row_subtitle(
-            g, ct != service_counted_.end() ? &ct->second : nullptr, 2,
-            [](int64_t s) { return PlatformWin::to_utf8(format_duration_hm(s)); });
-        service_subtitle_w_[g.id] = to_wide(sub);
+    for (const auto& r : category_rules_) {
+        if (r.has_limit()) service_used_sec_[r.id] = db_.compute_used_seconds(r.id, day_b);
     }
 }
 
@@ -154,19 +145,14 @@ void AppWindow::refresh_activity_summary() {
         const int days = (stats_range_ == 0) ? 1 : (stats_range_ == 1 ? 7 : 30);
         buckets = SqliteStore::compute_recent_day_buckets(now_epoch(), days, settings_.daily_reset_hour);
     }
-    const std::string filter = PlatformWin::to_utf8(in_activity_filter_);
-    auto events = db_.list_activity_events(buckets, filter);
+    store_current_activity();
+    activity_summary_ = db_.activity_summary(buckets, PlatformWin::to_utf8(in_activity_filter_));
+}
 
-    const ActivityEvent* live_ptr = activity_tracker_.current_event();
-    if (live_ptr && !filter.empty()) {
-        const std::string fl = text::to_lower_ascii(filter);
-        const bool match = text::to_lower_ascii(live_ptr->app_exe).find(fl) != std::string::npos ||
-                           text::to_lower_ascii(live_ptr->window_title).find(fl) != std::string::npos ||
-                           text::to_lower_ascii(live_ptr->domain).find(fl) != std::string::npos ||
-                           text::to_lower_ascii(live_ptr->category).find(fl) != std::string::npos;
-        if (!match) live_ptr = nullptr;
-    }
-    activity_summary_ = ActivityTracker::summarize(events, live_ptr, 12);
+// Statistics read stored time only, so the window in use is stored before they are worked out.
+void AppWindow::store_current_activity() {
+    ActivityEvent* cur = activity_tracker_.is_dirty() ? activity_tracker_.current_event_mut() : nullptr;
+    if (cur && db_.upsert_activity_event(*cur)) activity_tracker_.mark_clean();
 }
 
 void AppWindow::refresh_progress_summary() {
@@ -186,15 +172,16 @@ void AppWindow::refresh_progress_summary() {
         ? std::vector<std::string>{}
         : SqliteStore::compute_recent_day_buckets(now_s, 60, settings_.daily_reset_hour);
     const auto sessions = db_.list_session_logs(query_buckets);
-    const auto acts = db_.list_activity_events(query_buckets);
+    store_current_activity();
+    const auto acts = db_.list_hour_totals(query_buckets);
     const auto milestones = db_.list_milestone_events(query_buckets);
-    const auto spans = db_.list_usage_spans(query_buckets);
+    const auto spans = db_.list_limit_totals(query_buckets);
     const int64_t active_elapsed = (sched_.session().active && sched_.session().elapsed_seconds > 0)
         ? sched_.session().elapsed_seconds
         : 0;
     progress_summary_ = ActivityTracker::compute_progress(
-        now_s, settings_.daily_reset_hour, opts, sessions, acts, milestones, services_, spans,
-        activity_tracker_.current_event(), active_elapsed);
+        now_s, settings_.daily_reset_hour, opts, sessions, acts, milestones, category_rules_, spans,
+        nullptr, active_elapsed);
 }
 
 void AppWindow::reclassify_and_refresh() {
@@ -205,8 +192,10 @@ void AppWindow::reclassify_and_refresh() {
         cur->category = cls.category;
         cur->bucket = cls.bucket;
     }
+    refresh_service_usage_cache();
     refresh_activity_summary();
     refresh_progress_summary();
+    refresh_category_usage();
     sync_browser_guard_policy();
     request_redraw();
     if (updated > 0) {
@@ -290,7 +279,6 @@ void AppWindow::update_window_title() {
     case NavPage::Schedule: prefix = L"Schedule"; break;
     case NavPage::Shelves:  prefix = L"Shelves"; break;
     case NavPage::Stats:    prefix = L"Statistics"; break;
-    case NavPage::Guard:    prefix = L"Guard"; break;
     case NavPage::Settings: prefix = L"Settings"; break;
     }
     const std::wstring title = std::wstring(prefix) + L" — Lucent";
@@ -629,7 +617,7 @@ int AppWindow::run() {
 
         // Blink cursor at 2Hz without burning frames when idle
         if (focused_field_ != TextFieldId::None) {
-            const uint64_t phase = GetTickCount64() / 500ULL;
+            const uint64_t phase = (GetTickCount64() - caret_ms_) / 500ULL;
             if (phase != last_blink_phase_) {
                 last_blink_phase_ = phase;
                 dirty_ = true;
@@ -662,14 +650,12 @@ void AppWindow::switch_page(NavPage p) {
     scroll_y_ = 0.0f;
     scroll_target_ = 0.0f;
     focused_field_ = TextFieldId::None;
-    field_all_selected_ = false;
+    caret_to_end();
     animating_ = animations_enabled();
     if (page_ == NavPage::Stats) {
         if (stats_mode_ == 0) refresh_progress_summary();
         else if (stats_mode_ == 1) refresh_activity_summary();
-    } else if (page_ == NavPage::Guard) {
-        refresh_service_usage_cache();
-        refresh_gemini_key_status();
+        else if (stats_mode_ == 2) refresh_category_usage();
     }
     update_window_title();
     request_redraw();
@@ -707,20 +693,22 @@ void AppWindow::open_modal(ModalKind m, bool keep_edit_state) {
             comp_pad_ = settings_.default_pad;
             comp_pad_.seed = PadSynth::random_seed();
         } else if (m == ModalKind::NewShelfItem) {
-            comp_shelf_kind_ = shelf_tab_;
+            comp_shelf_id_ = shelf_id_;
             in_shelf_title_.clear();
             in_shelf_tiny_.clear();
             in_shelf_launch_.clear();
-            in_shelf_progress_ = (shelf_tab_ == 1) ? L"Ep 1" : L"";
-        } else if (m == ModalKind::NewQuota) {
-            in_quota_name_.clear();
-            set_rule_fields({});
-            in_quota_mins_ = L"15";
-            comp_quota_checkin_min_ = 0;
+            in_shelf_progress_ = (shelf_id_ == kWatchShelf) ? L"Ep 1" : L"";
+        } else if (m == ModalKind::EditShelf) {
+            in_shelf_name_.clear();
+            comp_shelf_bucket_ = 2;
         } else if (m == ModalKind::EditCategoryRule) {
             set_rule_fields({});
+            in_cat_rule_name_.clear();
             in_cat_name_ = L"Work";
             comp_cat_bucket_ = 0;
+            comp_limited_ = false;
+            in_limit_mins_ = L"15";
+            comp_checkin_min_ = 0;
         } else if (m == ModalKind::ProgressGoals) {
             comp_goal_window_ = settings_.consistency_window_days;
             comp_goal_target_pct_ = settings_.consistency_target_pct;
@@ -745,7 +733,7 @@ void AppWindow::open_modal(ModalKind m, bool keep_edit_state) {
     strict_help_hovered_ = false;
     modal_submit_attempted_ = false;
     dragging_modal_scrollbar_ = false;
-    field_all_selected_ = false;
+    caret_to_end();
     reveal_focus_ = false;
     suggest_ = AppSuggest{};
     rules_key_.clear();
@@ -755,13 +743,13 @@ void AppWindow::open_modal(ModalKind m, bool keep_edit_state) {
     rule_activity_loaded_ = false;
     rule_windows_.clear();
     rule_apps_.clear();
-    if (m == ModalKind::NewQuota || m == ModalKind::EditCategoryRule || (m == ModalKind::NewBlock && comp_more_open_)) load_rule_activity();
+    if (m == ModalKind::EditCategoryRule || (m == ModalKind::NewBlock && comp_more_open_)) load_rule_activity();
     focused_btn_hash_ = 0;
     footer_btn_hashes_.clear();
     if (m == ModalKind::NewBlock || m == ModalKind::NewHabit) focused_field_ = TextFieldId::BlockTitle;
     else if (m == ModalKind::NewShelfItem) focused_field_ = TextFieldId::ShelfTitle;
-    else if (m == ModalKind::NewQuota) focused_field_ = TextFieldId::QuotaName;
-    else if (m == ModalKind::EditCategoryRule) focused_field_ = shown_rule_fields().front();
+    else if (m == ModalKind::EditShelf) focused_field_ = TextFieldId::ShelfName;
+    else if (m == ModalKind::EditCategoryRule) focused_field_ = TextFieldId::CatRuleName;
     else if (m == ModalKind::EmergencyExit) { exit_tab_ = 0; in_exit_reason_.clear(); focused_field_ = TextFieldId::None; }
     else if (m == ModalKind::GuardAppeal) { focused_field_ = TextFieldId::AppealReason; }
     else if (m == ModalKind::CalibrateMouse) {
@@ -834,7 +822,7 @@ void AppWindow::open_edit_habit(const HabitTrigger& h) {
 
 void AppWindow::open_edit_shelf(const ShelfItem& s) {
     editing_id_ = s.id;
-    comp_shelf_kind_ = std::clamp(static_cast<int>(s.kind), 0, 3);
+    comp_shelf_id_ = s.shelf;
     in_shelf_title_ = to_wide(s.title);
     in_shelf_tiny_ = to_wide(s.tiny_action);
     in_shelf_launch_ = to_wide(s.launch_target);
@@ -842,30 +830,54 @@ void AppWindow::open_edit_shelf(const ShelfItem& s) {
     open_modal(ModalKind::NewShelfItem, /*keep_edit_state=*/true);
 }
 
-void AppWindow::open_edit_quota(const ServiceGroup& g) {
-    editing_id_ = g.id;
-    in_quota_name_ = to_wide(g.name);
-    set_rule_fields(g.rules);
-    in_quota_mins_ = std::to_wstring(std::max(0, g.daily_limit_sec / 60));
-    comp_quota_checkin_min_ = std::max(0, g.checkin_every_sec / 60);
-    open_modal(ModalKind::NewQuota, /*keep_edit_state=*/true);
+const Shelf* AppWindow::shelf_list(int id) const {
+    const auto it = std::find_if(shelf_lists_.begin(), shelf_lists_.end(), [&](const Shelf& s) { return s.id == id; });
+    return it == shelf_lists_.end() ? nullptr : &*it;
+}
+
+int AppWindow::editing_shelf_list() const {
+    return editing_id_.empty() ? -1 : std::stoi(editing_id_);
+}
+
+void AppWindow::open_edit_shelf_list(const Shelf& s) {
+    editing_id_ = std::to_string(s.id);
+    in_shelf_name_ = to_wide(s.name);
+    comp_shelf_bucket_ = std::clamp(static_cast<int>(s.bucket), 0, 2);
+    open_modal(ModalKind::EditShelf, /*keep_edit_state=*/true);
+}
+
+void AppWindow::delete_shelf_list(const Shelf& shelf) {
+    std::vector<ShelfItem> items;
+    for (const auto& i : shelves_) if (i.shelf == shelf.id) items.push_back(i);
+    const std::wstring with = items.empty() ? L"" : L" and " + std::to_wstring(items.size()) + (items.size() == 1 ? L" item" : L" items");
+    delete_with_undo(to_wide(shelf.name) + with + L" deleted",
+        [this, id = shelf.id]() { db_.delete_shelf(id); reload_cache(); },
+        [this, shelf, items]() {
+            db_.upsert_shelf(shelf);
+            for (const auto& i : items) db_.upsert_shelf_item(i);
+            shelf_id_ = shelf.id;
+            reload_cache();
+        });
 }
 
 void AppWindow::open_edit_category_rule(const CategoryRule& r) {
     editing_id_ = r.id;
     set_rule_fields(r.rules);
+    in_cat_rule_name_ = to_wide(r.name);
     in_cat_name_ = to_wide(r.category.empty() ? "Work" : r.category);
     if (r.category == "Mindless Drift") comp_cat_bucket_ = 3;
     else if (r.bucket == LifeBucket::Hobby) comp_cat_bucket_ = 1;
     else if (r.bucket == LifeBucket::Fun) comp_cat_bucket_ = 2;
     else comp_cat_bucket_ = 0;
-
+    comp_limited_ = r.has_limit();
+    in_limit_mins_ = comp_limited_ ? std::to_wstring(r.daily_limit_sec / 60) : L"15";
+    comp_checkin_min_ = std::max(0, r.checkin_every_sec / 60);
     open_modal(ModalKind::EditCategoryRule, /*keep_edit_state=*/true);
 }
 
 void AppWindow::open_quick_categorize(const std::string& label, bool is_site,
                                       const std::string& current_cat, LifeBucket current_bucket) {
-    // An app or site that already has a rule of its own opens that rule
+    // The rule it falls under opens, or a new one for it
     for (const auto& r : category_rules_) {
         if (rule_match::names_activity(r.rules, label, is_site)) {
             open_edit_category_rule(r);
@@ -874,6 +886,7 @@ void AppWindow::open_quick_categorize(const std::string& label, bool is_site,
     }
     CategoryRule fresh{};
     fresh.rules = rule_match::rules_for_activity(label, is_site);
+    if (rule_match::has_rules(fresh.rules)) fresh.name = categories::default_name(fresh.rules);
     fresh.category = (current_cat.empty() || current_cat == "Uncategorized") ? "Work" : current_cat;
     fresh.bucket = current_bucket;
     open_edit_category_rule(fresh);
@@ -883,12 +896,6 @@ void AppWindow::close_modal() {
     win_tel_.stop_calibration();
     editing_id_.clear();
     modal_submit_attempted_ = false;
-    if (modal_ == ModalKind::EditCategoryRule && return_to_categories_modal_) {
-        return_to_categories_modal_ = false;
-        open_modal(ModalKind::CategoryRules);
-        return;
-    }
-    return_to_categories_modal_ = false;
     mm_.open = false;
     suggest_ = AppSuggest{};
     rule_windows_.clear();
@@ -903,7 +910,7 @@ void AppWindow::close_modal() {
     focused_field_ = TextFieldId::None;
     focused_btn_hash_ = 0;
     footer_btn_hashes_.clear();
-    field_all_selected_ = false;
+    caret_to_end();
     request_redraw();
 }
 
@@ -1007,8 +1014,8 @@ void AppWindow::on_one_second_tick() {
     prev_idle_sec_ = idle;
 
     refresh_sightline();
-    // Only redraw if visible AND a live readout (Today timer, Stats, or Guard) changed!
-    if (!in_tray_ && (page_ == NavPage::Today || page_ == NavPage::Stats || page_ == NavPage::Guard)) {
+    // Only redraw if visible AND a live readout (Today timer or Stats) changed!
+    if (!in_tray_ && (page_ == NavPage::Today || page_ == NavPage::Stats)) {
         request_redraw();
     }
     // The calendar's clock line moves once a minute
@@ -1034,7 +1041,7 @@ void AppWindow::sample_activity_and_guard(bool from_win_event) {
                 ? sched_.session().definition_of_done
                 : sched_.session().tiny_action;
             dispatch_async_gemini_check(GuardEngine::session_context_cluster(sched_.session()), dod,
-                                        offline_shield_target_, /*update_tester_ui=*/false);
+                                        offline_shield_target_);
         }
         return;
     }
@@ -1077,9 +1084,10 @@ void AppWindow::sample_activity_and_guard(bool from_win_event) {
     tgt.domain = live_snap_.domain;
     tgt.url = live_snap_.url;
 
-    const auto matched_svc = live_snap_.is_afk ? std::nullopt : GuardEngine::find_matching_service(services_, tgt);
-    const ServiceGroup* svc = matched_svc ? &matched_svc->service : nullptr;
-    live_match_ = matched_svc;
+    const auto matched_svc = live_snap_.is_afk ? std::nullopt : GuardEngine::find_matching_service(category_rules_, tgt);
+    const CategoryRule* svc = matched_svc ? &matched_svc->service : nullptr;
+    if (!live_snap_.is_afk && !tgt.app_exe.empty() && text::to_lower_ascii(tgt.app_exe) != "lucent.exe") last_target_ = tgt;
+    if (!in_tray_ && page_ == NavPage::Stats && stats_mode_ == 2) refresh_last_window();
 
     // Build effective used-seconds map (cached DB seconds + unflushed live RAM delta)
     std::unordered_map<std::string, int64_t> eff_used = service_used_sec_;
@@ -1090,13 +1098,10 @@ void AppWindow::sample_activity_and_guard(bool from_win_event) {
     const bool util_open = (utility_unlock_until_epoch_ > now_s);
     const GuardDecision dec = live_snap_.is_afk
         ? GuardDecision{}
-        : GuardEngine::evaluate(tgt, sched_.session(), services_, eff_used, category_rules_, guard_cache_, util_open,
+        : GuardEngine::evaluate(tgt, sched_.session(), category_rules_, eff_used, guard_cache_, util_open,
                                 &offline_blocked_);
 
-    const bool exempt_span = (dec.source == "task-whitelist") ||
-                             (svc && svc->exempt_when_on_task &&
-                              dec.verdict == GuardVerdict::Allow &&
-                              (dec.source == "cache" || dec.source == "hydrogen"));
+    const bool exempt_span = dec.source == "task-whitelist";
     // Usage check-in: at each mark the service's timer pauses until the check-in is answered
     int checkin_mark = 0;
     if (settings_.guard_enforcement_enabled && svc && !exempt_span &&
@@ -1106,7 +1111,7 @@ void AppWindow::sample_activity_and_guard(bool from_win_event) {
     set_pending_checkin(checkin_mark > 0 ? svc->id : std::string(), checkin_mark);
 
     auto finished_span = guard_engine_.tick_usage_span(
-        now_s, day_b, "windows-pc", checkin_mark > 0 ? std::nullopt : matched_svc, live_snap_.app_exe,
+        now_s, day_b, db_.device_id(), checkin_mark > 0 ? std::nullopt : matched_svc, live_snap_.app_exe,
         live_snap_.is_afk, exempt_span);
     if (finished_span.has_value()) {
         db_.add_usage_span(*finished_span);
@@ -1119,7 +1124,7 @@ void AppWindow::sample_activity_and_guard(bool from_win_event) {
         const std::string dod = !sched_.session().definition_of_done.empty()
             ? sched_.session().definition_of_done
             : sched_.session().tiny_action;
-        dispatch_async_gemini_check(ctx, dod, tgt, /*update_tester_ui=*/false);
+        dispatch_async_gemini_check(ctx, dod, tgt);
     }
 
     // Browser tab-level delegation: when the Lucent browser extension is active, it shows blocks and
@@ -1214,7 +1219,7 @@ void AppWindow::sample_activity_and_guard(bool from_win_event) {
         }
     }
 
-    if (from_win_event && !in_tray_ && (page_ == NavPage::Guard || (page_ == NavPage::Stats && stats_mode_ <= 1))) {
+    if (from_win_event && !in_tray_ && page_ == NavPage::Stats && stats_mode_ <= 2) {
         request_redraw();
     }
 }
@@ -1227,11 +1232,8 @@ void AppWindow::sync_browser_guard_policy() {
     pol.enforcement_enabled = settings_.guard_enforcement_enabled;
     pol.utility_unlocked = (utility_unlock_until_epoch_ > now_s);
     pol.session = sched_.session();
-    pol.services = services_;
     pol.used_sec_by_service = service_used_sec_;
-    for (const auto& g : services_) {
-        pol.used_sec_by_service[g.id] += guard_engine_.open_span_extra_seconds(g.id, day_b);
-    }
+    for (auto& [id, used] : pol.used_sec_by_service) used += guard_engine_.open_span_extra_seconds(id, day_b);
     pol.category_rules = category_rules_;
     pol.cache_entries = guard_cache_.list_entries(256);
     pol.offline_blocked = offline_blocked_;
@@ -1410,7 +1412,7 @@ void AppWindow::submit_guard_appeal() {
 }
 
 void AppWindow::dispatch_async_gemini_check(const std::string& ctx, const std::string& dod,
-                                            const GuardTarget& tgt, bool update_tester_ui) {
+                                            const GuardTarget& tgt) {
     if (qa_mode_ || !gemini_key_available_ || !hwnd_) return;
     // Key on the enriched target, exactly as GuardEngine::evaluate() looks it up
     const GuardTarget etgt = GuardEngine::enrich_target(tgt);
@@ -1434,7 +1436,7 @@ void AppWindow::dispatch_async_gemini_check(const std::string& ctx, const std::s
     HWND target_hwnd = hwnd_;
     auto alive = ai_alive_;
 
-    std::thread([this, alive, target_hwnd, ctx, dod, tgt, active_task_id, url_or_app, title, target_key, norm, update_tester_ui]() {
+    std::thread([this, alive, target_hwnd, ctx, dod, tgt, active_task_id, url_or_app, title, target_key, norm]() {
         const std::string req_json = GeminiClient::build_guard_decision_request(ctx, dod, url_or_app, title);
         auto resp = GeminiWinHttp::post_json(GeminiClient::decisions_endpoint(), req_json);
         if (resp.has_value() && GeminiClient::is_valid_decision_response(*resp)) {
@@ -1444,14 +1446,14 @@ void AppWindow::dispatch_async_gemini_check(const std::string& ctx, const std::s
             if (!alive->load()) return;
             std::lock_guard<std::mutex> lock(ai_mu_);
             ai_inflight_.erase(norm);
-            ai_completed_.push_back(PendingGeminiResult{ge, tgt, active_task_id, norm, update_tester_ui});
+            ai_completed_.push_back(PendingGeminiResult{ge, tgt, active_task_id, norm});
             PostMessageW(target_hwnd, kMsgGeminiResult, 0, 0);
         } else {
             // Any failure (no network, timeout, HTTP error, bad key) blocks the target in memory.
             // The in-flight timestamp stays, so the next retry waits out the 30 s throttle.
             if (!alive->load()) return;
             std::lock_guard<std::mutex> lock(ai_mu_);
-            ai_failed_.push_back(PendingGeminiFailure{norm, update_tester_ui});
+            ai_failed_.push_back(PendingGeminiFailure{norm});
             PostMessageW(target_hwnd, kMsgGeminiResult, 0, 0);
         }
     }).detach();
@@ -1497,11 +1499,6 @@ void AppWindow::process_completed_gemini_results() {
             if (sched_.session().active) {
                 offline_blocked_.insert(f.norm_key);
             }
-            if (f.update_tester_ui) {
-                guard_test_allowed_ = false;
-                guard_test_result_ = L"Offline \u2014 blocked until Gemini is reachable";
-                request_redraw();
-            }
         }
         sync_browser_guard_policy();
     }
@@ -1519,13 +1516,6 @@ void AppWindow::process_completed_gemini_results() {
                         audio_muter_.unmute_app(item.target.app_exe);
                     }
                 }
-            }
-            if (item.update_tester_ui) {
-                guard_test_allowed_ = (item.entry.verdict == GuardVerdict::Allow);
-                guard_test_result_ = to_wide(
-                    std::string(guard_test_allowed_ ? "Allowed by " : "Blocked by ") +
-                    item.entry.source + " (" + std::to_string(static_cast<int>(item.entry.confidence * 100.0f)) + "%)");
-                request_redraw();
             }
         }
         sync_browser_guard_policy();
@@ -1602,48 +1592,6 @@ void AppWindow::process_completed_gemini_results() {
         exits_ = db_.list_emergency_exits(10);
         request_redraw();
     }
-}
-
-void AppWindow::import_activitywatch_file() {
-    const std::wstring path = PlatformWin::browse_open_json_dialog(hwnd_);
-    if (path.empty()) return;
-    std::ifstream ifs(PlatformWin::to_utf8(path), std::ios::binary);
-    if (!ifs) {
-        show_toast(L"Could not open the selected file. Check file permissions and try again.");
-        return;
-    }
-    std::ostringstream ss;
-    ss << ifs.rdbuf();
-    auto events = ActivityTracker::import_activitywatch_json(ss.str(), settings_.daily_reset_hour, category_rules_);
-    if (events.empty()) {
-        show_toast(L"No ActivityWatch events found. Export a bucket JSON file and try again.");
-        return;
-    }
-    const int n = db_.insert_activity_events_bulk(events);
-    refresh_activity_summary();
-    request_redraw();
-    show_toast(L"Imported " + std::to_wstring(n) + L" activity events");
-}
-
-void AppWindow::export_activity_file() {
-    bool is_csv = false;
-    const std::wstring path = PlatformWin::browse_save_activity_dialog(hwnd_, is_csv);
-    if (path.empty()) return;
-    flush_dirty_state(/*finalize_open_intervals=*/false);
-    std::vector<std::string> buckets;
-    if (stats_range_ != 3) {
-        const int days = (stats_range_ == 0) ? 1 : (stats_range_ == 1 ? 7 : 30);
-        buckets = SqliteStore::compute_recent_day_buckets(now_epoch(), days, settings_.daily_reset_hour);
-    }
-    const auto events = db_.list_activity_events(buckets, PlatformWin::to_utf8(in_activity_filter_));
-    const std::string data = is_csv ? ActivityTracker::export_csv(events) : ActivityTracker::export_json(events);
-    std::ofstream ofs(PlatformWin::to_utf8(path), std::ios::binary);
-    if (!ofs) {
-        show_toast(L"Could not write the export file. Choose a writable folder and try again.");
-        return;
-    }
-    ofs.write(data.data(), static_cast<std::streamsize>(data.size()));
-    show_toast(L"Exported " + std::to_wstring(events.size()) + (is_csv ? L" events (CSV)" : L" events (JSON)"));
 }
 
 bool AppWindow::step_animations(float dt) {
@@ -1967,6 +1915,16 @@ LRESULT AppWindow::handle_message(UINT msg, WPARAM wp, LPARAM lp) {
         if (LOWORD(lp) == HTCLIENT && (cal_cursor_ns_ || cal_drag_.mode == CalDragMode::Resize)) {
             SetCursor(LoadCursorW(nullptr, IDC_SIZENS));
             return TRUE;
+        }
+        if (LOWORD(lp) == HTCLIENT) {
+            POINT pt{};
+            if (GetCursorPos(&pt) && ScreenToClient(hwnd_, &pt)) {
+                const float scale = 96.0f / dpi_;
+                if (dragging_text_ || over_text_field(static_cast<float>(pt.x) * scale, static_cast<float>(pt.y) * scale)) {
+                    SetCursor(LoadCursorW(nullptr, IDC_IBEAM));
+                    return TRUE;
+                }
+            }
         }
         return DefWindowProcW(hwnd_, msg, wp, lp);
     case WM_MOUSEMOVE: {

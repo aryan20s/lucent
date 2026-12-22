@@ -21,11 +21,13 @@ add_library(lucent_core STATIC
     src/gemini_client.cpp
     src/state_store.cpp
     src/sqlite_store.cpp
+    src/activity_files.cpp
     src/scheduler.cpp
     src/recurrence.cpp
     src/activity.cpp
     src/guard_engine.cpp
     src/rule_match.cpp
+    src/categories.cpp
     src/text_util.cpp
 )
 
