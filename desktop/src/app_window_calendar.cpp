@@ -292,7 +292,7 @@ void AppWindow::cal_clear_selection() {
 }
 
 void AppWindow::cal_close_popovers() {
-    if (focused_field_ == TextFieldId::QuickTitle) {
+    if (focused_field_ == TextFieldId::QuickTitle || focused_field_ == TextFieldId::QuickStep) {
         focused_field_ = TextFieldId::None;
         caret_to_end();
     }
@@ -326,6 +326,9 @@ void AppWindow::mini_month_pick(int64_t day) {
         break;
     case MiniMonthTarget::UntilDay:
         comp_until_ = day;
+        break;
+    case MiniMonthTarget::DueDay:
+        comp_due_day_ = day_key(day);
         break;
     }
     mm_.open = false;
@@ -424,11 +427,18 @@ void AppWindow::cal_delete_selected(D2D1_RECT_F place_at) {
 void AppWindow::cal_quick_add_commit() {
     if (!cal_qa_.open) return;
     const std::string title = text::trim_ascii(PlatformWin::to_utf8(in_quick_title_));
-    if (title.empty()) return;
+    const std::string step = first_step(PlatformWin::to_utf8(in_quick_step_));
+    if (title.empty() || step.empty()) { // Enter goes on to what is missing
+        focused_field_ = title.empty() ? TextFieldId::QuickTitle : TextFieldId::QuickStep;
+        caret_to_end();
+        request_redraw();
+        return;
+    }
     const CalQuickAdd q = cal_qa_;
     TaskBlock t{};
     t.id = SqliteStore::generate_id("t");
     t.title = title;
+    t.tiny_action = step;
     t.start_time = hhmm_of(q.start);
     t.duration_minutes = std::max(5, q.end - q.start);
     t.end_time = SchedulerEngine::compute_end_hhmm(t.start_time, t.duration_minutes);
@@ -440,6 +450,7 @@ void AppWindow::cal_quick_add_commit() {
     db_.upsert_task(t);
     cal_close_popovers();
     in_quick_title_.clear();
+    in_quick_step_.clear();
     reload_cache();
     cal_select(t.id, q.day, q.day);
 }
@@ -1500,13 +1511,15 @@ void AppWindow::draw_cal_popovers(float w, float h) {
     };
 
     if (cal_qa_.open) {
-        constexpr float ph = 14.0f + 34.0f + 10.0f + 18.0f + 10.0f + 28.0f + 14.0f + kButtonH + 14.0f;
+        constexpr float ph = 14.0f + 34.0f + 8.0f + 34.0f + 10.0f + 18.0f + 10.0f + 28.0f + 14.0f + kButtonH + 14.0f;
         const D2D1_RECT_F p = place_beside(cal_qa_.ghost, kQuickAddW, ph, w, h);
         cal_qa_rect_ = p;
         frame(p, "qa_eat");
         const float l = p.left + 14.0f, r = p.right - 14.0f;
         float y = p.top + 14.0f;
         draw_text_input(D2D1::RectF(l, y, r, y + 34.0f), TextFieldId::QuickTitle, in_quick_title_, L"Title");
+        y += 34.0f + 8.0f;
+        draw_text_input(D2D1::RectF(l, y, r, y + 34.0f), TextFieldId::QuickStep, in_quick_step_, L"First 5-minute step");
         y += 34.0f + 10.0f;
         const int64_t today = local_day_of(now_epoch());
         draw_text(W(date_word(cal_qa_.day, today) + ", " + hhmm_of(cal_qa_.start) + " – " + hhmm_of(cal_qa_.end)),
@@ -1515,13 +1528,15 @@ void AppWindow::draw_cal_popovers(float w, float h) {
         draw_segmented(D2D1::RectF(l, y, r, y + 28.0f), {L"Work", L"Hobby", L"Fun"}, cal_qa_.bucket, "qa_b_",
                        [this](int i) { cal_qa_.bucket = i; });
         y += 28.0f + 14.0f;
-        const bool can_add = !text::trim_ascii(PlatformWin::to_utf8(in_quick_title_)).empty();
+        const bool can_add = !text::trim_ascii(PlatformWin::to_utf8(in_quick_title_)).empty() && !first_step(PlatformWin::to_utf8(in_quick_step_)).empty();
         draw_button(D2D1::RectF(r - 96.0f, y, r, y + kButtonH), L"Add Block", "qa_add", 1, [this]() { cal_quick_add_commit(); }, can_add);
         draw_button(D2D1::RectF(r - 96.0f - 8.0f - 118.0f, y, r - 96.0f - 8.0f, y + kButtonH), L"More Options…", "qa_more", 0, [this]() {
             const CalQuickAdd q = cal_qa_;
             const std::wstring title = in_quick_title_;
             cal_close_popovers();
+            const std::wstring step = in_quick_step_;
             open_new_block(q.day, q.start, q.end - q.start, q.bucket, title);
+            in_block_tiny_ = step;
         });
     } else {
         cal_qa_rect_ = D2D1::RectF(0, 0, 0, 0);
@@ -1750,6 +1765,7 @@ void AppWindow::cal_mouse_up(float x, float y) {
         cal_clear_selection();
         cal_qa_ = CalQuickAdd{true, cal_first_ + d.day_idx, s, e, 0, {}};
         in_quick_title_.clear();
+        in_quick_step_.clear();
         focused_field_ = TextFieldId::QuickTitle;
         caret_to_end();
         request_redraw();
@@ -1855,7 +1871,7 @@ bool AppWindow::cal_key(WPARAM vk, bool ctrl, bool shift) {
         }
         return false;
     }
-    if (focused_field_ == TextFieldId::QuickTitle) {
+    if (focused_field_ == TextFieldId::QuickTitle || focused_field_ == TextFieldId::QuickStep) {
         if (vk == VK_RETURN) { cal_quick_add_commit(); return true; }
         return false;
     }

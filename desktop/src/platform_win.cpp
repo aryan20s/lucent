@@ -59,6 +59,7 @@ bool PlatformWin::launch_target(const std::string& target_utf8) {
         }
     }
 
+    AllowSetForegroundWindow(ASFW_ANY); // started from a card that has no focus to hand on
     HINSTANCE res = ShellExecuteW(
         nullptr,
         L"open",

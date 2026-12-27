@@ -530,9 +530,12 @@ bool AppWindow::run_visual_qa(const std::wstring& out_dir) {
         on_mouse_up(sx, min_y(11 * 60 + 58));
         const bool qa_open = cal_qa_.open && cal_qa_.day == sat && cal_qa_.start == 11 * 60 && cal_qa_.end == 12 * 60;
         in_quick_title_ = L"QA Created";
+        cal_quick_add_commit(); // without a first step it asks for one
+        const bool asks_step = cal_qa_.open && focused_field_ == TextFieldId::QuickStep;
+        in_quick_step_ = L"Open it";
         cal_quick_add_commit();
         const TaskBlock* created = find_task("QA Created");
-        const bool create_ok = qa_open && created && created->start_date == day_key(sat) && created->start_time == "11:00" &&
+        const bool create_ok = qa_open && asks_step && created && created->start_date == day_key(sat) && created->start_time == "11:00" &&
                                created->duration_minutes == 60;
         rep << "drag_create_quick_add=" << (create_ok ? "true" : "false") << "\n";
         settle_and_snap(L"12l_schedule_selected_weekend");
@@ -757,8 +760,112 @@ bool AppWindow::run_visual_qa(const std::wstring& out_dir) {
     settle_and_snap(L"19c_modal_adjust_block");
     if (!tasks_.empty()) adjust_task_id_ = tasks_.front().id;
     settle_and_snap(L"19c2_modal_adjust_delayed_block");
-    open_modal(ModalKind::SoftBlockEnd);
-    settle_and_snap(L"19d_modal_block_complete");
+    open_modal(ModalKind::PauseBlock);
+    in_pause_note_ = L"Problem 4, part b";
+    settle_and_snap(L"19d_modal_pause");
+    pause_stops_ = true;
+    in_pause_note_.clear();
+    submit_active_modal();
+    settle_and_snap(L"19d2_modal_not_finished");
+    shelf_id_ = 0;
+    open_modal(ModalKind::NewShelfItem);
+    in_shelf_title_ = L"Lab report";
+    comp_due_day_ = day_key(local_day_of(now_epoch()) + 1);
+    submit_active_modal();
+    settle_and_snap(L"19d3_modal_todo_item_due");
+    // Plan Today, empty of nothing, then with something of each kind (isolated :memory: QA DB only)
+    {
+        const int64_t today = logical_today(now_epoch());
+        const std::string a = planner_.add("Pay the electricity bill", "Open the banking site", day_key(today));
+        const std::string b = planner_.add("Call the dentist", "Find the number", day_key(today + 4));
+        const std::string c = planner_.add("Sort the desk drawer", "", "");
+        TaskBlock y{};
+        y.id = "qa_yday"; y.title = "Lab report, results section"; y.start_date = day_key(today - 1); y.start_time = "16:00";
+        y.duration_minutes = 45; y.tiny_action = "Paste the table";
+        db_.upsert_task(y);
+        close_modal();
+        reload_cache();
+        const ActiveSession running = sched_.session();
+        sched_.session() = ActiveSession{};
+        page_ = NavPage::Today;
+        settle_and_snap(L"20_today_todo");
+        in_capture_ = L"Return library books by Friday";
+        focused_field_ = TextFieldId::CaptureStep;
+        reveal_focus_ = true;
+        render(true);
+        scroll_y_ = scroll_target_;
+        settle_and_snap(L"20b_today_todo_adding", /*reset_scroll=*/false);
+        in_capture_.clear();
+        open_plan(/*cover=*/false);
+        settle_and_snap(L"21_plan");
+        plan_toggle(a);
+        plan_toggle("qa_yday");
+        plan_toggle(c);
+        settle_and_snap(L"21b_plan_picked");
+        plan_commit(true); // the third still needs its first step
+        settle_and_snap(L"21c_plan_step_missing");
+        resize_win(740, 540);
+        reveal_focus_ = true;
+        render(true);
+        scroll_y_ = scroll_target_;
+        settle_and_snap(L"21d_plan_small", /*reset_scroll=*/false);
+        resize_win(1060, 700);
+        plan_cover_ = true;
+        resize_win(GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN));
+        settle_and_snap(L"21e_plan_full_screen");
+        resize_win(1060, 700);
+        days_off_.left = 0;
+        settle_and_snap(L"21f_plan_no_days_off");
+        plan_cover_ = false;
+        resize_win(1060, 700);
+        close_plan();
+
+        db_.set_day_off(sched_.day_bucket(now_epoch()), true);
+        settings_.off_duty = true;
+        reload_cache();
+        settle_and_snap(L"20c_today_day_off");
+        db_.set_day_off(sched_.day_bucket(now_epoch()), false);
+        settings_.off_duty = false;
+        reload_cache();
+        days_off_.worked_today = false;
+        open_modal(ModalKind::ShutdownRitual);
+        settle_and_snap(L"19e2_modal_park_costs_day");
+        days_off_.left = 0;
+        settle_and_snap(L"19e3_modal_park_no_days_off");
+        close_modal();
+
+        const auto snap_card = [&](const wchar_t* name) {
+            DwmFlush();
+            Sleep(80);
+            const float sc = reminder_win_.dpi_scale();
+            const D2D1_RECT_F p = reminder_win_.panel_rect_dip();
+            reminder_win_.save_last_frame_bmp(out_dir + L"\\" + name + L".bmp",
+                RECT{static_cast<LONG>(p.left * sc) - 10, static_cast<LONG>(p.top * sc) - 10, static_cast<LONG>(p.right * sc) + 10, static_cast<LONG>(p.bottom * sc) + 10});
+            reminder_win_.hide_reminder(/*immediate=*/true);
+        };
+        prompt_what_next(); snap_card(L"22_prompt_next");
+        prompt_due(planner_.waiting(now_epoch())); snap_card(L"22f_prompt_due");
+        {
+            ReminderEvent e{};
+            e.title = "Anki"; e.tiny_action = "One card"; e.is_habit = true; e.trigger_reason = "Missed at 09:00";
+            missed_ = {e, e, e, e, e};
+            missed_[1].title = "Lab report"; missed_[2].title = "Laundry";
+            prompt_missed(); snap_card(L"22g_prompt_missed");
+        }
+        for (int i = 0; i < 50 * 60; ++i) time_check_.on_second(i, false, false, "youtube.com");
+        prompt_start_something(false); snap_card(L"22b_prompt_time_check");
+        prompt_start_something(true); snap_card(L"22c_prompt_break_over");
+        sched_.session() = running;
+        prompt_block_end(); snap_card(L"22d_prompt_time_up");
+        sched_.session().tiny_mode = true;
+        prompt_block_end(); snap_card(L"22h_prompt_five_minutes_up");
+        sched_.session().tiny_mode = running.tiny_mode;
+        prompt_paused(); snap_card(L"22e_prompt_paused");
+        time_check_.reset();
+        for (const auto& id : {a, b, c}) db_.delete_shelf_item(id);
+        db_.delete_task("qa_yday");
+        reload_cache();
+    }
     shutdown_show_sugg_ = false;
     open_modal(ModalKind::ShutdownRitual);
     settle_and_snap(L"19e_modal_park_close");

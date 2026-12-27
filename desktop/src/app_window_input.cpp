@@ -40,6 +40,14 @@ std::wstring* AppWindow::active_field_buffer() {
     case TextFieldId::RepeatEvery:    return &in_rep_every_;
     case TextFieldId::RepeatCount:    return &in_rep_count_;
     case TextFieldId::QuickTitle:     return &in_quick_title_;
+    case TextFieldId::QuickStep:      return &in_quick_step_;
+    case TextFieldId::Capture:        return &in_capture_;
+    case TextFieldId::CaptureStep:    return &in_capture_step_;
+    case TextFieldId::PlanStep:       return &in_plan_step_;
+    case TextFieldId::PauseNote:      return &in_pause_note_;
+    case TextFieldId::PlanTime:       return &in_plan_time_;
+    case TextFieldId::HoursFrom:      return &in_hours_from_;
+    case TextFieldId::HoursTo:        return &in_hours_to_;
     default: return rule_field_buffer(focused_field_);
     }
 }
@@ -47,6 +55,8 @@ std::wstring* AppWindow::active_field_buffer() {
 void AppWindow::field_text_changed() {
     if (focused_field_ == TextFieldId::ActivityFilter) refresh_activity_summary();
     else if (focused_field_ == TextFieldId::CategorySearch) refresh_category_view();
+    else if (focused_field_ == TextFieldId::PlanTime) plan_time_edited();
+    else if (focused_field_ == TextFieldId::HoursFrom || focused_field_ == TextFieldId::HoursTo) task_hours_edited();
     rule_text_edited();
 }
 
@@ -73,6 +83,8 @@ void AppWindow::cycle_modal_field(bool reverse) {
         order = {TextFieldId::ShelfTitle, TextFieldId::ShelfProgress, TextFieldId::ShelfTiny, TextFieldId::ShelfLaunch};
     } else if (modal_ == ModalKind::EditShelf) {
         order = {TextFieldId::ShelfName};
+    } else if (modal_ == ModalKind::PauseBlock) {
+        order = {TextFieldId::PauseNote};
     } else if (modal_ == ModalKind::EmergencyExit && exit_tab_ == 1) {
         order = {TextFieldId::ExitReason};
     } else if (modal_ == ModalKind::CalibrateMouse) {
@@ -151,6 +163,9 @@ std::wstring AppWindow::validate_active_modal(TextFieldId* field) const {
         at = TextFieldId::None;
         const std::string rule_problem = repeat_rule_problem(composer_rule(), comp_date_);
         if (!rule_problem.empty()) return to_wide(rule_problem);
+        at = TextFieldId::BlockTiny;
+        if (first_step(PlatformWin::to_utf8(in_block_tiny_)).empty()) return L"Write the first 5-minute step.";
+        at = TextFieldId::None;
         if (comp_strict_ != Strictness::L1_Gentle) {
             const RulesProblem rp = rule_fields_problem(&at);
             if (!rp.message.empty()) return to_wide(rp.message);
@@ -160,9 +175,17 @@ std::wstring AppWindow::validate_active_modal(TextFieldId* field) const {
         if (PlatformWin::to_utf8(in_block_title_).empty()) return L"Enter a title for this habit.";
         at = TextFieldId::BlockTime;
         if (comp_habit_trigger_ == TriggerType::Clock && composer_start_min() < 0) return L"Use 24-hour time, for example 19:00.";
+        at = TextFieldId::BlockTiny;
+        if (first_step(PlatformWin::to_utf8(in_block_tiny_)).empty()) return L"Write the first 5-minute step.";
     } else if (modal_ == ModalKind::NewShelfItem) {
         at = TextFieldId::ShelfTitle;
         if (PlatformWin::to_utf8(in_shelf_title_).empty()) return L"Enter a title for this item.";
+        at = TextFieldId::ShelfTiny;
+        const Shelf* on = shelf_list(comp_shelf_id_);
+        if (on && on->bucket == LifeBucket::Work && first_step(PlatformWin::to_utf8(in_shelf_tiny_)).empty()) return L"Write the first 5-minute step.";
+    } else if (modal_ == ModalKind::PauseBlock) {
+        at = TextFieldId::PauseNote;
+        if (first_step(PlatformWin::to_utf8(in_pause_note_)).empty()) return L"Write where to pick this up again.";
     } else if (modal_ == ModalKind::EmergencyExit && exit_tab_ == 1) {
         at = TextFieldId::ExitReason;
         if (text::trim_ascii(PlatformWin::to_utf8(in_exit_reason_)).size() < 4) return L"Add a short reason for ending the block.";
@@ -316,9 +339,12 @@ void AppWindow::submit_active_modal() {
         s.shelf = comp_shelf_id_;
         s.title = title;
         s.progress_cursor = PlatformWin::to_utf8(in_shelf_progress_);
-        s.tiny_action = in_shelf_tiny_.empty() ? "Start for 5 minutes" : PlatformWin::to_utf8(in_shelf_tiny_);
+        s.tiny_action = first_step(PlatformWin::to_utf8(in_shelf_tiny_));
+        const Shelf* on = shelf_list(comp_shelf_id_);
+        s.due_day = on && on->bucket == LifeBucket::Work ? comp_due_day_ : std::string();
         s.launch_target = PlatformWin::to_utf8(in_shelf_launch_);
         db_.upsert_shelf_item(s);
+        planner_.mark_due({{s.id, false, {}, {}, {}, 0, s.due_day, {}}}, now_epoch()); // whoever set the date knows
         shelf_id_ = comp_shelf_id_;
         in_shelf_title_.clear(); in_shelf_tiny_.clear(); in_shelf_launch_.clear(); in_shelf_progress_.clear();
         reload_cache();
@@ -364,6 +390,13 @@ void AppWindow::submit_active_modal() {
         persist_settings();
         refresh_progress_summary();
         close_modal();
+    } else if (modal_ == ModalKind::PauseBlock) {
+        sched_.note_next_step(first_step(PlatformWin::to_utf8(in_pause_note_)));
+        const bool stop = pause_stops_;
+        close_modal();
+        if (stop) finish_block(/*done=*/false);
+        else pause_for(pause_minutes_);
+        reload_cache();
     } else if (modal_ == ModalKind::EmergencyExit && exit_tab_ == 1) {
         submit_emergency_exit();
     } else if (modal_ == ModalKind::GuardAppeal) {
@@ -596,6 +629,7 @@ void AppWindow::on_key_down(WPARAM vk) {
         return;
     }
 
+    if (plan_open_ && plan_key(vk, shift)) return;
     if (app_suggestions_key(vk)) return; // the innermost layer first
     if (vk == VK_ESCAPE && mm_.open) {
         mm_.open = false; // the innermost layer first
@@ -625,7 +659,14 @@ void AppWindow::on_key_down(WPARAM vk) {
         }
         if (field_edit_key(vk, ctrl, shift)) return;
         if (vk == VK_TAB) {
-            cycle_modal_field(shift);
+            const bool adding = modal_ == ModalKind::None && (focused_field_ == TextFieldId::Capture || focused_field_ == TextFieldId::CaptureStep);
+            const bool quick = focused_field_ == TextFieldId::QuickTitle || focused_field_ == TextFieldId::QuickStep;
+            if (focused_field_ == TextFieldId::HoursFrom || focused_field_ == TextFieldId::HoursTo) {
+                focused_field_ = focused_field_ == TextFieldId::HoursFrom ? TextFieldId::HoursTo : TextFieldId::HoursFrom;
+                select_all_text();
+            } else if (quick) focused_field_ = focused_field_ == TextFieldId::QuickTitle ? TextFieldId::QuickStep : TextFieldId::QuickTitle;
+            else if (adding) focused_field_ = focused_field_ == TextFieldId::Capture && !in_capture_.empty() ? TextFieldId::CaptureStep : TextFieldId::Capture;
+            else cycle_modal_field(shift);
             request_redraw();
             return;
         }
@@ -635,6 +676,8 @@ void AppWindow::on_key_down(WPARAM vk) {
                 focused_field_ = TextFieldId::None;
             } else if (focused_field_ == TextFieldId::CategorySearch) {
                 focused_field_ = TextFieldId::None;
+            } else if (modal_ == ModalKind::None && (focused_field_ == TextFieldId::Capture || focused_field_ == TextFieldId::CaptureStep)) {
+                capture_enter();
             } else if (modal_ != ModalKind::None) {
                 submit_active_modal();
             } else {

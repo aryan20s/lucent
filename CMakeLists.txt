@@ -28,6 +28,7 @@ if(WIN32)
         desktop/src/app_window_widgets.cpp
         desktop/src/app_window_pages.cpp
         desktop/src/app_window_calendar.cpp
+        desktop/src/app_window_plan.cpp
         desktop/src/app_window_modals.cpp
         desktop/src/app_window_rules.cpp
         desktop/src/app_window_categories.cpp

@@ -9,6 +9,7 @@
 #include "lucent/text_edit.hpp"
 #include "lucent/decision_cache.hpp"
 #include "lucent/guard_engine.hpp"
+#include "lucent/planner.hpp"
 #include "lucent/scheduler.hpp"
 #include "lucent/sqlite_store.hpp"
 #include "platform_win.hpp"
@@ -55,7 +56,7 @@ enum class ModalKind : int {
     NewHabit = 2,
     NewShelfItem = 3,
     EditShelf = 4,
-    SoftBlockEnd = 5,
+    PauseBlock = 5,
     BarrierTriage = 6,
     ShutdownRitual = 7,
     EmergencyExit = 8,
@@ -100,6 +101,14 @@ enum class TextFieldId : int {
     RepeatEvery,   // composer: "Repeat every N"
     RepeatCount,   // composer: "Ends after N times"
     QuickTitle,    // calendar quick add
+    QuickStep,
+    Capture,       // add something to do, and its first step
+    CaptureStep,
+    PlanStep,      // Plan Today: the missing first step of something chosen
+    PauseNote,
+    PlanTime,      // Plan Today: the time of something chosen
+    HoursFrom,     // Settings: the hours tasks are planned in
+    HoursTo,
     // Match rules, match and except of each kind, consecutive (app_window_rules.cpp)
     RuleExe,
     RuleNotExe,
@@ -246,6 +255,57 @@ private:
     void show_next_queued_reminder();
     void handle_reminder_action(const ReminderEvent& ev, ReminderAction act);
     void refresh_sightline();
+
+    // Plan Today, the To Do list and the prompts (app_window_plan.cpp)
+    struct PlanPick {
+        std::string id;
+        int minutes = 25;
+        int64_t at = 0; // a time set by hand
+    };
+    int64_t logical_today(int64_t now_s) const; // the day by the daily reset, not midnight
+    void open_plan(bool cover, const std::string& pick = {}); // cover: over the whole screen
+    void close_plan();
+    void check_plan_window();
+    void refresh_plan();
+    const PlanItem* plan_item(const std::string& id) const;
+    void ask_plan_step();
+    bool save_plan_step();
+    void plan_toggle(const std::string& id);
+    void plan_commit(bool start);
+    void plan_done(); // today is planned, or taken off
+    void take_day_off();
+    void draw_plan(float w, float h);
+    float draw_plan_rows(float l, float y, float r);
+    bool plan_key(WPARAM vk, bool shift);
+    float draw_capture(float l, float y, float r);
+    void capture_enter(bool from_button = false);
+    void scroll_into_view(float top, float bottom); // after the focus moved, once
+    void drop_item(const PlanItem& item);
+    void refresh_todo();
+    float draw_todo_card(D2D1_RECT_F view, float y);
+    void start_item(const PlanItem& item, bool tiny);
+    void start_next(const NextUp& n, bool tiny);
+    void finish_block(bool done);
+    void pause_for(int minutes);
+    void open_pause(bool stop); // asks for the next step first
+    bool on_day_off() const noexcept { return settings_.off_duty && days_off_.today; }
+    bool parking_costs_a_day() const noexcept; // Park & Close before any work today
+    std::wstring next_day_off_text() const;
+    void show_prompt(PromptCard card, std::vector<std::pair<std::wstring, std::function<void()>>> buttons);
+    void on_prompt(int button);
+    void free_time();
+    void prompt_block_end();
+    void prompt_paused();
+    void prompt_what_next();
+    void prompt_start_something(bool after_break);
+    void take_missed(MissedRemindersResult missed);
+    void prompt_missed();
+    void prompt_due(const std::vector<PlanItem>& due);
+    void start_due(const PlanItem& item, bool tiny);
+    void plan_time_edited();
+    void load_task_hours();
+    void task_hours_edited();
+    void offer_prompts(int64_t now_s, uint32_t idle_s);
     std::wstring* active_field_buffer();
     void cycle_modal_field(bool reverse = false);
     // Returns the first problem in the open dialog; `field`, if given, receives the field to fix.
@@ -318,7 +378,7 @@ private:
         D2D1_RECT_F ghost{};       // the dashed block it adds, in screen space
     };
     // Mini month picker: the calendar range, or a date field of the block composer.
-    enum class MiniMonthTarget : int { CalendarRange = 0, FirstDay, UntilDay };
+    enum class MiniMonthTarget : int { CalendarRange = 0, FirstDay, UntilDay, DueDay };
     struct MiniMonth {
         bool open = false;
         MiniMonthTarget target = MiniMonthTarget::CalendarRange;
@@ -516,7 +576,7 @@ private:
     float rule_field_trail(TextFieldId id) const; // room for the recent-apps chevron
     std::wstring reset_time_label() const;
     bool over_text_field(float x, float y) const;
-    void draw_modal_soft_block_end(const DialogFrame& f);
+    void draw_modal_pause(const DialogFrame& f);
     void draw_modal_barrier_triage(const DialogFrame& f);
     void draw_modal_shutdown(const DialogFrame& f);
     void draw_modal_emergency_exit(const DialogFrame& f);
@@ -689,6 +749,7 @@ private:
     float backdrop_w_ = 0.0f;
     float backdrop_h_ = 0.0f;
     bool backdrop_off_duty_ = false;
+    bool backdrop_plan_ = false; // no sidebar behind Plan Today
 
     // Smooth GPU thermal mouse heatmap textures (Move + Clicks, 256x144 BGRA, zero per-frame blur!)
     Microsoft::WRL::ComPtr<ID2D1Bitmap1> move_heat_bmp_;
@@ -716,6 +777,7 @@ private:
     std::string db_path_;
     SqliteStore db_;
     SchedulerEngine sched_;
+    Planner planner_{db_, sched_};
     DecisionCache guard_cache_;
     std::shared_ptr<const DecisionCache> browser_cache_; // what the browser listener reads
     uint64_t browser_cache_rev_ = 0;
@@ -935,6 +997,7 @@ private:
     D2D1_RECT_F cal_scope_rect_{};
     MiniMonth mm_{};
     std::wstring in_quick_title_;
+    std::wstring in_quick_step_;
     std::wstring cal_range_label_cache_;
     float cal_range_label_w_ = 0.0f;
     int cal_range_view_ = -1;
@@ -956,12 +1019,55 @@ private:
     int64_t today_cache_min_ = -1;
     bool today_cache_sess_active_ = false;
     std::string today_cache_bucket_;
-    std::optional<ReminderEvent> today_next_rem_;
     std::vector<size_t> today_task_indices_;
     uint64_t today_sugg_gen_ = ~0ull;
     bool today_sugg_off_duty_ = false;
     int today_sugg_idx_ = -1;
     std::optional<ShelfItem> today_sugg_;
+
+    // Plan Today, To Do and prompts
+    bool prompts_on_ = true;            // off for QA and benchmark runs
+    bool plan_open_ = false;
+    bool plan_cover_ = false;           // over the whole screen until answered
+    bool plan_was_in_tray_ = false;
+    WINDOWPLACEMENT plan_back_{};
+    LONG_PTR plan_style_ = 0;
+    std::vector<PlanItem> plan_items_;
+    std::vector<NextUp> plan_today_;
+    std::vector<PlanPick> plan_picks_;  // in the order chosen
+    std::vector<int64_t> plan_slots_;   // their start times
+    std::string plan_step_id_;          // the chosen thing whose first step is asked for
+    std::wstring in_plan_step_;
+    std::string plan_time_id_;          // the chosen thing whose time is being typed
+    std::wstring in_plan_time_;
+    std::vector<ReminderEvent> missed_; // of today, from while Lucent was closed
+    int64_t due_checked_min_ = -1;
+    std::wstring in_hours_from_;
+    std::wstring in_hours_to_;
+    std::wstring plan_msg_;
+    uint64_t plan_gen_ = ~0ull;
+    int64_t plan_minute_ = 0;
+    int plan_later_ = 0;                // times put off today
+    std::string plan_later_day_;
+    int64_t plan_after_s_ = 0;
+    DaysOff days_off_{};
+    std::wstring in_capture_;
+    std::wstring in_capture_step_;
+    std::vector<PlanItem> todo_items_;
+    std::optional<NextUp> todo_next_;
+    uint64_t todo_gen_ = ~0ull;
+    int64_t todo_min_ = -1;
+    bool todo_in_block_ = false;
+    TimeCheck time_check_;
+    bool time_check_due_ = false;
+    int64_t pause_until_s_ = 0;
+    int64_t break_until_s_ = 0;
+    bool ask_next_ = false;             // a block just ended
+    bool pause_stops_ = false;          // the Pause dialog ends the block, unfinished
+    int pause_minutes_ = 10;
+    std::wstring in_pause_note_;
+    std::vector<std::function<void()>> prompt_actions_;
+    std::string comp_due_day_;          // of the shelf item being edited
 
     int shelf_id_ = 0;          // the list shown
     int comp_shelf_id_ = 0;     // the list of the item being edited

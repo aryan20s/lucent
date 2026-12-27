@@ -363,7 +363,7 @@ void AppWindow::render(bool uncapped_present) {
     // Pre-bake backdrop + blooms ONCE per resize into VRAM!
     rebuild_backdrop_bitmap(w, h);
 
-    const bool modal_open = (modal_ != ModalKind::None || modal_anim_ > 0.02f);
+    const bool modal_open = !plan_open_ && (modal_ != ModalKind::None || modal_anim_ > 0.02f);
     if (!modal_open && modal_page_bmp_) {
         modal_page_bmp_.Reset();
         modal_page_key_.valid = false;
@@ -496,13 +496,13 @@ void AppWindow::render(bool uncapped_present) {
         }
     }
 
-    draw_sidebar(sb_w, h);
-
-    if (!used_modal_page_cache) {
-        draw_active_page();
+    if (plan_open_) {
+        draw_plan(w, h);
+    } else {
+        draw_sidebar(sb_w, h);
+        if (!used_modal_page_cache) draw_active_page();
+        if (modal_open) draw_modal(w, h);
     }
-
-    if (modal_open) draw_modal(w, h);
     if (!toast_msg_.empty() && GetTickCount64() < toast_until_ms_) draw_toast(w, h);
 
     const HRESULT hr = dc_->EndDraw();

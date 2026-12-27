@@ -75,7 +75,7 @@ bool ReminderOverlayWindow::create(
     if (!fmt_h1_ || !fmt_body_ || !fmt_small_center_ || !fmt_mono_) return false;
 
     if (!create_window(hInstance, L"LucentUndismissableReminder", L"Reminder",
-                       WS_EX_TOPMOST | WS_EX_TOOLWINDOW, px_w_, px_h_)) {
+                       WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, px_w_, px_h_)) {
         return false;
     }
     refresh_dpi_and_metrics();
@@ -156,7 +156,7 @@ void ReminderOverlayWindow::show_prompt(PromptCard card, bool fullscreen_breakth
 }
 
 void ReminderOverlayWindow::show_card(bool fullscreen_breakthrough, bool immediate_anim) {
-    buttons_.reset(/*focus=*/1); // keyboard focus starts on the primary action, after Play Sound
+    buttons_.reset(/*focus=*/-1); // it is answered with the mouse: Space or Enter typed elsewhere must not answer it
     last_heartbeat_ms_.store(GetTickCount64());
 
     if (audio_) {
@@ -197,11 +197,9 @@ void ReminderOverlayWindow::present_now(bool immediate_anim) {
     }
 
     render_layered();
-    SetWindowPos(hwnd_, HWND_TOPMOST, pos_.x, pos_.y, px_w_, px_h_, SWP_SHOWWINDOW);
-    ShowWindow(hwnd_, SW_SHOWNORMAL);
+    SetWindowPos(hwnd_, HWND_TOPMOST, pos_.x, pos_.y, px_w_, px_h_, SWP_SHOWWINDOW | SWP_NOACTIVATE);
+    ShowWindow(hwnd_, SW_SHOWNOACTIVATE);
     window_shown_ = true;
-    SetForegroundWindow(hwnd_);
-    SetFocus(hwnd_);
     SetTimer(hwnd_, kTimerTopmostId, 500, nullptr);
     if (animate) start_anim_timer();
 }
@@ -210,7 +208,7 @@ void ReminderOverlayWindow::hide_reminder(bool immediate) {
     if (!hwnd_) return;
     visible_ = false;
     pending_fs_breakthrough_ = false;
-    buttons_.reset(/*focus=*/1);
+    buttons_.reset(/*focus=*/-1);
     if (GetCapture() == hwnd_) ReleaseCapture();
     KillTimer(hwnd_, kTimerTopmostId);
     KillTimer(hwnd_, kTimerFsBreakthroughId);
@@ -235,9 +233,7 @@ void ReminderOverlayWindow::hide_reminder(bool immediate) {
 
 void ReminderOverlayWindow::bring_to_front() {
     if (!visible_ || !hwnd_) return;
-    SetWindowPos(hwnd_, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE);
-    SetForegroundWindow(hwnd_);
-    SetFocus(hwnd_);
+    SetWindowPos(hwnd_, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
 }
 
 void ReminderOverlayWindow::step_animation() {
@@ -281,12 +277,8 @@ LRESULT ReminderOverlayWindow::handle_message(UINT msg, WPARAM wp, LPARAM lp) {
         refresh_dpi_and_metrics();
         if (window_shown_) render_layered();
         return 0;
-    case WM_KEYDOWN:
-        if (!visible_) return 0;
-        if (!route_button_key(wp) && (wp == VK_RETURN || wp == VK_SPACE)) {
-            press(0);
-        }
-        return 0;
+    case WM_MOUSEACTIVATE:
+        return MA_NOACTIVATE;
     case WM_TIMER:
         if (is_anim_timer(wp)) {
             step_animation();

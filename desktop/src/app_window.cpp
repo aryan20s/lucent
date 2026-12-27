@@ -59,6 +59,7 @@ AppWindow::AppWindow(bool use_memory_db) : memory_db_(use_memory_db), sched_(db_
     last_qpc_ = qpc_now();
 
     audio_muter_.on_change([this](const std::vector<std::string>& exes) { db_.save_muted_apps(exes); });
+    prompts_on_ = !use_memory_db;
     open_database(use_memory_db ? std::string(":memory:") : PlatformWin::default_db_path());
 
     comp_pad_ = settings_.default_pad;
@@ -80,6 +81,8 @@ bool AppWindow::open_database(const std::string& path) {
     if (db_.add_default_category_rules()) db_.reclassify_activity_events(db_.list_category_rules());
     settings_ = db_.load_settings();
     sched_.set_reset_hour(settings_.daily_reset_hour);
+    planner_.set_hours({settings_.task_from_min, settings_.task_to_min});
+    load_task_hours();
     const std::string day_b = sched_.day_bucket(now_epoch());
     if (end_off_duty_if_over(settings_, day_b)) db_.save_settings(settings_);
     telemetry_ = db_.load_telemetry(day_b);
@@ -130,6 +133,7 @@ void AppWindow::reload_cache() {
     if (!shelf_list(shelf_id_)) shelf_id_ = shelf_lists_.empty() ? 0 : shelf_lists_.front().id;
     category_rules_ = db_.list_category_rules();
     exits_ = db_.list_emergency_exits(10);
+    days_off_ = db_.days_off(sched_.day_bucket(now_epoch()));
     refresh_service_usage_cache();
     refresh_activity_summary();
     refresh_progress_summary();
@@ -286,7 +290,7 @@ void AppWindow::flush_dirty_state(bool finalize_open_intervals) {
 }
 
 void AppWindow::save_window_geometry() {
-    if (!hwnd_ || qa_mode_ || in_tray_ || !db_.is_open()) return;
+    if (!hwnd_ || qa_mode_ || in_tray_ || plan_cover_ || !db_.is_open()) return;
     WINDOWPLACEMENT wp{};
     wp.length = sizeof(wp);
     if (!GetWindowPlacement(hwnd_, &wp)) return;
@@ -326,7 +330,7 @@ bool AppWindow::animations_enabled() const noexcept {
 }
 
 void AppWindow::refresh_sightline() {
-    const SightlineStatus st = sched_.compute_sightline_status(now_epoch(), settings_.off_duty, 300);
+    const SightlineStatus st = sched_.compute_sightline_status(now_epoch(), /*off_duty=*/false, 300);
     const bool want = settings_.sightline_enabled && !qa_mode_ && st.should_show;
     if (want) {
         sightline_.update_content(to_wide(st.title), to_wide(st.timing), st.is_active, st.is_running);
@@ -447,7 +451,8 @@ void AppWindow::remove_tray_icon() {
 }
 
 void AppWindow::hide_to_tray() {
-    if (in_tray_) return;
+    if (in_tray_ || plan_cover_) return; // Plan Today is answered first
+    close_plan();
     init_tray_icon();
     save_window_geometry();
     in_tray_ = true;
@@ -474,7 +479,7 @@ void AppWindow::show_tray_menu() {
     AppendMenuW(menu, MF_STRING, kCmdTrayOpen, L"Open Lucent");
     AppendMenuW(menu, MF_STRING | (session_is_locked(sched_.session()) ? MF_GRAYED : 0), kCmdTrayQuick,
                 sched_.session().active ? (sched_.session().running ? L"Pause Active Block" : L"Resume Active Block")
-                                        : L"Start 25-Minute Focus");
+                                        : L"Plan Today…");
     AppendMenuW(menu, MF_STRING | (settings_.sightline_enabled ? MF_CHECKED : 0), kCmdTraySight, L"Show Corner Sightline");
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(menu, MF_STRING, kCmdTrayQuit, L"Quit Lucent");
@@ -488,12 +493,9 @@ void AppWindow::show_tray_menu() {
     if (cmd == kCmdTrayOpen) {
         restore_from_tray();
     } else if (cmd == kCmdTrayQuick) {
-        if (sched_.session().active) {
-            toggle_pause();
-        } else {
-            sched_.start_ad_hoc("Focus Session", "Work on one small step", "", LifeBucket::Work,
-                                Strictness::L1_Gentle, 25, settings_.default_pad, false, now_epoch());
-        }
+        if (!sched_.session().active) open_plan(/*cover=*/false);
+        else if (sched_.session().running) pause_for(10); // no dialog from the tray: it asks again in 10 min
+        else toggle_pause();
         refresh_sightline();
         if (!in_tray_) request_redraw();
     } else if (cmd == kCmdTraySight) {
@@ -532,14 +534,17 @@ void AppWindow::start_session(std::function<bool()> start, const std::string& la
 void AppWindow::start_task_session(const std::string& task_id, bool tiny, const std::string& launch, bool show_today) {
     if (sched_.is_session_task(task_id)) return;
     start_session([this, task_id, tiny]() {
-        settings_.off_duty = false;
         return sched_.start_task(task_id, tiny, now_epoch());
     }, launch, show_today);
 }
 
 void AppWindow::toggle_pause() {
-    if (!sched_.session().running) sched_.resume();
-    else if (!sched_.pause()) show_toast(L"A Lockdown block cannot be paused.");
+    if (sched_.session().running) {
+        open_pause(/*stop=*/false);
+        return;
+    }
+    pause_until_s_ = 0;
+    sched_.resume();
     refresh_sightline();
     request_redraw();
 }
@@ -630,6 +635,7 @@ bool AppWindow::create(HINSTANCE hInstance, int nCmdShow) {
                          [this](const ReminderEvent& ev, ReminderAction act) {
                              handle_reminder_action(ev, act);
                          });
+    reminder_win_.on_prompt([this](const std::string&, int button) { on_prompt(button); });
 
     guard_overlay_.create(hInstance, d2d_factory_.Get(), dwrite_.Get(),
                           [this](const GuardShieldEvent& ev, GuardShieldAction act) {
@@ -650,15 +656,7 @@ bool AppWindow::create(HINSTANCE hInstance, int nCmdShow) {
     // Startup catch-up: fire recent missed reminders (<= 60m, e.g. opened at 15:10 for 15:00)
     // and roll older misses (> 60m or yesterday) calmly into Carryover without popup spam.
     if (!qa_mode_) {
-        const auto missed = sched_.collect_missed_reminders(now_epoch(), 3600);
-        if (!missed.fire_now.empty()) {
-            dispatch_reminders(missed.fire_now);
-        } else if (!missed.stale_carryover_titles.empty()) {
-            const size_t n_miss = missed.stale_carryover_titles.size();
-            show_toast(std::to_wstring(n_miss) + (n_miss == 1 ? L" earlier block moved to carryover" : L" earlier blocks moved to carryover"));
-        }
-        // Lucent closed on a block whose time was up: ask again
-        if (sched_.session().active && sched_.session().soft_ended) open_modal(ModalKind::SoftBlockEnd);
+        take_missed(sched_.collect_missed_reminders(now_epoch(), 3600));
     }
     return true;
 }
@@ -777,6 +775,7 @@ void AppWindow::open_modal(ModalKind m, bool keep_edit_state) {
             in_shelf_tiny_.clear();
             in_shelf_launch_.clear();
             in_shelf_progress_ = (shelf_id_ == kWatchShelf) ? L"Ep 1" : L"";
+            comp_due_day_.clear();
         } else if (m == ModalKind::EditShelf) {
             in_shelf_name_.clear();
             comp_shelf_bucket_ = 2;
@@ -794,6 +793,7 @@ void AppWindow::open_modal(ModalKind m, bool keep_edit_state) {
             comp_goal_baseline_min_ = settings_.daily_baseline_minutes;
         }
     }
+    if (plan_open_) close_plan();
     // Popovers belong to what was in front before the dialog
     cal_qa_.open = false;
     cal_scope_ = CalScope{};
@@ -848,7 +848,7 @@ void AppWindow::open_edit_task(const TaskBlock& t) {
     editing_id_ = t.id;
     in_block_title_ = to_wide(t.title);
     in_block_time_ = to_wide(t.start_time.empty() ? "19:00" : t.start_time);
-    in_block_tiny_ = to_wide(t.tiny_action);
+    in_block_tiny_ = to_wide(first_step(t.tiny_action));
     in_block_launch_ = to_wide(t.launch_target);
     set_rule_fields(t.allowed);
     comp_bucket_ = std::clamp(static_cast<int>(t.bucket), 0, 2);
@@ -893,7 +893,7 @@ void AppWindow::open_edit_habit(const HabitTrigger& h) {
     editing_id_ = h.id;
     in_block_title_ = to_wide(h.title);
     in_block_time_ = to_wide(h.trigger_type == TriggerType::Clock ? h.trigger_spec : "19:00");
-    in_block_tiny_ = to_wide(h.tiny_action);
+    in_block_tiny_ = to_wide(first_step(h.tiny_action));
     in_block_launch_ = to_wide(h.launch_target);
     comp_bucket_ = std::clamp(static_cast<int>(h.bucket), 0, 2);
     comp_habit_trigger_ = h.trigger_type;
@@ -905,7 +905,8 @@ void AppWindow::open_edit_shelf(const ShelfItem& s) {
     editing_id_ = s.id;
     comp_shelf_id_ = s.shelf;
     in_shelf_title_ = to_wide(s.title);
-    in_shelf_tiny_ = to_wide(s.tiny_action);
+    in_shelf_tiny_ = to_wide(first_step(s.tiny_action));
+    comp_due_day_ = s.due_day;
     in_shelf_launch_ = to_wide(s.launch_target);
     in_shelf_progress_ = to_wide(s.progress_cursor);
     open_modal(ModalKind::NewShelfItem, /*keep_edit_state=*/true);
@@ -1008,6 +1009,7 @@ void AppWindow::on_one_second_tick() {
         telemetry_.focus_seconds_today = 0;
         telemetry_dirty_ = true;
         refresh_service_usage_cache();
+        days_off_ = db_.days_off(today_b);
     }
     if (end_off_duty_if_over(settings_, telemetry_.day_bucket)) persist_settings();
 
@@ -1081,9 +1083,8 @@ void AppWindow::on_one_second_tick() {
     // 4. Scheduler tick (active timer + scheduled clock reminders — always active in tray!)
     auto res = sched_.tick(1, now_s);
     if (res.soft_block_ended) {
-        play_pad_preview(sched_.session().pad);
-        restore_from_tray();
-        open_modal(ModalKind::SoftBlockEnd);
+        if (!prompts_on_) play_pad_preview(sched_.session().pad);
+        if (modal_ == ModalKind::PauseBlock) close_modal();
     }
     if (!res.fired_reminders.empty()) {
         dispatch_reminders(res.fired_reminders);
@@ -1098,6 +1099,7 @@ void AppWindow::on_one_second_tick() {
     }
     prev_idle_sec_ = idle;
 
+    if (prompts_on_ && !qa_mode_) offer_prompts(now_s, idle);
     refresh_sightline();
     // Only redraw if visible AND a live readout (Today timer or Stats) changed!
     if (!in_tray_ && (page_ == NavPage::Today || page_ == NavPage::Stats)) {
@@ -1125,7 +1127,6 @@ void AppWindow::sample_activity_and_guard(bool from_win_event) {
 
     const HWND front = GetForegroundWindow();
     const bool on_shield = front && guard_overlay_.is_visible() && front == guard_overlay_.hwnd();
-    const bool on_reminder = front && reminder_win_.is_visible() && front == reminder_win_.hwnd();
 
     // Offline blocks belong to the running focus block only
     if (!sched_.session().active) {
@@ -1163,9 +1164,9 @@ void AppWindow::sample_activity_and_guard(bool from_win_event) {
     }
 
     // B. Phase 5 Automatic Service Quota accounting & live Guard enforcement
-    // With our own card or a reminder in front, the window under it is judged: a cover lifts as soon as
-    // its reason is gone, and a reminder does not open what is behind it. That window's time is not counted.
-    const bool under_ours = on_shield || on_reminder;
+    // With our own cover in front, the window under it is judged: it lifts as soon as its reason is gone.
+    // That window's time is not counted. A reminder never comes to the front.
+    const bool under_ours = on_shield;
     LiveWindowSnapshot snap = live_snap_;
     if (under_ours) {
         const HWND under = guard_overlay_.is_visible() ? guard_overlay_.blocked_hwnd() : last_app_hwnd_;
@@ -1239,7 +1240,7 @@ void AppWindow::sample_activity_and_guard(bool from_win_event) {
     const auto unmute = [&]() {
         if (!snap.app_exe.empty() && audio_muter_.is_muted_by_us(snap.app_exe)) audio_muter_.unmute_app(snap.app_exe);
     };
-    // The card goes over its window but under an unanswered reminder, which keeps the keyboard
+    // The card goes over its window but under an unanswered reminder
     const auto show_card = [&](const GuardShieldEvent& ev) {
         if (guard_overlay_.is_visible()) guard_overlay_.dismiss(/*immediate=*/true);
         guard_overlay_.show_shield(ev);
@@ -1773,7 +1774,7 @@ bool AppWindow::step_animations(float dt) {
     }
 
     float prog_target = 0.0f;
-    if (settings_.off_duty) prog_target = 1.0f;
+    if (settings_.off_duty && !sched_.session().active) prog_target = 1.0f;
     else if (sched_.session().active && sched_.session().total_seconds > 0) {
         prog_target = std::clamp(1.0f - static_cast<float>(sched_.session().remaining_seconds) /
                                             static_cast<float>(sched_.session().total_seconds), 0.02f, 1.0f);
@@ -1818,7 +1819,7 @@ void AppWindow::dispatch_reminders(const std::vector<ReminderEvent>& evs) {
 }
 
 void AppWindow::show_next_queued_reminder() {
-    if (reminder_win_.is_visible()) return;
+    if (reminder_win_.is_visible() || plan_cover_) return; // Plan Today is answered first
     while (!pending_reminders_.empty()) {
         ReminderEvent ev = pending_reminders_.front();
         pending_reminders_.pop_front();
@@ -1837,7 +1838,6 @@ void AppWindow::handle_reminder_action(const ReminderEvent& ev, ReminderAction a
             start_task_session(ev.source_id, tiny, ev.launch_target);
         } else {
             start_session([this, ev, tiny]() {
-                settings_.off_duty = false;
                 return sched_.start_ad_hoc(ev.title, ev.tiny_action, ev.launch_target, ev.bucket,
                                            ev.strictness, ev.duration_minutes, ev.pad, tiny, now_epoch(),
                                            ev.is_habit ? "habit" : "ad_hoc",
@@ -1905,12 +1905,19 @@ LRESULT AppWindow::handle_message(UINT msg, WPARAM wp, LPARAM lp) {
     if (const UINT activate = activate_message(); activate != 0 && msg == activate) {
         if (memory_db_ || quitting_) return 0;
         restore_from_tray();
+        if (!plan_open_ && modal_ == ModalKind::None) { // opened to look or to add something: ready to type
+            switch_page(NavPage::Today);
+            focused_field_ = TextFieldId::Capture;
+            caret_to_end();
+            reveal_focus_ = true;
+        }
         PostMessageW(hwnd_, WM_NULL, 0, 0);  // A sent message alone does not wake the idle loop
         return kActivateAccepted;
     }
 
     switch (msg) {
     case WM_CLOSE:
+        if (plan_cover_ && !quitting_) return 0; // Plan Today is answered first
         save_window_geometry();
         // Close to tray (zero background rendering!) when enabled, unless explicitly quitting
         if (!quitting_ && !qa_mode_ && settings_.close_to_tray) {
@@ -1990,10 +1997,9 @@ LRESULT AppWindow::handle_message(UINT msg, WPARAM wp, LPARAM lp) {
             const int64_t now_s = now_epoch();
             if (end_off_duty_if_over(settings_, sched_.day_bucket(now_s))) persist_settings();
             const auto pres = sched_.handle_power_resume(sleep_sec, now_s);
-            if (!pres.missed.fire_now.empty()) {
-                dispatch_reminders(pres.missed.fire_now);
-            } else if (pres.closed_stale_session) {
-                show_toast(L"Previous session moved to carryover");
+            take_missed(pres.missed);
+            if (pres.closed_stale_session) {
+                show_toast(L"The block ended while the computer slept");
             } // a short sleep pauses the session, which the Today hero already shows (Paused)
             refresh_sightline();
             request_redraw();

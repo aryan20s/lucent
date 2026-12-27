@@ -138,8 +138,11 @@ float AppWindow::modal_height(bool compact, float err_h) {
         return composer_chrome + field * (comp_habit_trigger_ == TriggerType::Clock ? 4.0f : 3.0f) + choice + sound + err_h + tune_h;
     case ModalKind::NewShelfItem:
     {
+        const Shelf* on = shelf_list(comp_shelf_id_);
+        const bool due_row = on && on->bucket == LifeBucket::Work;
         const auto rows = shelf_choice_rects(0.0f, 0.0f, std::min(548.0f, dc_->GetSize().width - 36.0f) - 44.0f, kChoiceH);
-        return dialog_h(kLabelStep * 4.0f + (rows.empty() ? 0.0f : rows.back().bottom) + kFieldH * 3.0f + kFormGap * 3.0f, compact) + err_h;
+        return dialog_h(kLabelStep * 4.0f + (rows.empty() ? 0.0f : rows.back().bottom) + kFieldH * 3.0f + kFormGap * 3.0f +
+                        (due_row ? kLabelStep + kChoiceH + kFormGap : 0.0f), compact) + err_h;
     }
     case ModalKind::EditShelf:
         return dialog_h(kLabelStep * 2.0f + kFieldH + kFormGap + kChoiceH + kHintGap + kHintH, compact) + err_h;
@@ -164,9 +167,8 @@ float AppWindow::modal_height(bool compact, float err_h) {
     case ModalKind::BarrierTriage:
         // No footer: 22 bottom margin, matching the sides
         return 18.0f + kDlgTitleStep + 22.0f + 8.0f + kFieldH * 3.0f + 8.0f * 2.0f + 22.0f;
-    case ModalKind::SoftBlockEnd:
-        // Untitled: eyebrow, title and message, then the footer
-        return 18.0f + 22.0f + 38.0f + 24.0f + 20.0f + 60.0f;
+    case ModalKind::PauseBlock:
+        return dialog_h(kLabelStep + kFieldH + (pause_stops_ ? 0.0f : kFormGap + kLabelStep + kChoiceH), compact) + err_h;
     default:                          return 250.0f;
     }
 }
@@ -219,7 +221,7 @@ void AppWindow::draw_modal(float w, float h) {
     case ModalKind::NewHabit:         draw_modal_composer(f); break;
     case ModalKind::NewShelfItem:     draw_modal_shelf_item(f); break;
     case ModalKind::EditShelf:        draw_modal_shelf_list(f); break;
-    case ModalKind::SoftBlockEnd:     draw_modal_soft_block_end(f); break;
+    case ModalKind::PauseBlock:       draw_modal_pause(f); break;
     case ModalKind::BarrierTriage:    draw_modal_barrier_triage(f); break;
     case ModalKind::ShutdownRitual:   draw_modal_shutdown(f); break;
     case ModalKind::EmergencyExit:    draw_modal_emergency_exit(f); break;
@@ -758,15 +760,16 @@ void AppWindow::draw_modal_composer(const DialogFrame& f) {
     // Inline help directly below Strictness (KDE HIG: never hide important explanation exclusively in hover tooltips)
     const wchar_t* strict_summary = L"Topmost reminder and contextual app & site guard during the block.";
     if (comp_strict_ == Strictness::L1_Gentle) strict_summary = L"Topmost reminder, warm pad chime, and 1-click open. No blocking.";
-    else if (comp_strict_ == Strictness::L2_Focused && comp_bucket_ != 0) strict_summary = L"Topmost reminder. Apps & sites are guarded in Work blocks only.";
+    else if (comp_strict_ == Strictness::L2_Focused && comp_bucket_ != 0) strict_summary = L"Topmost reminder. Blocks Mindless Drift: short videos & social feeds.";
     else if (comp_strict_ == Strictness::L3_Lockdown) strict_summary = L"App & site guard with no pausing. Only Emergency Exit ends it early.";
     draw_text(strict_summary, D2D1::RectF(ml, cy, br, cy + hint_h), fmt_small_.Get(), kTextMuted);
     cy += hint_h + gap;
 
-    label_at(L"First 5-minute step (optional)", ml, br);
+    label_at(L"First 5-minute step", ml, br);
     cy += lbl_h + lbl_gap;
     draw_text_input(D2D1::RectF(ml, cy, br, cy + ih), TextFieldId::BlockTiny, in_block_tiny_, L"Write Problem 1 variables");
     cy += ih + gap;
+    if (modal_submit_attempted_ && f.err == L"Write the first 5-minute step.") cy += draw_inline_message_wrapped(ml, cy, br - ml, f.err, 2) + gap;
 
     // More options: link, allowed apps and the reminder sound (KDE HIG progressive disclosure)
     {
@@ -920,9 +923,9 @@ void AppWindow::draw_modal_habit(const DialogFrame& f) {
         cy += ih + gap;
     }
 
-    label(L"First 5-minute step (optional)");
+    label(L"First 5-minute step");
     cy += lbl_h + lbl_gap;
-    draw_text_input(D2D1::RectF(ml, cy, br, cy + ih), TextFieldId::BlockTiny, in_block_tiny_, L"Write Problem 1 variables");
+    draw_text_input(D2D1::RectF(ml, cy, br, cy + ih), TextFieldId::BlockTiny, in_block_tiny_, L"Fill the bottle");
     cy += ih + gap;
 
     label(L"Link or file to open (optional)");
@@ -1016,10 +1019,12 @@ void AppWindow::draw_strictness_help(const DialogFrame& f) {
     draw_text(titles[sel_idx], D2D1::RectF(pop.left + 12.0f, pop.top + 8.0f, pop.right - 12.0f, pop.top + 26.0f), fmt_mono_.Get(), kAccentCyan);
     float iy = pop.top + 28.0f;
     for (int k = 0; k < 4; ++k) {
-        const bool on = k < sel_idx + 2 && !(k == 2 && sel_idx == 1 && comp_bucket_ != 0); // Focused guards Work only
+        const bool on = k < sel_idx + 2;
+        // Focused judges everything in Work blocks only
+        const wchar_t* item = k == 2 && sel_idx == 1 && comp_bucket_ != 0 ? L"Blocks short videos & social feeds" : items[k];
         draw_text(on ? L"✓" : L"×", D2D1::RectF(pop.left + 12.0f, iy, pop.left + 28.0f, iy + 19.0f),
                   fmt_mono_.Get(), on ? kAccentMint : kTextMuted);
-        draw_text(items[k], D2D1::RectF(pop.left + 28.0f, iy, pop.right - 12.0f, iy + 19.0f),
+        draw_text(item, D2D1::RectF(pop.left + 28.0f, iy, pop.right - 12.0f, iy + 19.0f),
                   fmt_small_.Get(), on ? kTextPrimary : kTextMuted);
         iy += 19.5f;
     }
@@ -1078,8 +1083,27 @@ void AppWindow::draw_modal_shelf_item(const DialogFrame& f) {
     draw_text_input(D2D1::RectF(mr - 110.0f, cy, mr, cy + kFieldH), TextFieldId::ShelfProgress, in_shelf_progress_, L"Ep 1");
     cy += kFieldH + kFormGap;
 
-    draw_text(L"First 5-minute step (optional)", D2D1::RectF(ml, cy, mr, cy + kLabelH), fmt_small_.Get(), kTextSecondary); cy += kLabelStep;
-    draw_text_input(D2D1::RectF(ml, cy, mr, cy + kFieldH), TextFieldId::ShelfTiny, in_shelf_tiny_, L"Start for 5 minutes"); cy += kFieldH + kFormGap;
+    const Shelf* on = shelf_list(comp_shelf_id_);
+    const bool work = on && on->bucket == LifeBucket::Work; // something to do has a first step and may be due
+    draw_text(work ? L"First 5-minute step" : L"First 5-minute step (optional)", D2D1::RectF(ml, cy, mr, cy + kLabelH), fmt_small_.Get(), kTextSecondary); cy += kLabelStep;
+    draw_text_input(D2D1::RectF(ml, cy, mr, cy + kFieldH), TextFieldId::ShelfTiny, in_shelf_tiny_, L"Open the document"); cy += kFieldH + kFormGap;
+    if (work) {
+        const int64_t today = local_day_of(now_epoch());
+        const std::string d0 = day_key(today), d1 = day_key(today + 1);
+        int64_t due = 0;
+        const bool dated = parse_day_key(comp_due_day_, due) && comp_due_day_ != d0 && comp_due_day_ != d1;
+        draw_text(L"Due", D2D1::RectF(ml, cy, mr, cy + kLabelH), fmt_small_.Get(), kTextSecondary); cy += kLabelStep;
+        const float dw = (mr - ml - 18.0f) / 4.0f;
+        const auto at = [&](int i) { return D2D1::RectF(ml + static_cast<float>(i) * (dw + 6.0f), cy, ml + static_cast<float>(i) * (dw + 6.0f) + dw, cy + kChoiceH); };
+        draw_button(at(0), L"None", "msd_0", comp_due_day_.empty() ? 5 : 0, [this]() { comp_due_day_.clear(); });
+        draw_button(at(1), L"Today", "msd_1", comp_due_day_ == d0 ? 5 : 0, [this, d0]() { comp_due_day_ = d0; });
+        draw_button(at(2), L"Tomorrow", "msd_2", comp_due_day_ == d1 ? 5 : 0, [this, d1]() { comp_due_day_ = d1; });
+        const D2D1_RECT_F pr = at(3);
+        draw_button(pr, dated ? to_wide(day_month(due, today)) + L"  ▾" : std::wstring(L"On Date  ▾"), "msd_3", dated ? 5 : 0,
+                    [this, pr, day = dated ? due : today]() { open_mini_month(MiniMonthTarget::DueDay, day, pr); });
+        if (mm_.open && mm_.target == MiniMonthTarget::DueDay) mm_.anchor = pr;
+        cy += kChoiceH + kFormGap;
+    }
     draw_text(L"Link or file to open (optional)", D2D1::RectF(ml, cy, mr, cy + kLabelH), fmt_small_.Get(), kTextSecondary); cy += kLabelStep;
     draw_text_input(D2D1::RectF(ml, cy, mr - 94.0f, cy + kFieldH), TextFieldId::ShelfLaunch, in_shelf_launch_, L"Web link or local file path");
     draw_button(D2D1::RectF(mr - 86.0f, cy, mr, cy + kFieldH), L"Browse…", "ms_brw", 0, [this]() {
@@ -1093,30 +1117,30 @@ void AppWindow::draw_modal_shelf_item(const DialogFrame& f) {
         {is_edit ? L"Save Changes" : L"Add Item", "ms_sv", 1, [this]() { submit_active_modal(); }, 124.0f, true},
         cancel_action("ms_cn"),
     });
+    if (mm_.open && mm_.target == MiniMonthTarget::DueDay) {
+        const D2D1_SIZE_F sz = dc_->GetSize();
+        draw_mini_month(sz.width, sz.height);
+    }
 }
 
-void AppWindow::draw_modal_soft_block_end(const DialogFrame& f) {
+void AppWindow::draw_modal_pause(const DialogFrame& f) {
     const float ml = f.ml, mr = f.mr;
     float cy = f.top;
-    draw_text(L"Block Complete", D2D1::RectF(ml, cy, mr, cy + 20.0f), fmt_small_.Get(), kAccentMint); cy += 22.0f;
-    draw_text(to_wide(sched_.session().active ? sched_.session().title : "Focus Block"), D2D1::RectF(ml, cy, mr, cy + 30.0f), fmt_h1_.Get(), kTextPrimary); cy += 38.0f;
-    draw_text(L"Extend this block by 15 minutes, or finish it now.", D2D1::RectF(ml, cy, mr, cy + 24.0f), fmt_body_.Get(), kTextSecondary);
-
+    draw_dialog_title(f, cy, pause_stops_ ? L"Not Finished" : L"Pause Block", "pb_x");
+    cy += kDlgTitleStep;
+    draw_text(L"Next step, to pick this up again", D2D1::RectF(ml, cy, mr, cy + kLabelH), fmt_small_.Get(), kTextSecondary); cy += kLabelStep;
+    draw_text_input(D2D1::RectF(ml, cy, mr, cy + kFieldH), TextFieldId::PauseNote, in_pause_note_, L"Solve problem 4"); cy += kFieldH + kFormGap;
+    if (!pause_stops_) {
+        static constexpr int kPauses[4] = {5, 10, 15, 30};
+        draw_text(L"Remind after", D2D1::RectF(ml, cy, mr, cy + kLabelH), fmt_small_.Get(), kTextSecondary); cy += kLabelStep;
+        draw_segmented(D2D1::RectF(ml, cy, mr, cy + kChoiceH), {L"5 min", L"10 min", L"15 min", L"30 min"}, index_of(kPauses, pause_minutes_), "pb_m",
+                       [this](int i) { pause_minutes_ = kPauses[i]; });
+        cy += kChoiceH + kFormGap;
+    }
+    if (f.show_err) draw_inline_message(D2D1::RectF(ml, cy, mr, cy + kErrH), f.err, 2);
     draw_dialog_footer(f, {
-        {L"Extend 15 min", "se_fl", 0, [this]() {
-            sched_.extend_minutes(15);
-            close_modal();
-            refresh_sightline();
-        }, 160.0f},
-        {L"Complete Block", "se_wr", 1, [this]() {
-            const auto after = sched_.complete_block(now_epoch());
-            ++telemetry_.shipped_blocks_total;
-            telemetry_dirty_ = true;
-            persist_telemetry();
-            reload_cache();
-            close_modal();
-            dispatch_reminders(after);
-        }, 126.0f},
+        {pause_stops_ ? L"Stop for Now" : L"Pause", "pb_ok", 1, [this]() { submit_active_modal(); }, 116.0f},
+        cancel_action("pb_cn"),
     });
 }
 
@@ -1132,7 +1156,6 @@ void AppWindow::draw_modal_barrier_triage(const DialogFrame& f) {
         const auto start_for = [this, id = t->id, launch = t->launch_target](int secs) {
             close_modal();
             start_session([this, id, secs]() {
-                settings_.off_duty = false;
                 if (!sched_.start_task(id, false, now_epoch())) return false;
                 sched_.session().remaining_seconds = sched_.session().total_seconds = secs;
                 return true;
@@ -1158,8 +1181,9 @@ void AppWindow::draw_modal_barrier_triage(const DialogFrame& f) {
     cy += kFieldH + 8.0f;
     draw_button(D2D1::RectF(ml, cy, mr, cy + kFieldH), L"Switch to 20-Minute Sprint", "bt3", 0, [shrink_to]() { shrink_to(1200); });
     cy += kFieldH + 8.0f;
-    draw_button(D2D1::RectF(ml, cy, mr, cy + kFieldH), L"Pause Block for Now", "bt2", 0, [this]() {
-        sched_.pause(); close_modal(); refresh_sightline();
+    draw_button(D2D1::RectF(ml, cy, mr, cy + kFieldH), L"Pause Block…", "bt2", 0, [this]() {
+        close_modal();
+        open_pause(/*stop=*/false);
     });
 }
 
@@ -1175,14 +1199,23 @@ void AppWindow::draw_modal_shutdown(const DialogFrame& f) {
         }
         const int open_cnt = park_count_;
         draw_glass_well(D2D1::RectF(ml, cy, mr, cy + 56.0f), false, kCornerRadius);
-        const std::wstring msg = (open_cnt == 0)
-            ? L"No unfinished work blocks remain. Enter Off-Duty mode for the evening."
-            : (std::to_wstring(open_cnt) + (open_cnt == 1 ? L" unfinished work block" : L" unfinished work blocks") + L" will be parked for tomorrow.");
+        const bool costs = parking_costs_a_day();
+        const std::wstring msg = costs && days_off_.left == 0
+            ? L"No work yet today and no days off left. " + next_day_off_text() + L"."
+            : costs ? L"No work yet today, so this takes 1 of " + std::to_wstring(days_off_.left) + (days_off_.left == 1 ? L" day off." : L" days off.")
+            : (open_cnt == 0)
+            ? L"Nothing to move. Repeating blocks still remind this evening."
+            : (std::to_wstring(open_cnt) + (open_cnt == 1 ? L" unfinished work block" : L" unfinished work blocks") + L" will move to tomorrow.");
         draw_text(msg, D2D1::RectF(ml + 14.0f, cy, mr - 14.0f, cy + 56.0f), fmt_body_.Get(), kTextSecondary);
 
         draw_dialog_footer(f, {
-            {L"Enter Off-Duty Mode", "sd_go", 1, [this]() {
+            {costs ? L"Take Day Off" : L"Enter Off-Duty Mode", "sd_go", 1, [this]() {
                 const int64_t now_s = now_epoch();
+                if (parking_costs_a_day()) {
+                    close_modal();
+                    take_day_off();
+                    return;
+                }
                 sched_.stop_active(now_s, /*log_partial=*/true);
                 sched_.park_work(now_s);
                 if (!settings_.off_duty) {
@@ -1197,7 +1230,7 @@ void AppWindow::draw_modal_shutdown(const DialogFrame& f) {
                 play_pad_preview(settings_.default_pad);
                 if (sched_.pick_free_time_suggestion(true, 60, suggestion_idx_).has_value()) shutdown_show_sugg_ = true;
                 else close_modal();
-            }, 170.0f},
+            }, 170.0f, !costs || days_off_.left > 0},
             cancel_action("sd_cn"),
         });
         return;

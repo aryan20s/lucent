@@ -1,4 +1,5 @@
 #include "app_window_internal.hpp"
+#include "lucent/text_util.hpp"
 
 #include <cstring>
 
@@ -34,10 +35,12 @@ float AppWindow::draw_page_today(D2D1_RECT_F view, float y) {
     const float w = view.right - view.left;
     const auto& sess = sched_.session();
 
-    const bool has_hero_actions = (sess.active || !settings_.off_duty);
+    refresh_todo();
+    const bool off = settings_.off_duty && !sess.active; // a block started on a day off shows like any other
+    const bool has_hero_actions = !off;
     // Hero rhythm: (eyebrow while a block runs), title, subtitle, progress, then trailing actions; 18 padding on every side.
     // Ready and Off-Duty have no eyebrow (the title says it), so everything below moves up by its 28.
-    const float eo = (!settings_.off_duty && sess.active) ? 0.0f : 28.0f;
+    const float eo = sess.active ? 0.0f : 28.0f;
     const float hero_h = (has_hero_actions ? 174.0f : 128.0f) - eo;
     D2D1_RECT_F hero = D2D1::RectF(view.left, y, view.right, y + hero_h);
     draw_glass_card(hero);
@@ -52,7 +55,6 @@ float AppWindow::draw_page_today(D2D1_RECT_F view, float y) {
         today_cache_min_ = now_min;
         today_cache_sess_active_ = sess.active;
         today_cache_bucket_ = sched_.day_bucket(now_s);
-        today_next_rem_ = (!settings_.off_duty && !sess.active) ? sched_.next_scheduled_reminder(now_s) : std::nullopt;
         today_task_indices_.clear();
         today_task_indices_.reserve(tasks_.size());
         for (size_t ti = 0; ti < tasks_.size(); ++ti) {
@@ -65,24 +67,23 @@ float AppWindow::draw_page_today(D2D1_RECT_F view, float y) {
         today_sugg_gen_ = data_gen_;
         today_sugg_off_duty_ = settings_.off_duty;
         today_sugg_idx_ = suggestion_idx_;
-        std::vector<const ShelfItem*> pref, fall;
+        std::vector<const ShelfItem*> pref, fall; // Work items are in the To Do card
         for (const auto& s : shelves_) {
-            if (s.completed) continue;
-            const bool is_fun = s.bucket != LifeBucket::Work;
-            if (settings_.off_duty == is_fun && s.est_minutes <= 60) pref.push_back(&s);
-            else fall.push_back(&s);
+            if (!s.completed && s.bucket != LifeBucket::Work) (s.est_minutes <= 60 ? pref : fall).push_back(&s);
         }
         const auto& pool = !pref.empty() ? pref : fall;
         if (pool.empty()) today_sugg_.reset();
         else today_sugg_ = *pool[static_cast<size_t>(std::max(0, suggestion_idx_)) % pool.size()];
     }
 
-    if (settings_.off_duty) {
-        draw_text(L"Off-Duty Mode", D2D1::RectF(hl, hero.top + 46.0f - eo, hr - 124.0f, hero.top + 74.0f - eo), fmt_h1_.Get(), kTextPrimary);
-        draw_text(L"Remaining work is parked for tomorrow.", D2D1::RectF(hl, hero.top + 76.0f - eo, hr, hero.top + 96.0f - eo), fmt_small_.Get(), kTextSecondary);
+    if (off) {
+        draw_text(on_day_off() ? L"Day Off" : L"Off-Duty Mode", D2D1::RectF(hl, hero.top + 46.0f - eo, hr - 124.0f, hero.top + 74.0f - eo), fmt_h1_.Get(), kTextPrimary);
+        draw_text(on_day_off() ? L"Only scheduled blocks, habits and due dates remind today." : L"Only blocks and habits already scheduled remind until morning.", D2D1::RectF(hl, hero.top + 76.0f - eo, hr, hero.top + 96.0f - eo), fmt_small_.Get(), kTextSecondary);
         draw_button(D2D1::RectF(hr - 116.0f, hero.top + 13.0f, hr, hero.top + 13.0f + kRowButtonH), L"Resume Focus", "td_unoff", 0, [this]() {
+            if (on_day_off()) db_.set_day_off(sched_.day_bucket(now_epoch()), false); // given back
             settings_.off_duty = false;
             persist_settings();
+            reload_cache();
         });
     } else if (sess.active) {
         // Eyebrow: strictness and life bucket in two aligned columns, no badge
@@ -92,7 +93,7 @@ float AppWindow::draw_page_today(D2D1_RECT_F view, float y) {
         else if (!sess.running) meta_s += " (Paused)";
         draw_text(to_wide(meta_s), D2D1::RectF(hl + 94.0f, hero.top + 18.0f, hr - 178.0f, hero.top + 38.0f), fmt_mono_.Get(), kTextMuted);
         draw_text(to_wide(sess.title), D2D1::RectF(hl, hero.top + 46.0f, hr - 178.0f, hero.top + 74.0f), fmt_h1_.Get(), kTextPrimary);
-        const std::wstring sub = to_wide(sess.tiny_action.empty() ? (sess.launch_target.empty() ? "Focus session in progress" : sess.launch_target) : ("First step: " + sess.tiny_action));
+        const std::wstring sub = to_wide(sess.tiny_action.empty() ? (sess.launch_target.empty() ? "Focus session in progress" : sess.launch_target) : ("Next step: " + sess.tiny_action));
         draw_text(sub, D2D1::RectF(hl, hero.top + 76.0f, hr - 178.0f, hero.top + 96.0f), fmt_small_.Get(), kTextSecondary);
 
         draw_text(format_mmss(sess.remaining_seconds), D2D1::RectF(hr - 172.0f, hero.top + 14.0f, hr, hero.top + 54.0f), fmt_mono_big_.Get(), kTextPrimary);
@@ -105,11 +106,16 @@ float AppWindow::draw_page_today(D2D1_RECT_F view, float y) {
             draw_button(D2D1::RectF(hr - 92.0f, ctl_top, hr, ctl_top + kRowButtonH), L"Adjust…", "t_stuck", 0, [this]() { open_modal(ModalKind::BarrierTriage); });
         }
     } else {
-        const auto& nxt = today_next_rem_;
-        draw_text(tasks_.empty() ? L"Ready to Focus" : L"Free Time", D2D1::RectF(hl, hero.top + 46.0f - eo, hr - 110.0f, hero.top + 74.0f - eo), fmt_h1_.Get(), kTextPrimary);
-        const std::wstring sub = nxt.has_value()
-            ? to_wide("Next: " + nxt->title + " at " + nxt->trigger_reason)
-            : L"Schedule a focus block or start a 25-minute session.";
+        const auto& nxt = todo_next_;
+        draw_text(nxt ? to_wide(nxt->item.title) : std::wstring(L"Ready to Focus"), D2D1::RectF(hl, hero.top + 46.0f - eo, hr - 110.0f, hero.top + 74.0f - eo), fmt_h1_.Get(), kTextPrimary);
+        std::string when = nxt ? nxt->item.note : std::string();
+        if (nxt && nxt->start_epoch_s > 0) {
+            const int64_t day = local_day_of(nxt->start_epoch_s);
+            when = (nxt->missed ? "missed at " : "at ") + hhmm_of(static_cast<int>((nxt->start_epoch_s - local_epoch_at(day, 0)) / 60));
+        } else if (!when.empty()) {
+            when[0] = static_cast<char>(std::tolower(static_cast<unsigned char>(when[0])));
+        }
+        const std::wstring sub = nxt ? to_wide("Up next, " + when) : L"Nothing is waiting. Plan something small.";
         draw_text(sub, D2D1::RectF(hl, hero.top + 76.0f - eo, hr, hero.top + 96.0f - eo), fmt_small_.Get(), kTextSecondary);
     }
 
@@ -117,7 +123,7 @@ float AppWindow::draw_page_today(D2D1_RECT_F view, float y) {
     brush_->SetColor(kWellBg);
     dc_->FillRoundedRectangle(D2D1::RoundedRect(prog, 3.0f, 3.0f), brush_.Get());
     if (prog_anim_ > 0.005f) {
-        brush_->SetColor(settings_.off_duty ? kAccentMint : kAccentCyan);
+        brush_->SetColor(off ? kAccentMint : kAccentCyan);
         dc_->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(prog.left, prog.top, prog.left + (prog.right - prog.left) * prog_anim_, prog.bottom), 3.0f, 3.0f), brush_.Get());
     }
 
@@ -141,27 +147,18 @@ float AppWindow::draw_page_today(D2D1_RECT_F view, float y) {
             if (session_is_locked(sess)) {
                 place_right_btn(134.0f, L"Emergency Exit…", "t_exit", 0, [this]() { open_modal(ModalKind::EmergencyExit); });
             } else place_right_btn(124.0f, L"Complete Block", "t_done", sess.launch_target.empty() ? 1 : 0, [this]() {
-                const auto after = sched_.complete_block(now_epoch());
-                ++telemetry_.shipped_blocks_total;
-                telemetry_dirty_ = true;
-                persist_telemetry();
-                reload_cache();
-                dispatch_reminders(after);
+                finish_block(true);
             });
         } else {
-            place_right_btn(116.0f, L"New Block…", "t_newb", 1, [this]() { open_modal(ModalKind::NewBlock); });
-            place_right_btn(112.0f, L"Start 25 min", "t_q25", 0, [this]() {
-                sched_.start_ad_hoc("Focus Session", "Work on one small step", "", LifeBucket::Work,
-                                    Strictness::L1_Gentle, 25, settings_.default_pad, false, now_epoch());
-                refresh_sightline();
-            });
+            if (todo_next_) place_right_btn(92.0f, L"Start", "t_next", 1, [this, n = *todo_next_]() { start_next(n, false); });
+            place_right_btn(116.0f, L"Plan Today…", "t_plan", todo_next_ ? 0 : 1, [this]() { open_plan(false); });
         }
     }
 
     y = hero.bottom + kSectionSpacing;
 
     const auto& picked = today_sugg_;
-    const bool show_sugg_card = picked.has_value();
+    const bool show_sugg_card = picked.has_value() && !sess.active; // nothing else is offered during a block
     const bool two_col = (w >= 780.0f && show_sugg_card);
 
     const std::string& today_bucket = today_cache_bucket_;
@@ -240,10 +237,11 @@ float AppWindow::draw_page_today(D2D1_RECT_F view, float y) {
     }
 
     float max_y = bc.bottom;
+    if (!two_col) max_y = draw_todo_card(view, max_y + kSectionSpacing);
 
     if (show_sugg_card) {
         const float sx_l = two_col ? (left_r + kSectionSpacing) : view.left;
-        const float sy_t = two_col ? y : (bc.bottom + kSectionSpacing);
+        const float sy_t = two_col ? y : (max_y + kSectionSpacing);
         const float sug_h = suggestion_hidden_ ? 94.0f : 150.0f;
         D2D1_RECT_F sc = D2D1::RectF(sx_l, sy_t, view.right, sy_t + sug_h);
         draw_glass_card(sc);
@@ -290,6 +288,7 @@ float AppWindow::draw_page_today(D2D1_RECT_F view, float y) {
         }
         max_y = std::max(max_y, sc.bottom);
     }
+    if (two_col) max_y = draw_todo_card(view, max_y + kSectionSpacing);
 
     return max_y + 8.0f;
 }
@@ -390,9 +389,12 @@ float AppWindow::draw_page_shelves(D2D1_RECT_F view, float y) {
         }
         draw_text(to_wide(std::to_string(it.est_minutes) + " min"),
                   D2D1::RectF(cl, card.top + 36.0f, cl + 54.0f, card.bottom - 10.0f), fmt_mono_.Get(), kTextMuted);
+        const std::wstring due = to_wide(due_label(it.due_day, logical_today(now_epoch())));
+        const float due_w = due.empty() ? 0.0f : std::ceil(measure_text_w(due, fmt_small_.Get())) + 14.0f;
+        if (!due.empty()) draw_text(due, D2D1::RectF(cl + 58.0f, card.top + 36.0f, std::min(content_r, cl + 58.0f + due_w), card.bottom - 10.0f), fmt_small_.Get(), kAccentAmber);
         if (!it.tiny_action.empty()) {
             draw_text(to_wide(it.tiny_action),
-                      D2D1::RectF(cl + 58.0f, card.top + 36.0f, content_r, card.bottom - 10.0f), fmt_small_.Get(), kTextMuted);
+                      D2D1::RectF(cl + 58.0f + due_w, card.top + 36.0f, content_r, card.bottom - 10.0f), fmt_small_.Get(), kTextMuted);
         }
 
         draw_button_dyn(del_r, L"×", "sd_" + it.id, 6, [this, copy = it]() {
@@ -408,6 +410,11 @@ float AppWindow::draw_page_shelves(D2D1_RECT_F view, float y) {
             else if (!PlatformWin::launch_target(it.launch_target)) show_toast(L"Could not open target. Check the path or address.");
         });
         draw_button_dyn(five_r, L"5 min", "s5_" + it.id, 0, [this, it]() {
+            if (it.bucket == LifeBucket::Work) { // something to do: becomes a block, so finishing it takes it off the list
+                start_item({it.id, false, it.title, first_step(it.tiny_action), it.launch_target, it.est_minutes, it.due_day, {}}, /*tiny=*/true);
+                switch_page(NavPage::Today);
+                return;
+            }
             start_session([this, it]() {
                 return sched_.start_ad_hoc(it.title, it.tiny_action, it.launch_target, it.bucket,
                                            Strictness::L1_Gentle, 5, settings_.default_pad, true, now_epoch(), "shelf");
@@ -1303,17 +1310,36 @@ float AppWindow::draw_page_settings(D2D1_RECT_F view, float y) {
     }
     y = below_page_header(y);
 
-    // Compact rows (48 DIP, 6 gap) so all 8 fit at 1060×700 and 125%: one-line switches, then the
-    // two-line sensitivity and data rows
-    // The rows sit on the page itself, with no card around them: at 125% the content viewport is ~506 DIP
-    // tall and starts the rows at ~69, so 8 rows on a 54 step (426) leave no room for card padding.
+    // Compact rows (48 DIP, 6 gap) on the page itself: one-line switches, then the two-line sensitivity and data rows
     constexpr float kSetRowH = 48.0f, kSetRowGap = 6.0f;
     const float rh = kSetRowH;
     const float rstep = kSetRowH + kSetRowGap;
-    const D2D1_RECT_F card = D2D1::RectF(view.left, y, view.right, y + rstep * 8.0f - kSetRowGap);
+    const D2D1_RECT_F card = D2D1::RectF(view.left, y, view.right, y + rstep * 11.0f - kSetRowGap);
     const float l = card.left, r = card.right;
     float ry = card.top;
 
+    draw_toggle_row(D2D1::RectF(l, ry, r, ry + rh), L"Plan the day at first use, over the whole screen", L"", settings_.morning_plan, "st_plan", [this]() {
+        settings_.morning_plan = !settings_.morning_plan;
+        persist_settings();
+    }); ry += rstep;
+    {
+        const D2D1_RECT_F hr = D2D1::RectF(l, ry, r, ry + rh);
+        draw_glass_well(hr, false, kCornerRadius);
+        draw_text(L"Hours for planned tasks", D2D1::RectF(hr.left + kRowPadX, hr.top + 7.0f, hr.right - 190.0f, hr.top + 27.0f), fmt_body_.Get(), kTextPrimary);
+        const int from = minute_of_day(text::trim_ascii(PlatformWin::to_utf8(in_hours_from_))), to = minute_of_day(text::trim_ascii(PlatformWin::to_utf8(in_hours_to_)));
+        const bool bad = from < 0 || to < 0 || from == to;
+        draw_text(bad ? L"Use two different 24-hour times, for example 09:00 and 22:00" : to < from ? L"Plan Today picks times in between, past midnight" : L"Plan Today picks times in between",
+                  D2D1::RectF(hr.left + kRowPadX, hr.top + 27.0f, hr.right - 180.0f, hr.bottom - 6.0f), fmt_small_.Get(), bad ? kAccentPink : kTextMuted);
+        const float fr = hr.right - kRowPadX, ft = hr.top + 8.0f;
+        draw_text_input(D2D1::RectF(fr - 154.0f, ft, fr - 90.0f, ft + 32.0f), TextFieldId::HoursFrom, in_hours_from_, L"09:00");
+        draw_text(L"to", D2D1::RectF(fr - 90.0f, ft, fr - 64.0f, ft + 32.0f), fmt_small_mid_.Get(), kTextMuted);
+        draw_text_input(D2D1::RectF(fr - 64.0f, ft, fr, ft + 32.0f), TextFieldId::HoursTo, in_hours_to_, L"22:00");
+    }
+    ry += rstep;
+    draw_toggle_row(D2D1::RectF(l, ry, r, ry + rh), L"Ask what is next after 45 minutes without a block", L"", settings_.time_checks, "st_time", [this]() {
+        settings_.time_checks = !settings_.time_checks;
+        persist_settings();
+    }); ry += rstep;
     draw_toggle_row(D2D1::RectF(l, ry, r, ry + rh), L"Show corner sightline pill", L"", settings_.sightline_enabled, "st_sg", [this]() {
         settings_.sightline_enabled = !settings_.sightline_enabled;
         persist_settings();

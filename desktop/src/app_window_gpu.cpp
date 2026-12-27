@@ -239,7 +239,7 @@ void AppWindow::discard_gpu_resources() {
 void AppWindow::rebuild_backdrop_bitmap(float w_dip, float h_dip) {
     if (!dc_ || w_dip < 1.0f || h_dip < 1.0f) return;
     if (backdrop_bmp_ && std::abs(backdrop_w_ - w_dip) < 0.5f &&
-        std::abs(backdrop_h_ - h_dip) < 0.5f && backdrop_off_duty_ == settings_.off_duty) {
+        std::abs(backdrop_h_ - h_dip) < 0.5f && backdrop_off_duty_ == settings_.off_duty && backdrop_plan_ == plan_open_) {
         return;
     }
 
@@ -289,7 +289,7 @@ void AppWindow::rebuild_backdrop_bitmap(float w_dip, float h_dip) {
     bake_bloom(w_dip * 0.86f, h_dip * 0.24f, 290.0f, 200.0f, rgba(138, 96, 224, 0.13f));
     bake_bloom(w_dip * 0.65f, h_dip * 0.88f, 310.0f, 190.0f, rgba(36, 168, 174, 0.12f));
     // Pre-bake static sidebar backdrop tint, vertical divider, and footer separator into VRAM
-    if (brush_) {
+    if (brush_ && !plan_open_) {
         const float sb_w = (w_dip < 860.0f) ? 148.0f : 182.0f;
         brush_->SetColor(kSidebarBg);
         dc_->FillRectangle(D2D1::RectF(0.0f, 0.0f, sb_w, h_dip), brush_.Get());
@@ -306,6 +306,7 @@ void AppWindow::rebuild_backdrop_bitmap(float w_dip, float h_dip) {
     backdrop_w_ = w_dip;
     backdrop_h_ = h_dip;
     backdrop_off_duty_ = settings_.off_duty;
+    backdrop_plan_ = plan_open_;
 }
 
 void AppWindow::rebuild_heatmap_bitmap(bool clicks) {

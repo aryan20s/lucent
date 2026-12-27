@@ -60,7 +60,7 @@ public:
     void hide_reminder(bool immediate = false);
     bool is_visible() const noexcept { return visible_; }
     const ReminderEvent& current() const noexcept { return current_; } // the one shown last
-    // Puts the reminder back above another topmost window, with the keyboard.
+    // Puts the reminder back above another topmost window.
     void bring_to_front();
 
     // Returns current panel rect & button rects in window-DIP coordinates (for QA hit-test & cropping)
