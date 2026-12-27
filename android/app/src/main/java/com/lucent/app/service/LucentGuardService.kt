@@ -262,7 +262,10 @@ class LucentGuardService : AccessibilityService() {
             "com.android.incallui", "com.samsung.android.incallui",
             "com.android.cellbroadcastreceiver", "com.google.android.cellbroadcastreceiver",
             "com.android.permissioncontroller", "com.google.android.permissioncontroller",
-            "com.android.packageinstaller", "com.google.android.packageinstaller"
+            "com.android.packageinstaller", "com.google.android.packageinstaller",
+            // Sign-in prompts, passkeys, the share sheet and file pickers other apps open
+            "com.google.android.gms", "com.android.credentialmanager", "com.android.intentresolver",
+            "com.android.documentsui", "com.google.android.documentsui"
         )
         val handlers = { i: Intent ->
             @Suppress("DEPRECATION")

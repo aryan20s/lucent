@@ -33,8 +33,16 @@ class SettingsPage(host: MainActivity) : Page(host) {
         content.addView(Ui.switchRow(ctx, "Show reminders full screen", s.fullscreen) { save("fullscreen", it) })
         content.addView(Ui.switchRow(ctx, "Track active apps and websites", s.tracking) { save("tracking", it) })
         content.addView(Ui.switchRow(ctx, "Enforce limits and focus blocking", s.enforcement) {
-            save("enforcement", it)
-            if (!it) LucentGuardService.instance?.clearShield()
+            if (!it && LucentCore.session().isLocked) {
+                host.refresh() // the switch goes back on until the block is ended
+                Dialogs.emergencyExit(host) {
+                    save("enforcement", false)
+                    host.refresh()
+                }
+            } else {
+                save("enforcement", it)
+                if (!it) LucentGuardService.instance?.clearShield()
+            }
         })
 
         // What Android has to allow for the above to work; each row says what it is for
@@ -76,7 +84,9 @@ class SettingsPage(host: MainActivity) : Page(host) {
             listOf(Ui.button(ctx, if (hasKey) "Change Key…" else "Add Key…") { Dialogs.geminiKey(host) })))
 
         content.addView(Ui.row(ctx, "Local data", "Blocks, habits, shelves, limits, activity, and statistics",
-            listOf(Ui.button(ctx, "Delete All Data…", Btn.Destructive) { Dialogs.deleteAll(host) })))
+            listOf(Ui.button(ctx, "Delete All Data…", Btn.Destructive) {
+                Dialogs.afterBlock(host, LucentCore.session().isLocked) { Dialogs.deleteAll(host) }
+            })))
         return scroll
     }
 

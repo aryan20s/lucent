@@ -119,8 +119,8 @@ object Dialogs {
     fun parkAndClose(host: MainActivity) {
         val dlg = LucentDialog(host, "Park & Close")
         val n = LucentCore.nParkCount()
-        val msg = if (n == 0) "No unfinished work blocks remain. Enter Off-Duty mode for the evening."
-        else Ui.count(n, "unfinished work block", "unfinished work blocks") + " will be parked for tomorrow."
+        val msg = if (n == 0) "Nothing to move. Repeating blocks still remind this evening."
+        else Ui.count(n, "unfinished work block", "unfinished work blocks") + " will move to tomorrow."
         dlg.add(TextView(host).apply {
             text = msg
             textSize = 14f
@@ -174,11 +174,19 @@ object Dialogs {
         dlg.show()
     }
 
-    fun emergencyExit(host: MainActivity) {
+    /** Runs [then] now, or, when [held] by a strict block, once Emergency Exit has ended that block. */
+    fun afterBlock(host: MainActivity, held: Boolean, then: () -> Unit) {
+        if (held) emergencyExit(host, then) else then()
+    }
+
+    /** [then] runs after the block is ended here; closing the dialog drops it. */
+    fun emergencyExit(host: MainActivity, then: (() -> Unit)? = null) {
         val dlg = LucentDialog(host, "Emergency Exit")
         val body = Ui.vbox(host)
-        var tab = 0
-        val reason = LabeledField(host, "Reason (saved to Coach Digest)", "Brief note on why the session ended early")
+        val session = LucentCore.session()
+        var tab = if (then == null) 0 else 1
+        val first = if (then != null && session.active) "End “${session.title}” first. " else ""
+        val reason = LabeledField(host, first + "Reason (saved to Coach Digest)", "Brief note on why the session ended early")
         fun fill() {
             body.removeAllViews()
             dlg.clearFooter()
@@ -213,6 +221,7 @@ object Dialogs {
                     dlg.dismiss()
                     LucentGuardService.instance?.clearShield()
                     host.changed()
+                    then?.invoke()
                     if (res.optBoolean("repeat") && Ai.available(host)) {
                         Ai.post(host, "hydrogen", res.optString("body")) { resp ->
                             if (resp == null) return@post
@@ -225,7 +234,7 @@ object Dialogs {
                 dlg.cancel()
             }
         }
-        dlg.add(gap(Segmented(host, listOf("Utility Access", "Full Exit"), 0) {
+        dlg.add(gap(Segmented(host, listOf("Utility Access", "Full Exit"), tab) {
             tab = it
             fill()
             if (it == 1) reason.edit.requestFocus()
@@ -317,7 +326,7 @@ object Dialogs {
         dlg.add(gap(Segmented(host, listOf("System Unlock", "Idle 15 min", "After Block"), HABIT_TRIGGERS.indexOf(trigger)) {
             trigger = HABIT_TRIGGERS[it]
         }, host))
-        val tiny = LabeledField(host, "First 5-minute step (optional)", "Write Problem 1 variables", h?.tiny ?: "")
+        val tiny = LabeledField(host, "First 5-minute step", "Fill the bottle", h?.tiny?.takeIf { it != "Start for 5 minutes" } ?: "")
         dlg.add(tiny.view)
         val launch = LabeledField(host, "Link or app to open (optional)", "https://ocw.mit.edu or an app package", h?.launch ?: "",
             InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI)
@@ -335,6 +344,11 @@ object Dialogs {
             if (title.value.isEmpty()) {
                 title.error("Enter a title for this habit.")
                 title.edit.requestFocus()
+                return@action
+            }
+            if (tiny.value.isEmpty()) {
+                tiny.error("Write the first 5-minute step.")
+                tiny.edit.requestFocus()
                 return@action
             }
             LucentCore.nSaveHabit(JSONObject().put("id", h?.id ?: "").put("title", title.value).put("trigger", trigger)
@@ -393,7 +407,7 @@ object Dialogs {
         row.addView(title.view, Ui.lp(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply { bottomMargin = host.px(12) })
         row.addView(progress.view, Ui.lp(host.px(104)).apply { marginStart = host.px(8); bottomMargin = host.px(12) })
         dlg.add(row)
-        val tiny = LabeledField(host, "First 5-minute step (optional)", "Start for 5 minutes", item?.tinyAction?.takeIf { it != "Start for 5 minutes" } ?: "")
+        val tiny = LabeledField(host, "First 5-minute step (optional for hobbies and fun)", "Open the document", item?.tinyAction?.takeIf { it != "Start for 5 minutes" } ?: "")
         dlg.add(tiny.view)
         val launch = LabeledField(host, "Link or app to open (optional)", "Web link or app package", item?.launchTarget ?: "",
             InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI)
@@ -409,6 +423,11 @@ object Dialogs {
             if (title.value.isEmpty()) {
                 title.error("Enter a title for this item.")
                 title.edit.requestFocus()
+                return@action
+            }
+            if (tiny.value.isEmpty() && lists.any { it.id == shelf && it.bucket == 0 }) {
+                tiny.error("Write the first 5-minute step.")
+                tiny.edit.requestFocus()
                 return@action
             }
             LucentCore.nSaveShelf(JSONObject().put("id", item?.id ?: "").put("shelf", shelf).put("title", title.value)
@@ -654,16 +673,20 @@ object Dialogs {
         if (!a.done && !active && a.day == today) {
             actions.add(Ui.button(host, "Start") {
                 dlg.dismiss()
-                LucentCore.startTask(t.id, false)
-                if (t.launch.isNotEmpty()) IntentLauncher.launch(host, t.launch)
-                host.selectTab(MainActivity.TAB_TODAY)
-                host.changed()
+                afterBlock(host, LucentCore.session().isStrict) {
+                    LucentCore.startTask(t.id, false)
+                    if (t.launch.isNotEmpty()) IntentLauncher.launch(host, t.launch)
+                    host.selectTab(MainActivity.TAB_TODAY)
+                    host.changed()
+                }
             })
             actions.add(Ui.button(host, "5 min") {
                 dlg.dismiss()
-                LucentCore.startTask(t.id, true)
-                host.selectTab(MainActivity.TAB_TODAY)
-                host.changed()
+                afterBlock(host, LucentCore.session().isStrict) {
+                    LucentCore.startTask(t.id, true)
+                    host.selectTab(MainActivity.TAB_TODAY)
+                    host.changed()
+                }
             })
         }
         actions.add(Ui.button(host, "Change This Day…") {

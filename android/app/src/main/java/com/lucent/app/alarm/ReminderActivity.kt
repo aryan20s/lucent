@@ -15,6 +15,7 @@ import android.view.WindowManager
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import com.lucent.app.LucentCore
+import com.lucent.app.MainActivity
 import com.lucent.app.PadAudioPlayer
 import com.lucent.app.R
 import com.lucent.app.ReminderData
@@ -120,7 +121,14 @@ class ReminderActivity : Activity() {
 
     private fun start(r: ReminderData, tiny: Boolean) {
         answer()
-        LucentCore.startReminder(r, tiny)
+        if (!LucentCore.startReminder(r, tiny)) {
+            // A strict block is running: end it first, then this one starts
+            startActivity(Intent(this, MainActivity::class.java)
+                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP)
+                .putExtra("action", "exit").putExtra("then_start", r.json).putExtra("then_tiny", tiny))
+            finishAndNext()
+            return
+        }
         ExactAlarmScheduler.scheduleNext(this) // this block's start for today is used up
         ExactAlarmScheduler.scheduleBlockEnd(this)
         ExactAlarmScheduler.updateSightlineNotification(this)

@@ -115,7 +115,7 @@ class ConsistencyStrip(ctx: Context, private val days: List<DayPoint>) : TapChar
     }
 }
 
-/** 14 days of chosen time, Work + Hobby + Fun stacked bottom-up, with sparse day labels. */
+/** Chosen time per day of the selected range, Work + Hobby + Fun stacked bottom-up, with sparse day labels. */
 class MomentumChart(ctx: Context, private val days: List<DayPoint>) : TapChart(ctx, 150) {
     private val labelPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         textSize = ctx.pxf(11f)
@@ -125,8 +125,8 @@ class MomentumChart(ctx: Context, private val days: List<DayPoint>) : TapChart(c
 
     private fun geometry(): Triple<Float, Float, Float> {
         val pad = context.pxf(10f)
-        val gap = context.pxf(5f)
-        val bw = maxOf(context.pxf(6f), (width - pad * 2 - gap * (days.size - 1)) / maxOf(1, days.size))
+        val gap = context.pxf(if (days.size > 14) 2.5f else 5f)
+        val bw = maxOf(context.pxf(3f), (width - pad * 2 - gap * (days.size - 1)) / maxOf(1, days.size))
         return Triple(pad, gap, bw)
     }
 
@@ -185,7 +185,7 @@ class MomentumChart(ctx: Context, private val days: List<DayPoint>) : TapChart(c
                     paint.style = Paint.Style.FILL
                 }
             }
-            if (i == 0 || i == 6 || today) {
+            if (days.size <= 7 || (days.size - 1 - i) % 7 == 0) { // a week: every day; else weekly back from today
                 labelPaint.color = context.col(if (today) R.color.accent_cyan else R.color.text_muted)
                 c.drawText(d.label, x + bw / 2, height - context.pxf(5f), labelPaint)
             }

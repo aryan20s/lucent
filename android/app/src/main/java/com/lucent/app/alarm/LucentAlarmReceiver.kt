@@ -41,8 +41,8 @@ class LucentAlarmReceiver : BroadcastReceiver() {
             }
 
             ExactAlarmScheduler.ACTION_HABIT_SNOOZE -> {
-                ExactAlarmScheduler.habitSnoozeShown(context)
                 ReminderData.parse(intent.getStringExtra(ReminderActivity.EXTRA_JSON))?.let {
+                    ExactAlarmScheduler.habitSnoozeShown(context, it)
                     Reminders.dispatch(context, listOf(it))
                 }
             }
@@ -59,7 +59,7 @@ class LucentAlarmReceiver : BroadcastReceiver() {
         val carry = due.optInt("carryover")
         if (carry > 0) ExactAlarmScheduler.showCarryover(ctx, carry)
         if (!restarted) return
-        ExactAlarmScheduler.restoreHabitSnooze(ctx)?.let { Reminders.dispatch(ctx, listOf(it)) }
+        Reminders.dispatch(ctx, ExactAlarmScheduler.restoreHabitSnoozes(ctx))
         // A block that ran out while the phone was off still needs its Extend or Complete
         val s = LucentCore.session()
         if (s.active && s.softEnded && !MainActivity.inFront) ExactAlarmScheduler.showBlockEnd(ctx, s.title)

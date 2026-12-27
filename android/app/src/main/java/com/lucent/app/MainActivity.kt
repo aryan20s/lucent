@@ -2,6 +2,7 @@ package com.lucent.app
 
 import android.Manifest
 import android.app.Activity
+import android.app.AlertDialog
 import android.content.Intent
 import android.content.pm.ApplicationInfo
 import android.content.pm.PackageManager
@@ -18,6 +19,7 @@ import android.widget.PopupMenu
 import android.widget.ScrollView
 import android.widget.TextView
 import com.lucent.app.alarm.ExactAlarmScheduler
+import com.lucent.app.alarm.IntentLauncher
 import com.lucent.app.alarm.Reminders
 import com.lucent.app.ui.Btn
 import com.lucent.app.ui.ButtonSize
@@ -57,6 +59,7 @@ class MainActivity : Activity() {
     private var page: Page? = null
     private val scrollByTab = HashMap<Int, Int>()
     private var softEndShown = false
+    private var offDutySeconds = 0
     private var lastCue = "\u0000"
 
     private val secTicker = object : Runnable {
@@ -84,6 +87,14 @@ class MainActivity : Activity() {
             return
         }
         LucentCore.ensureInit(this, qa)
+        if (!LucentCore.dbInitialized) {
+            AlertDialog.Builder(this).setTitle("Data could not be opened")
+                .setMessage("Nothing would be saved, so Lucent cannot start. Free some storage, then try again.")
+                .setPositiveButton("Try Again") { _, _ -> recreate() }
+                .setNegativeButton("Close") { _, _ -> finish() }
+                .setCancelable(false).show()
+            return
+        }
         if (qa && LucentCore.qaMode) QaSeed.seed()
         setContentView(buildShell())
 
@@ -104,6 +115,7 @@ class MainActivity : Activity() {
 
     override fun onResume() {
         super.onResume()
+        if (!LucentCore.dbInitialized) return
         inFront = true
         LucentCore.loadSettings()
         // Catch up like the desktop at startup: recent misses fire, older ones become carryover
@@ -133,6 +145,10 @@ class MainActivity : Activity() {
         showSoftEnd(s)
         Reminders.dispatch(this, ReminderData.list(r.optJSONArray("reminders")?.toString()))
         page?.tick(s)
+        if (LucentCore.settings.offDuty && ++offDutySeconds % 30 == 0) {
+            LucentCore.loadSettings() // the daily reset ends it
+            if (!LucentCore.settings.offDuty) changed()
+        }
         val cue = if (LucentCore.settings.sightline) LucentCore.nSightline() else ""
         if (cue != lastCue) {
             lastCue = cue
@@ -194,7 +210,14 @@ class MainActivity : Activity() {
         val action = i?.getStringExtra("action") ?: return
         i.removeExtra("action")
         when (action) {
-            "exit" -> Dialogs.emergencyExit(this)
+            "exit" -> {
+                val next = ReminderData.parse(i.getStringExtra("then_start"))
+                val tiny = i.getBooleanExtra("then_tiny", false)
+                Dialogs.emergencyExit(this, next?.let { r -> {
+                    if (LucentCore.startReminder(r, tiny) && r.launchTarget.isNotEmpty()) IntentLauncher.launch(this, r.launchTarget)
+                    changed()
+                } })
+            }
             "appeal" -> i.getStringExtra("appeal")?.let { Dialogs.appeal(this, JSONObject(it)) }
             "softend" -> showSoftEnd(LucentCore.session())
         }
@@ -319,7 +342,7 @@ class MainActivity : Activity() {
         menu.menu.add(0, 3, 2, "Settings")
         menu.setOnMenuItemClickListener {
             when (it.itemId) {
-                1 -> Dialogs.parkAndClose(this)
+                1 -> Dialogs.afterBlock(this, LucentCore.session().isLocked) { Dialogs.parkAndClose(this) }
                 2 -> Dialogs.emergencyExit(this)
                 3 -> selectTab(TAB_SETTINGS)
             }

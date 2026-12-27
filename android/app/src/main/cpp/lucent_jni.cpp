@@ -42,6 +42,7 @@ std::unique_ptr<SchedulerEngine> g_sched;
 ActivityTracker g_tracker;
 GuardEngine g_guard;
 UsageCheckins g_checkins;
+BlockLog g_block_log;
 std::unordered_set<std::string> g_offline_blocked;
 std::unordered_map<std::string, int64_t> g_ai_inflight;
 std::function<void()> g_undo;
@@ -388,9 +389,9 @@ bool restore_state_locked(int64_t now) {
     // A block whose task was deleted or finished elsewhere is not brought back
     if (!s.task_id.empty()) {
         const auto t = g_db.get_task(s.task_id);
-        if (!t || !t->active) return false;
+        if (t ? !t->active : !session_is_locked(s)) return false;
         // Saved by a version that kept the whitelist as text: the block has it converted
-        if (allowed.empty()) s.allowed = t->allowed;
+        if (t && allowed.empty()) s.allowed = t->allowed;
     }
     g_sched->session() = s;
     // A block left running across the daily reset is closed, crediting the time it ran
@@ -413,6 +414,14 @@ SchedulerTickResult wall_tick_locked(int64_t now) {
     g_due.insert(g_due.end(), r.fired_reminders.begin(), r.fired_reminders.end());
     if (r.soft_block_ended || was_soft != g_sched->session().soft_ended) save_state_locked();
     return r;
+}
+
+// The settings, with Off-Duty ended once its day is over
+AppSettings settings_locked(int64_t now) {
+    ensure_sched_locked();
+    auto s = g_db.load_settings();
+    if (end_off_duty_if_over(s, day_b(now))) g_db.save_settings(s);
+    return s;
 }
 
 // Today's seconds toward each rule with a daily limit
@@ -536,6 +545,7 @@ int reclassify_locked() {
 void refresh_session_from_task_locked(const TaskBlock& t) {
     auto& s = g_sched->session();
     if (!s.active || s.task_id != t.id) return;
+    if (session_is_locked(s)) return; // a running Lockdown block keeps its settings until it ends
     s.title = s.tiny_mode ? (t.title + " (5 min)") : t.title;
     s.context_cluster = (!t.context_cluster.empty() && t.context_cluster != "general") ? t.context_cluster : t.title;
     s.tiny_action = t.tiny_action;
@@ -634,7 +644,7 @@ Java_com_lucent_app_LucentCore_nativeSynthesizePadPcm16(
 JNIEXPORT jstring JNICALL
 Java_com_lucent_app_LucentCore_nSettings(JNIEnv* env, jclass) {
     std::lock_guard<std::mutex> lock(g_mu);
-    const auto s = g_db.load_settings();
+    const auto s = settings_locked(now_epoch());
     JW w;
     w.o().kb("sightline", s.sightline_enabled).kb("off_duty", s.off_duty).kb("tracking", s.activity_tracking_enabled)
         .kb("enforcement", s.guard_enforcement_enabled).kn("reset_hour", s.daily_reset_hour)
@@ -991,7 +1001,8 @@ Java_com_lucent_app_LucentCore_nDeleteTask(JNIEnv* env, jclass, jstring jid) {
     ensure_sched_locked();
     const auto t = g_db.get_task(from_j(env, jid));
     if (!t) return;
-    if (g_sched->is_session_task(t->id)) {
+    // Deleting its block does not end Lockdown early
+    if (g_sched->is_session_task(t->id) && !session_is_locked(g_sched->session())) {
         g_sched->stop_active(now_epoch(), true);
         save_state_locked();
     }
@@ -1140,8 +1151,7 @@ Java_com_lucent_app_LucentCore_nSaveShelf(JNIEnv* env, jclass, jstring jjson) {
     s.shelf = shelf;
     s.title = text::trim_ascii(jstr(j, "title", s.title));
     s.progress_cursor = jstr(j, "progress", s.progress_cursor);
-    const std::string tiny = jstr(j, "tiny");
-    s.tiny_action = tiny.empty() ? "Start for 5 minutes" : tiny;
+    s.tiny_action = jstr(j, "tiny");
     s.launch_target = jstr(j, "launch", s.launch_target);
     g_db.upsert_shelf_item(s);
     return to_j(env, s.id);
@@ -1435,7 +1445,7 @@ Java_com_lucent_app_LucentCore_nStartTask(JNIEnv* env, jclass, jstring jid, jboo
     return ok ? JNI_TRUE : JNI_FALSE;
 }
 
-JNIEXPORT void JNICALL
+JNIEXPORT jboolean JNICALL
 Java_com_lucent_app_LucentCore_nStartAdHoc(JNIEnv* env, jclass, jstring jjson) {
     std::lock_guard<std::mutex> lock(g_mu);
     ensure_sched_locked();
@@ -1444,14 +1454,16 @@ Java_com_lucent_app_LucentCore_nStartAdHoc(JNIEnv* env, jclass, jstring jjson) {
     wall_tick_locked(now);
     auto set = g_db.load_settings();
     const PadConfig pad = jhas(j, "pad") ? read_pad(jobj(j, "pad"), set.default_pad) : set.default_pad;
-    g_sched->start_ad_hoc(jstr(j, "title"), jstr(j, "tiny"), jstr(j, "launch"),
+    const bool ok = g_sched->start_ad_hoc(jstr(j, "title"), jstr(j, "tiny"), jstr(j, "launch"),
                           static_cast<LifeBucket>(std::clamp<int64_t>(jnum(j, "bucket", 0), 0, 3)),
                           static_cast<Strictness>(std::clamp<int64_t>(jnum(j, "strict", 1), 1, 4)),
                           static_cast<int>(std::clamp<int64_t>(jnum(j, "dur", 25), 1, 480)), pad,
                           jbool(j, "tiny5", false), now, jstr(j, "source", "ad_hoc"), jstr(j, "anchor"));
+    if (!ok) return JNI_FALSE;
     set.off_duty = false;
     g_db.save_settings(set);
     save_state_locked();
+    return JNI_TRUE;
 }
 
 JNIEXPORT void JNICALL
@@ -1489,7 +1501,7 @@ Java_com_lucent_app_LucentCore_nShrink(JNIEnv*, jclass, jint secs) {
     ensure_sched_locked();
     wall_tick_locked(now_epoch());
     auto& s = g_sched->session();
-    if (!s.active) return;
+    if (!s.active || session_is_locked(s)) return;
     s.remaining_seconds = secs;
     s.total_seconds = secs;
     s.soft_ended = false;
@@ -1504,9 +1516,9 @@ Java_com_lucent_app_LucentCore_nComplete(JNIEnv* env, jclass) {
     ensure_sched_locked();
     const int64_t now = now_epoch();
     wall_tick_locked(now);
-    g_sched->complete_active(now);
+    const auto after = g_sched->complete_block(now);
     save_state_locked();
-    return to_j(env, reminders_json(g_sched->fire_anchor_event(TriggerType::AfterBlock, now)));
+    return to_j(env, reminders_json(after));
 }
 
 JNIEXPORT void JNICALL
@@ -1522,9 +1534,8 @@ Java_com_lucent_app_LucentCore_nStop(JNIEnv*, jclass, jboolean log_partial) {
 JNIEXPORT jint JNICALL
 Java_com_lucent_app_LucentCore_nParkCount(JNIEnv*, jclass) {
     std::lock_guard<std::mutex> lock(g_mu);
-    int n = 0;
-    for (const auto& t : g_db.list_tasks()) if (!t.completed && t.bucket == LifeBucket::Work) ++n;
-    return n;
+    ensure_sched_locked();
+    return g_sched->count_unfinished_work(now_epoch());
 }
 
 // Park & Close: unfinished work waits for tomorrow, the block stops, Off-Duty begins.
@@ -1534,11 +1545,9 @@ Java_com_lucent_app_LucentCore_nPark(JNIEnv*, jclass) {
     ensure_sched_locked();
     const int64_t now = now_epoch();
     wall_tick_locked(now);
-    for (const auto& t : g_db.list_tasks()) {
-        if (!t.completed && t.bucket == LifeBucket::Work) g_db.set_task_status(t.id, "parked_tomorrow");
-    }
     g_sched->stop_active(now, /*log_partial=*/true);
-    auto s = g_db.load_settings();
+    g_sched->park_work(now);
+    auto s = settings_locked(now);
     if (!s.off_duty) {
         MilestoneEvent m{};
         m.day_bucket = day_b(now);
@@ -1548,6 +1557,7 @@ Java_com_lucent_app_LucentCore_nPark(JNIEnv*, jclass) {
         g_db.add_milestone_event(m);
     }
     s.off_duty = true;
+    s.off_duty_day = day_b(now);
     g_db.save_settings(s);
     save_state_locked();
 }
@@ -1650,10 +1660,10 @@ Java_com_lucent_app_LucentCore_nSnoozeTask(JNIEnv* env, jclass, jstring jid) {
     std::lock_guard<std::mutex> lock(g_mu);
     ensure_sched_locked();
     const std::string id = from_j(env, jid);
-    g_db.increment_task_snooze(id);
+    const int64_t now = now_epoch();
+    g_db.increment_task_snooze(id, day_b(now));
     auto t = g_db.get_task(id);
     if (!t) return 0;
-    const int64_t now = now_epoch();
     const int64_t at = now + 15 * 60;
     const std::string at_day = day_key(local_day_of(at));
     const std::string at_hhmm = hhmm_of(static_cast<int>((at - local_epoch_at(local_day_of(at), 0)) / 60));
@@ -1681,9 +1691,7 @@ Java_com_lucent_app_LucentCore_nSnoozeTask(JNIEnv* env, jclass, jstring jid) {
 JNIEXPORT jstring JNICALL
 Java_com_lucent_app_LucentCore_nSightline(JNIEnv* env, jclass) {
     std::lock_guard<std::mutex> lock(g_mu);
-    ensure_sched_locked();
-    const auto set = g_db.load_settings();
-    return to_j(env, g_sched->build_sightline_cue(now_epoch(), set.off_duty));
+    return to_j(env, g_sched->build_sightline_cue(now_epoch(), /*off_duty=*/false));
 }
 
 JNIEXPORT jstring JNICALL
@@ -1725,7 +1733,10 @@ Java_com_lucent_app_LucentCore_nGuardSample(JNIEnv* env, jclass, jstring jjson) 
     const std::string domain = ActivityTracker::extract_domain_from_url(url);
 
     // Offline blocks belong to the running focus block only
-    if (!g_sched->session().active && !g_offline_blocked.empty()) g_offline_blocked.clear();
+    if (!g_sched->session().active) {
+        g_offline_blocked.clear();
+        g_cache.forget_uncertain();
+    }
 
     if (set.activity_tracking_enabled) {
         ActivitySample sample{};
@@ -1761,7 +1772,7 @@ Java_com_lucent_app_LucentCore_nGuardSample(JNIEnv* env, jclass, jstring jjson) 
 
     const bool exempt_span = dec.source == "task-whitelist";
     int checkin_mark = 0;
-    if (set.guard_enforcement_enabled && matched && !exempt_span && dec.verdict == GuardVerdict::Allow && dec.source == "quota") {
+    if (set.guard_enforcement_enabled && matched && !exempt_span && GuardEngine::allowed_within_limit(dec)) {
         checkin_mark = g_checkins.due(*matched, dec.quota_used_sec, day);
     }
     if (auto fin = g_guard.tick_usage_span(now, day, g_db.device_id(), checkin_mark > 0 ? std::nullopt : hit, app, afk, exempt_span)) {
@@ -1797,6 +1808,11 @@ Java_com_lucent_app_LucentCore_nGuardSample(JNIEnv* env, jclass, jstring jjson) 
         w.ks("service_id", matched->id).kn("mark", checkin_mark);
     } else if (set.guard_enforcement_enabled && judged && dec.verdict == GuardVerdict::Block) {
         action = "block";
+        if (set.activity_tracking_enabled && g_block_log.is_new(dec.cache_target + "|" + dec.source, now)) {
+            const auto& s = g_sched->session();
+            g_db.add_block_record(BlockRecord{0, day, now, app, target_label, !url.empty() ? url : title, dec.source, dec.reason,
+                                              s.active ? s.title : std::string()});
+        }
         prompt = GuardEngine::block_prompt(dec, target_label, g_sched->session(), matched ? matched->checkin_every_sec : 0, "");
     }
     const std::string ctx = GuardEngine::session_context_cluster(g_sched->session());
@@ -1828,16 +1844,7 @@ Java_com_lucent_app_LucentCore_nAllowOnce(JNIEnv* env, jclass, jstring jctx, jst
     std::lock_guard<std::mutex> lock(g_mu);
     const std::string target = from_j(env, jtarget);
     if (target.empty()) return;
-    GuardEntry pin{};
-    pin.context_cluster = from_j(env, jctx);
-    if (pin.context_cluster.empty()) pin.context_cluster = "general";
-    pin.target = target;
-    pin.verdict = GuardVerdict::Allow;
-    pin.confidence = 1.0f;
-    pin.source = "cache";
-    pin.category = "on_task_override";
-    pin.pinned = true;
-    g_cache.put(pin, &g_db);
+    g_cache.pin_allow(from_j(env, jctx), target, "cache", 1.0f, &g_db);
 }
 
 // A finished Tier 3 check. An empty body is a failure: the target blocks (in memory only) until
@@ -1916,18 +1923,7 @@ Java_com_lucent_app_LucentCore_nApplyAppeal(JNIEnv* env, jclass, jstring jjson, 
         }
     }
     const std::string cache_target = jstr(j, "cache_target");
-    if (!cache_target.empty()) {
-        GuardEntry pin{};
-        pin.context_cluster = jstr(j, "context");
-        if (pin.context_cluster.empty()) pin.context_cluster = "general";
-        pin.target = cache_target;
-        pin.verdict = GuardVerdict::Allow;
-        pin.confidence = 0.94f;
-        pin.source = "hydrogen";
-        pin.category = "on_task_override";
-        pin.pinned = true;
-        g_cache.put(pin, &g_db);
-    }
+    g_cache.pin_allow(jstr(j, "context"), cache_target, "hydrogen", 0.94f, &g_db);
     w.o().kb("network", true).kb("approved", true).kb("whitelisted", whitelisted).ks("app", tgt.app_exe).c();
     return to_j(env, w.str());
 }
@@ -1964,7 +1960,7 @@ Java_com_lucent_app_LucentCore_nProgress(JNIEnv* env, jclass, jint range_days) {
     for (const auto& p : ps.rolling_days) write_point(w, p);
     w.ca();
     w.k("daily").a();
-    for (const auto& p : ps.daily_14d) write_point(w, p);
+    for (const auto& p : ps.daily) write_point(w, p);
     w.ca();
     w.k("recent").a();
     for (const auto& s : ps.recent_wins) {
@@ -2066,6 +2062,11 @@ Java_com_lucent_app_LucentCore_nDigest(JNIEnv* env, jclass, jint range_days) {
     };
     list_top("Top Apps", as.top_apps);
     list_top("Top Websites", as.top_domains);
+    if (const auto blocked = g_db.list_block_records(range_buckets(now, range_days, g_db.load_settings().daily_reset_hour), 10);
+        !blocked.empty()) {
+        oss << "\n## Blocked Apps & Websites (" << range_lbl << ")\n";
+        for (const auto& b : blocked) oss << "- " << b.target << ": " << b.reason << "\n";
+    }
     oss << "\n## Scheduled Blocks (" << tasks.size() << ")\n";
     for (const auto& t : tasks) {
         oss << "- " << t.start_time << " [" << (t.completed ? "x" : (t.active ? "*" : " ")) << "] " << t.title

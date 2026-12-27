@@ -243,6 +243,12 @@ data class SessionState(
     val elapsedSec: Int = 0,
     val pad: PadTuning = PadTuning()
 ) {
+    /** A Focused or Lockdown block whose time is not up: nothing else may take its place. */
+    val isStrict: Boolean get() = active && !softEnded && (strict == 2 || strict == 3)
+
+    /** A Lockdown block whose time is not up: only Emergency Exit ends it early. */
+    val isLocked: Boolean get() = isStrict && strict == 3
+
     companion object {
         fun from(o: JSONObject) = SessionState(
             o.optBoolean("active"), o.optBoolean("running"), o.optBoolean("tiny"), o.optBoolean("soft_ended"),
@@ -361,7 +367,7 @@ object LucentCore {
     @JvmStatic external fun nSession(): String
     @JvmStatic external fun nTick(): String
     @JvmStatic external fun nStartTask(id: String, tiny: Boolean): Boolean
-    @JvmStatic external fun nStartAdHoc(json: String)
+    @JvmStatic external fun nStartAdHoc(json: String): Boolean
     @JvmStatic external fun nTogglePause()
     @JvmStatic external fun nPause()
     @JvmStatic external fun nExtend(mins: Int)
@@ -425,7 +431,9 @@ object LucentCore {
                 qaMode = true
             } else {
                 val dir = ctx.applicationContext.filesDir
-                nInit(File(dir, "lucent.db").absolutePath, File(dir, "session.json").absolutePath)
+                // Without its database the app would run and lose everything: MainActivity says so and
+                // stops, and the next call tries again
+                if (!nInit(File(dir, "lucent.db").absolutePath, File(dir, "session.json").absolutePath)) return
             }
             dbInitialized = true
             loadSettings()
@@ -541,12 +549,13 @@ object LucentCore {
     fun startAdHoc(
         title: String, tiny: String, launch: String, bucket: Int, durMin: Int, tiny5m: Boolean,
         strict: Int = 1, source: String = "ad_hoc", anchor: String = "", pad: PadTuning? = null
-    ) {
+    ): Boolean {
         val o = JSONObject().put("title", title).put("tiny", tiny).put("launch", launch).put("bucket", bucket)
             .put("dur", durMin).put("tiny5", tiny5m).put("strict", strict).put("source", source).put("anchor", anchor)
         if (pad != null) o.put("pad", pad.toJson())
-        nStartAdHoc(o.toString())
+        val ok = nStartAdHoc(o.toString())
         loadSettings()
+        return ok
     }
 
     fun startTask(id: String, tiny: Boolean): Boolean {
@@ -555,8 +564,11 @@ object LucentCore {
         return ok
     }
 
-    /** Starts what a reminder offers: its block, or the habit as a short ad-hoc session. */
-    fun startReminder(r: ReminderData, tiny: Boolean) {
+    /**
+     * Starts what a reminder offers: its block, or the habit as a short ad-hoc session. False while a
+     * strict block runs, which has to be ended first.
+     */
+    fun startReminder(r: ReminderData, tiny: Boolean): Boolean =
         if (!r.isHabit && r.sourceId.isNotEmpty() && task(r.sourceId) != null) {
             startTask(r.sourceId, tiny)
         } else {
@@ -565,7 +577,6 @@ object LucentCore {
                 if (r.isHabit) "habit" else "ad_hoc", if (r.isHabit) r.reason else "", r.pad
             )
         }
-    }
 
     fun randomSeed(): String = nativeRandomSeed()
 

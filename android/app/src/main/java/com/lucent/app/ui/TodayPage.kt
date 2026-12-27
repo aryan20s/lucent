@@ -65,7 +65,7 @@ class TodayPage(host: MainActivity) : Page(host) {
             left.addView(Ui.line(ctx, "${LucentCore.strictLabel(s.strict)}    $meta", TextType.Small, R.color.text_muted))
             left.addView(Ui.text(ctx, s.title, TextType.H1).apply { setPadding(0, ctx.px(6), 0, 0) })
             val sub = when {
-                s.tinyAction.isNotEmpty() -> "First step: ${s.tinyAction}"
+                s.tinyAction.isNotEmpty() -> "Next step: ${s.tinyAction}"
                 s.launchTarget.isNotEmpty() -> s.launchTarget
                 else -> "Focus session in progress"
             }
@@ -83,13 +83,14 @@ class TodayPage(host: MainActivity) : Page(host) {
             meter = m
             card.addView(m, Ui.lp().apply { topMargin = ctx.px(14); bottomMargin = ctx.px(14) })
 
-            val controls = mutableListOf<View>(
+            // Lockdown is neither paused nor shortened; Emergency Exit is its one way out
+            if (!s.isLocked) card.addView(Ui.buttonRow(ctx, listOf(
                 Ui.button(ctx, if (s.running) "Pause" else "Resume") { LucentCore.nTogglePause(); host.changed() },
                 Ui.button(ctx, "Adjust…") { Dialogs.adjust(host) }
-            )
-            card.addView(Ui.buttonRow(ctx, controls))
+            )))
             val actions = mutableListOf<View>()
-            actions.add(Ui.button(ctx, "Complete Block", if (s.launchTarget.isEmpty()) Btn.Primary else Btn.Neutral, ButtonSize.Regular) {
+            if (s.isLocked) actions.add(Ui.button(ctx, "Emergency Exit…", Btn.Neutral, ButtonSize.Regular) { Dialogs.emergencyExit(host) })
+            else actions.add(Ui.button(ctx, "Complete Block", if (s.launchTarget.isEmpty()) Btn.Primary else Btn.Neutral, ButtonSize.Regular) {
                 completeBlock(host)
             })
             if (s.launchTarget.isNotEmpty()) {
@@ -100,7 +101,7 @@ class TodayPage(host: MainActivity) : Page(host) {
             card.addView(Ui.gapTop(Ui.buttonRow(ctx, actions, end = true), ctx, 10))
         } else if (set.offDuty) {
             card.addView(Ui.text(ctx, "Off-Duty Mode", TextType.H1))
-            card.addView(Ui.text(ctx, "Remaining work is parked for tomorrow.", TextType.Small, R.color.text_secondary).apply { setPadding(0, ctx.px(4), 0, 0) })
+            card.addView(Ui.text(ctx, "Only blocks and habits already scheduled remind until morning.", TextType.Small, R.color.text_secondary).apply { setPadding(0, ctx.px(4), 0, 0) })
             card.addView(MeterView(ctx, 1f, ctx.col(R.color.accent_mint)), Ui.lp().apply { topMargin = ctx.px(14); bottomMargin = ctx.px(14) })
             card.addView(Ui.buttonRow(ctx, listOf(Ui.button(ctx, "Resume Focus", Btn.Neutral, ButtonSize.Regular) {
                 LucentCore.saveSettings(JSONObject().put("off_duty", false))
@@ -110,14 +111,10 @@ class TodayPage(host: MainActivity) : Page(host) {
             val tasks = LucentCore.tasks()
             card.addView(Ui.text(ctx, if (tasks.isEmpty()) "Ready to Focus" else "Free Time", TextType.H1))
             val next = LucentCore.nNextLabel()
-            card.addView(Ui.text(ctx, next.ifEmpty { "Schedule a focus block or start a 25-minute session." }, TextType.Small, R.color.text_secondary)
+            card.addView(Ui.text(ctx, next.ifEmpty { "Schedule a block to begin." }, TextType.Small, R.color.text_secondary)
                 .apply { setPadding(0, ctx.px(4), 0, 0) })
             card.addView(MeterView(ctx, 0f, ctx.col(R.color.accent_cyan)), Ui.lp().apply { topMargin = ctx.px(14); bottomMargin = ctx.px(14) })
             card.addView(Ui.buttonRow(ctx, listOf(
-                Ui.button(ctx, "Start 25 min", Btn.Neutral, ButtonSize.Regular) {
-                    LucentCore.startAdHoc("Focus Session", "Work on one small step", "", 0, 25, false)
-                    host.changed()
-                },
                 Ui.button(ctx, "New Block…", Btn.Primary, ButtonSize.Regular) { BlockComposer.open(host, null) }
             ), end = true))
         }
@@ -161,9 +158,11 @@ class TodayPage(host: MainActivity) : Page(host) {
     }
 
     private fun startTask(id: String, tiny: Boolean, launch: String) {
-        LucentCore.startTask(id, tiny)
-        if (launch.isNotEmpty()) IntentLauncher.launch(host, launch)
-        host.changed()
+        Dialogs.afterBlock(host, LucentCore.session().isStrict) {
+            LucentCore.startTask(id, tiny)
+            if (launch.isNotEmpty()) IntentLauncher.launch(host, launch)
+            host.changed()
+        }
     }
 
     private fun suggestionCard(): View? {
@@ -214,11 +213,13 @@ class TodayPage(host: MainActivity) : Page(host) {
 
         /** Starts a shelf item as a session that counts as its shelf's life bucket. */
         fun startShelf(host: MainActivity, item: ShelfItem, tiny: Boolean) {
-            LucentCore.startAdHoc(item.title, item.tinyAction, item.launchTarget, item.bucket,
-                if (tiny) 5 else item.estMinutes, tiny, source = "shelf")
-            if (item.launchTarget.isNotEmpty()) IntentLauncher.launch(host, item.launchTarget)
-            host.selectTab(MainActivity.TAB_TODAY)
-            host.changed()
+            Dialogs.afterBlock(host, LucentCore.session().isStrict) {
+                LucentCore.startAdHoc(item.title, item.tinyAction, item.launchTarget, item.bucket,
+                    if (tiny) 5 else item.estMinutes, tiny, source = "shelf")
+                if (item.launchTarget.isNotEmpty()) IntentLauncher.launch(host, item.launchTarget)
+                host.selectTab(MainActivity.TAB_TODAY)
+                host.changed()
+            }
         }
     }
 }

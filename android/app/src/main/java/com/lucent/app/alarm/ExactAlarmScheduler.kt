@@ -7,12 +7,14 @@ import android.app.NotificationManager
 import android.app.PendingIntent
 import android.content.Context
 import android.content.Intent
+import android.net.Uri
 import android.os.Build
 import android.os.PowerManager
 import com.lucent.app.LucentCore
 import com.lucent.app.MainActivity
 import com.lucent.app.PadAudioPlayer
 import com.lucent.app.ReminderData
+import org.json.JSONObject
 
 /**
  * Everything the system has to do on time: the next reminder (an alarm clock, exempt from Doze),
@@ -36,9 +38,6 @@ object ExactAlarmScheduler {
     private const val NOTIF_ID_SIGHTLINE = 9002
     const val NOTIF_ID_BLOCK_END = 9003
     const val NOTIF_ID_GUARD = 9004
-
-    private const val KEY_SNOOZE_JSON = "json"
-    private const val KEY_SNOOZE_AT = "at"
 
     fun ensureChannels(ctx: Context) {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return
@@ -75,9 +74,8 @@ object ExactAlarmScheduler {
         return PendingIntent.getActivity(ctx, req, i, PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
     }
 
-    private fun broadcast(ctx: Context, req: Int, action: String, extra: String? = null): PendingIntent {
+    private fun broadcast(ctx: Context, req: Int, action: String): PendingIntent {
         val i = Intent(ctx, LucentAlarmReceiver::class.java).setAction(action)
-        if (extra != null) i.putExtra(ReminderActivity.EXTRA_JSON, extra)
         return PendingIntent.getBroadcast(ctx, req, i, PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
     }
 
@@ -118,38 +116,58 @@ object ExactAlarmScheduler {
         else am.setAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, at, pi)
     }
 
-    /** A habit has no schedule of its own to move, so Delay 15 min re-shows the same reminder. */
+    /**
+     * A habit has no schedule of its own to move, so Delay 15 min re-shows the same reminder. Each
+     * habit has its own alarm and entry, so delaying one never replaces another.
+     */
     fun scheduleHabitSnooze(ctx: Context, r: ReminderData) {
         val at = System.currentTimeMillis() + 15L * 60L * 1000L
         // Alarms do not survive a restart, so the delayed habit is written down as well
-        snoozePrefs(ctx).edit().putString(KEY_SNOOZE_JSON, r.json).putLong(KEY_SNOOZE_AT, at).apply()
-        setAt(ctx, at, broadcast(ctx, REQ_HABIT_SNOOZE, ACTION_HABIT_SNOOZE, r.json))
+        snoozePrefs(ctx).edit().putString(snoozeKey(r), JSONObject().put("at", at).put("reminder", r.json).toString()).apply()
+        armHabitSnooze(ctx, r, at)
     }
 
-    fun habitSnoozeShown(ctx: Context) = snoozePrefs(ctx).edit().clear().apply()
+    fun habitSnoozeShown(ctx: Context, r: ReminderData) = snoozePrefs(ctx).edit().remove(snoozeKey(r)).apply()
 
-    /** After a restart: arms the delayed habit again, or returns it when its time went by. */
-    fun restoreHabitSnooze(ctx: Context): ReminderData? {
-        val p = snoozePrefs(ctx)
-        val r = ReminderData.parse(p.getString(KEY_SNOOZE_JSON, null)) ?: return null
-        val at = p.getLong(KEY_SNOOZE_AT, 0L)
+    /** After a restart: arms the delayed habits again, and returns those whose time went by. */
+    fun restoreHabitSnoozes(ctx: Context): List<ReminderData> {
         val now = System.currentTimeMillis()
-        if (at > now) {
-            setAt(ctx, at, broadcast(ctx, REQ_HABIT_SNOOZE, ACTION_HABIT_SNOOZE, r.json))
-            return null
+        val due = mutableListOf<ReminderData>()
+        for ((key, value) in snoozePrefs(ctx).all) {
+            val o = runCatching { JSONObject(value as String) }.getOrNull()
+            val r = ReminderData.parse(o?.optString("reminder"))
+            if (o == null || r == null) {
+                snoozePrefs(ctx).edit().remove(key).apply()
+                continue
+            }
+            val at = o.optLong("at")
+            if (at > now) {
+                armHabitSnooze(ctx, r, at)
+                continue
+            }
+            habitSnoozeShown(ctx, r)
+            if (now - at <= 60L * 60L * 1000L) due.add(r)
         }
-        habitSnoozeShown(ctx)
-        return r.takeIf { now - at <= 60L * 60L * 1000L }
+        return due
     }
 
-    private fun snoozePrefs(ctx: Context) = ctx.getSharedPreferences("habit_snooze", Context.MODE_PRIVATE)
+    private fun snoozeKey(r: ReminderData) = r.sourceId.ifEmpty { r.id }
+
+    private fun armHabitSnooze(ctx: Context, r: ReminderData, atMs: Long) {
+        // Two pending intents are the same one unless their data differs; extras do not count
+        val i = Intent(ctx, LucentAlarmReceiver::class.java).setAction(ACTION_HABIT_SNOOZE)
+            .setData(Uri.fromParts("lucent-habit", snoozeKey(r), null)).putExtra(ReminderActivity.EXTRA_JSON, r.json)
+        setAt(ctx, atMs, PendingIntent.getBroadcast(ctx, REQ_HABIT_SNOOZE, i, PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE))
+    }
+
+    private fun snoozePrefs(ctx: Context) = ctx.getSharedPreferences("habit_snoozes", Context.MODE_PRIVATE)
 
     /** Blocks whose start went by too long ago to ring, found while the app was closed. */
     fun showCarryover(ctx: Context, count: Int) {
         ensureChannels(ctx)
         val n = builder(ctx, CHANNEL_GUARD)
             .setSmallIcon(android.R.drawable.ic_lock_idle_alarm)
-            .setContentTitle(if (count == 1) "1 earlier block moved to carryover" else "$count earlier blocks moved to carryover")
+            .setContentTitle(if (count == 1) "1 earlier block was missed" else "$count earlier blocks were missed")
             .setAutoCancel(true)
             .setContentIntent(mainIntent(ctx, REQ_SHOW_MAIN))
             .build()

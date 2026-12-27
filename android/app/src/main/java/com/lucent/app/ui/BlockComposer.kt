@@ -32,13 +32,13 @@ class BlockComposer private constructor(
         private val STRICT_SUMMARY = listOf(
             "Topmost reminder, warm pad chime, and 1-click open. No blocking.",
             "Topmost reminder and contextual app & site guard during the block.",
-            "Topmost reminder, app & site guard, and anti-bypass lockdown."
+            "App & site guard with no pausing. Only Emergency Exit ends it early."
         )
         private val STRICT_FEATURES = listOf(
             "Topmost reminder & warm pad chime",
             "1-click target open & 5-minute start",
             "Contextual app & site guard",
-            "Cross-device lockdown & anti-bypass"
+            "No pausing or finishing early"
         )
         private val MONDAY_FIRST = intArrayOf(1, 2, 3, 4, 5, 6, 0)
 
@@ -231,7 +231,7 @@ class BlockComposer private constructor(
         featureBox.visibility = View.GONE
         dlg.add(featureBox.apply { layoutParams = Ui.lp().apply { bottomMargin = ctx.px(10) } })
 
-        tinyF = LabeledField(ctx, "First 5-minute step (optional)", "Open the chapter and read one page", task?.tiny ?: "")
+        tinyF = LabeledField(ctx, "First 5-minute step", "Open the chapter and read one page", task?.tiny?.takeIf { it != "Start for 5 minutes" } ?: "")
         dlg.add(Ui.gapTop(tinyF.view, ctx, 6))
 
         // More options: what it opens, what it allows, how it sounds
@@ -405,13 +405,14 @@ class BlockComposer private constructor(
                 if (once && firstDay < today) append(". That date has passed, so no reminder will ring.")
             }
         } else ""
-        strictSummary.text = STRICT_SUMMARY[(strict - 1).coerceIn(0, 2)]
+        val driftOnly = strict == 2 && bucket != 0 // Focused judges everything in Work blocks only
+        strictSummary.text = if (driftOnly) "Topmost reminder. Blocks Mindless Drift: short videos & social feeds." else STRICT_SUMMARY[(strict - 1).coerceIn(0, 2)]
         featureBox.removeAllViews()
         STRICT_FEATURES.forEachIndexed { i, f ->
             val on = i < strict + 1
             val row = Ui.hbox(ctx).apply { setPadding(0, 0, 0, ctx.px(6)) }
             row.addView(Ui.text(ctx, if (on) "✓" else "–", TextType.BodyBold, if (on) R.color.accent_mint else R.color.text_muted), Ui.lp(ctx.px(22)))
-            row.addView(Ui.text(ctx, f, TextType.Small, if (on) R.color.text_primary else R.color.text_muted), Ui.lp(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+            row.addView(Ui.text(ctx, if (i == 2 && driftOnly) "Blocks short videos & social feeds" else f, TextType.Small, if (on) R.color.text_primary else R.color.text_muted), Ui.lp(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
             featureBox.addView(row)
         }
         allowedHolder.visibility = if (strict != 1) View.VISIBLE else View.GONE
@@ -421,6 +422,7 @@ class BlockComposer private constructor(
     private fun save() {
         titleF.error(null)
         customDurF.error(null)
+        tinyF.error(null)
         if (titleF.value.isEmpty()) {
             titleF.error("Enter a title for this block.")
             titleF.edit.requestFocus()
@@ -434,6 +436,11 @@ class BlockComposer private constructor(
         }
         if (repKind != 0 && ruleError) {
             hintText.visibility = View.VISIBLE
+            return
+        }
+        if (tinyF.value.isEmpty()) {
+            tinyF.error("Write the first 5-minute step.")
+            tinyF.edit.requestFocus()
             return
         }
         if (strict != 1) {
@@ -459,9 +466,11 @@ class BlockComposer private constructor(
             .put("launch", launchF.value)
             .put("allowed", allowed.rules().toJson())
             .put("pad", pad.toJson())
+        val s = LucentCore.session()
         LucentCore.nSaveTask(o.toString())
         dlg.dismiss()
         host.changed()
+        if (s.isLocked && s.taskId == task?.id) host.toast("Saved. The running Lockdown block keeps its settings until it ends.")
     }
 
     private fun show() {
