@@ -50,8 +50,8 @@ ReminderOverlayWindow::~ReminderOverlayWindow() {
 
 float ReminderOverlayWindow::compute_panel_height_dip() const noexcept {
     // Title ends at 86; details well (if any) at 96; actions 20 below the content, 38 tall, 20 above the edge
-    const bool has_step = !current_.tiny_action.empty();
-    const bool has_link = !current_.launch_target.empty();
+    const bool has_step = !card_.line.empty();
+    const bool has_link = !card_.line2.empty();
     const float content_bottom = (has_step && has_link) ? (96.0f + 70.0f)
                                : (has_step || has_link) ? (96.0f + 40.0f)
                                                         : 90.0f;
@@ -136,11 +136,31 @@ void ReminderOverlayWindow::stop_watchdog() {
 void ReminderOverlayWindow::show_reminder(const ReminderEvent& ev, bool fullscreen_breakthrough, bool immediate_anim) {
     if (!hwnd_) return;
     current_ = ev;
-    buttons_.reset(/*focus=*/1); // keyboard focus starts on the primary "Start" action
+    card_ = PromptCard{};
+    card_.badge = strictness_badge_text(ev.strictness);
+    card_.meta = PlatformWin::to_wide(ev.trigger_reason);
+    card_.title = PlatformWin::to_wide(ev.title);
+    if (!ev.tiny_action.empty()) card_.line = L"First 5 min: " + PlatformWin::to_wide(ev.tiny_action);
+    if (!ev.launch_target.empty()) card_.line2 = L"Opens: " + PlatformWin::to_wide(ev.launch_target);
+    card_.buttons = {ev.launch_target.empty() ? L"Start Block" : L"Start & Open", L"Start 5 min", L"Delay 15 min"};
+    card_.pad = ev.pad;
+    card_.repeat_sec = 8;
+    show_card(fullscreen_breakthrough, immediate_anim);
+}
+
+void ReminderOverlayWindow::show_prompt(PromptCard card, bool fullscreen_breakthrough, bool immediate_anim) {
+    if (!hwnd_) return;
+    current_ = ReminderEvent{};
+    card_ = std::move(card);
+    show_card(fullscreen_breakthrough, immediate_anim);
+}
+
+void ReminderOverlayWindow::show_card(bool fullscreen_breakthrough, bool immediate_anim) {
+    buttons_.reset(/*focus=*/1); // keyboard focus starts on the primary action, after Play Sound
     last_heartbeat_ms_.store(GetTickCount64());
 
     if (audio_) {
-        audio_->play_async(current_.pad);
+        audio_->play_async(card_.pad);
         last_pad_ms_ = GetTickCount64();
     }
 
@@ -213,6 +233,13 @@ void ReminderOverlayWindow::hide_reminder(bool immediate) {
     start_anim_timer();
 }
 
+void ReminderOverlayWindow::bring_to_front() {
+    if (!visible_ || !hwnd_) return;
+    SetWindowPos(hwnd_, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE);
+    SetForegroundWindow(hwnd_);
+    SetFocus(hwnd_);
+}
+
 void ReminderOverlayWindow::step_animation() {
     const OverlayAnimator::Phase phase = anim_.phase();
     if (phase == OverlayAnimator::Phase::Idle) {
@@ -230,10 +257,16 @@ void ReminderOverlayWindow::step_animation() {
     render_layered();
 }
 
-void ReminderOverlayWindow::act(ReminderAction action) {
-    auto ev = current_;
+void ReminderOverlayWindow::press(int button) {
+    if (!visible_ || button < 0 || button >= static_cast<int>(card_.buttons.size())) return;
+    const ReminderEvent ev = current_;
+    const std::string kind = card_.kind;
     hide_reminder();
-    if (on_action_) on_action_(ev, action);
+    if (!kind.empty()) {
+        if (on_prompt_) on_prompt_(kind, button);
+    } else if (on_action_) {
+        on_action_(ev, static_cast<ReminderAction>(button));
+    }
 }
 
 LRESULT ReminderOverlayWindow::handle_message(UINT msg, WPARAM wp, LPARAM lp) {
@@ -251,7 +284,7 @@ LRESULT ReminderOverlayWindow::handle_message(UINT msg, WPARAM wp, LPARAM lp) {
     case WM_KEYDOWN:
         if (!visible_) return 0;
         if (!route_button_key(wp) && (wp == VK_RETURN || wp == VK_SPACE)) {
-            act(ReminderAction::StartAndLaunch);
+            press(0);
         }
         return 0;
     case WM_TIMER:
@@ -264,8 +297,8 @@ LRESULT ReminderOverlayWindow::handle_message(UINT msg, WPARAM wp, LPARAM lp) {
             last_heartbeat_ms_.store(GetTickCount64());
             SetWindowPos(hwnd_, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
             const uint64_t now = GetTickCount64();
-            if (audio_ && (now - last_pad_ms_) >= 8500ULL) {
-                audio_->play_async(current_.pad);
+            if (audio_ && card_.repeat_sec > 0 && now - last_pad_ms_ >= static_cast<uint64_t>(card_.repeat_sec) * 1000ULL + 500ULL) {
+                audio_->play_async(card_.pad);
                 last_pad_ms_ = now;
             }
         }
@@ -361,16 +394,16 @@ void ReminderOverlayWindow::draw_panel(ID2D1RenderTarget* rt) {
     const float r = pr.right - 22.0f;
 
     // Clean header: Strictness badge + plain timing context
-    const std::wstring badge = strictness_badge_text(current_.strictness);
-    const float badge_w = (current_.strictness == Strictness::L3_Lockdown) ? 78.0f : 68.0f;
+    const std::wstring& badge = card_.badge;
+    const float badge_w = std::max(68.0f, static_cast<float>(badge.size()) * 7.0f + 22.0f);
     const D2D1_RECT_F badge_rc = D2D1::RectF(l, pr.top + 20.0f, l + badge_w, pr.top + 42.0f);
     brush_->SetColor(rgba(84, 174, 255, 0.20f));
     rt->FillRoundedRectangle(D2D1::RoundedRect(badge_rc, 11.0f, 11.0f), brush_.Get());
     brush_->SetColor(kAccentCyan);
     rt->DrawTextW(badge.c_str(), static_cast<UINT32>(badge.size()), fmt_small_center_.Get(), badge_rc, brush_.Get());
 
-    if (!current_.trigger_reason.empty()) {
-        const std::wstring timing = PlatformWin::to_wide(current_.trigger_reason);
+    if (!card_.meta.empty()) {
+        const std::wstring& timing = card_.meta;
         brush_->SetColor(kTextSecondary);
         rt->DrawTextW(timing.c_str(), static_cast<UINT32>(timing.size()), fmt_mono_.Get(),
                       D2D1::RectF(badge_rc.right + 10.0f, pr.top + 20.0f, r - 104.0f, pr.top + 42.0f), brush_.Get());
@@ -378,20 +411,20 @@ void ReminderOverlayWindow::draw_panel(ID2D1RenderTarget* rt) {
 
     draw_btn(D2D1::RectF(r - 96.0f, pr.top + 18.0f, r, pr.top + 44.0f), L"Play Sound", false, [this]() {
         if (audio_) {
-            audio_->play_async(current_.pad);
+            audio_->play_async(card_.pad);
             last_pad_ms_ = GetTickCount64();
         }
     });
 
     // Task Title
-    const std::wstring title = PlatformWin::to_wide(current_.title);
+    const std::wstring& title = card_.title;
     brush_->SetColor(kTextPrimary);
     rt->DrawTextW(title.c_str(), static_cast<UINT32>(title.size()), fmt_h1_.Get(),
                   D2D1::RectF(l, pr.top + 54.0f, r, pr.top + 86.0f), brush_.Get());
 
     // Details well: only render rows that actually have content
-    const bool has_step = !current_.tiny_action.empty();
-    const bool has_link = !current_.launch_target.empty();
+    const bool has_step = !card_.line.empty();
+    const bool has_link = !card_.line2.empty();
     if (has_step || has_link) {
         const float well_h = (has_step && has_link) ? 70.0f : 40.0f;
         const D2D1_RECT_F well = D2D1::RectF(l, pr.top + 96.0f, r, pr.top + 96.0f + well_h);
@@ -402,38 +435,32 @@ void ReminderOverlayWindow::draw_panel(ID2D1RenderTarget* rt) {
 
         float wy = well.top + 8.0f;
         if (has_step) {
-            const std::wstring step_line = L"First 5 min: " + PlatformWin::to_wide(current_.tiny_action);
+            const std::wstring& step_line = card_.line;
             brush_->SetColor(kTextSecondary);
             rt->DrawTextW(step_line.c_str(), static_cast<UINT32>(step_line.size()), fmt_body_.Get(),
                           D2D1::RectF(well.left + 14.0f, wy, well.right - 14.0f, wy + 24.0f), brush_.Get());
             wy += 30.0f; // 8 above, 6 between, 8 below
         }
         if (has_link) {
-            const std::wstring target_line = L"Opens: " + PlatformWin::to_wide(current_.launch_target);
+            const std::wstring& target_line = card_.line2;
             brush_->SetColor(kAccentCyan);
             rt->DrawTextW(target_line.c_str(), static_cast<UINT32>(target_line.size()), fmt_mono_.Get(),
                           D2D1::RectF(well.left + 14.0f, wy, well.right - 14.0f, wy + 24.0f), brush_.Get());
         }
     }
 
-    // 3 equal-width action buttons across [l..r]
+    // Equal-width action buttons across [l..r]
     const float by = pr.bottom - 58.0f;
     const float bh = 38.0f;
-    const float gap = kLargeSpacing;
-    const float bw = std::floor((r - l - gap * 2.0f) / 3.0f);
-    const float w1 = bw;
-    const float w2 = bw;
-    const float x1 = l;
-    const float x2 = x1 + w1 + gap;
-    const float x3 = x2 + w2 + gap;
-
-    draw_btn(D2D1::RectF(x1, by, x1 + w1, by + bh),
-             current_.launch_target.empty() ? L"Start Block" : L"Start & Open", true,
-             [this]() { act(ReminderAction::StartAndLaunch); });
-    draw_btn(D2D1::RectF(x2, by, x2 + w2, by + bh), L"Start 5 min", false,
-             [this]() { act(ReminderAction::Just5Min); });
-    draw_btn(D2D1::RectF(x3, by, r, by + bh), L"Delay 15 min", false,
-             [this]() { act(ReminderAction::Reschedule15m); });
+    const float gap = card_.buttons.size() > 3 ? 8.0f : kLargeSpacing;
+    const float n = static_cast<float>(card_.buttons.size());
+    const float bw = std::floor((r - l - gap * (n - 1.0f)) / std::max(1.0f, n));
+    float x = l;
+    for (size_t i = 0; i < card_.buttons.size(); ++i) {
+        const float right = i + 1 == card_.buttons.size() ? r : x + bw;
+        draw_btn(D2D1::RectF(x, by, right, by + bh), card_.buttons[i], i == 0, [this, i]() { press(static_cast<int>(i)); });
+        x += bw + gap;
+    }
 }
 
 } // namespace lucent::win

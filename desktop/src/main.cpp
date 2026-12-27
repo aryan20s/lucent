@@ -76,6 +76,10 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE /*hPrevInstance*/, PWSTR pCmd
     if (qa_dir.empty() && !instance.emplace().primary()) return 0;
 
     lucent::win::AppWindow app(/*use_memory_db=*/!qa_dir.empty());
+    while (!app.database_open()) { // running on would lose everything the user does
+        if (MessageBoxW(nullptr, app.database_problem().c_str(), L"Lucent", MB_RETRYCANCEL | MB_ICONERROR | MB_SETFOREGROUND) != IDRETRY) return 1;
+        app.retry_database();
+    }
     if (!app.create(hInstance, qa_dir.empty() ? nCmdShow : SW_SHOWNORMAL)) {
         return 1;
     }

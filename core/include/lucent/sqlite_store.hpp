@@ -7,6 +7,7 @@
 #include <optional>
 #include <string>
 #include <unordered_set>
+#include <utility>
 #include <vector>
 
 struct sqlite3;
@@ -25,11 +26,12 @@ public:
 
     // Opens (or creates) the SQLite database at `db_path` (":memory:" supported for tests).
     // Enables WAL mode, initializes v2 schema, and seeds starter rows if brand-new.
+    // False, and closed, when it cannot be written: last_error() says why.
     bool open(const std::string& db_path, bool seed_if_empty = true);
     void close();
     bool is_open() const noexcept;
     std::string last_error() const;
-    // Names this device's activity files: "desktop-3fa9c1", made once per database.
+    // Names this device's activity files: "desktop-3fa9c1…", made once per database.
     std::string device_id() const;
 
     // Tasks CRUD
@@ -45,15 +47,26 @@ public:
     // Adds an exe or Android package to a block's whitelist by its exact name (rule_match::add_app).
     bool add_task_allowed_app(const std::string& id, const std::string& app);
     bool set_task_status(const std::string& id, const std::string& status);
-    bool increment_task_snooze(const std::string& id);
+    // Counts a delayed reminder. The count is of `day_bucket` only, and starting the block clears it.
+    bool increment_task_snooze(const std::string& id, const std::string& day_bucket);
     // Marks `id` as the one active task (or none when empty), recording whether it runs in 5-min mode.
     bool set_active_task(const std::string& id, bool tiny_mode = false);
+    // The running session as SchedulerEngine wrote it, so a restart continues it (empty: none).
+    bool save_session_state(const std::string& state);
+    std::string load_session_state() const;
+
+    // Apps the guard has muted, so a copy that was killed meanwhile does not leave them silent
+    bool save_muted_apps(const std::vector<std::string>& exes);
+    std::vector<std::string> list_muted_apps() const;
 
     // Event-Anchored Habits CRUD
     std::vector<HabitTrigger> list_habits() const;
     bool upsert_habit(const HabitTrigger& habit);
     bool delete_habit(const std::string& id);
     bool mark_habit_fired(const std::string& id, int64_t epoch_s);
+    // Habits asked to come back later (one time each); taking those due by `until_epoch_s` removes them.
+    bool delay_habit(const std::string& id, int64_t at_epoch_s);
+    std::vector<std::pair<std::string, int64_t>> take_delayed_habits(int64_t until_epoch_s);
 
     // Personal Shelves: the user's lists, in order, and the items on them
     std::vector<Shelf> list_shelves() const;
@@ -104,12 +117,19 @@ public:
 
     // Real Completed & Partial Focus Sessions (for Productivity & Progress statistics)
     bool add_session_log(const SessionLog& log);
+    // Counting starts on the first day this is asked. A day off is no working day, whatever is done on it.
+    DaysOff days_off(const std::string& today_bucket);
+    bool set_day_off(const std::string& day_bucket, bool off);
     std::vector<SessionLog> list_session_logs(const std::vector<std::string>& day_buckets) const;
     std::vector<SessionLog> list_recent_session_logs(size_t limit = 16) const;
 
     // Habit follow-through, Shelf progress, and Off-Duty milestones
     bool add_milestone_event(const MilestoneEvent& ev);
     std::vector<MilestoneEvent> list_milestone_events(const std::vector<std::string>& day_buckets) const;
+
+    // What the guard blocked and why, newest first
+    bool add_block_record(const BlockRecord& rec);
+    std::vector<BlockRecord> list_block_records(const std::vector<std::string>& day_buckets, size_t limit = 200) const;
 
     // Real Persistent Telemetry (zero fake numbers!)
     struct PersistedTelemetry {

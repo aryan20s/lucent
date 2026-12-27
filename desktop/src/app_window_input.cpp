@@ -66,7 +66,9 @@ void AppWindow::cycle_modal_field(bool reverse) {
             if (comp_strict_ != Strictness::L1_Gentle) add_rules();
         }
     } else if (modal_ == ModalKind::NewHabit) {
-        order = {TextFieldId::BlockTitle, TextFieldId::BlockTiny, TextFieldId::BlockLaunch};
+        order = {TextFieldId::BlockTitle};
+        if (comp_habit_trigger_ == TriggerType::Clock) order.push_back(TextFieldId::BlockTime);
+        order.insert(order.end(), {TextFieldId::BlockTiny, TextFieldId::BlockLaunch});
     } else if (modal_ == ModalKind::NewShelfItem) {
         order = {TextFieldId::ShelfTitle, TextFieldId::ShelfProgress, TextFieldId::ShelfTiny, TextFieldId::ShelfLaunch};
     } else if (modal_ == ModalKind::EditShelf) {
@@ -156,9 +158,14 @@ std::wstring AppWindow::validate_active_modal(TextFieldId* field) const {
     } else if (modal_ == ModalKind::NewHabit) {
         at = TextFieldId::BlockTitle;
         if (PlatformWin::to_utf8(in_block_title_).empty()) return L"Enter a title for this habit.";
+        at = TextFieldId::BlockTime;
+        if (comp_habit_trigger_ == TriggerType::Clock && composer_start_min() < 0) return L"Use 24-hour time, for example 19:00.";
     } else if (modal_ == ModalKind::NewShelfItem) {
         at = TextFieldId::ShelfTitle;
         if (PlatformWin::to_utf8(in_shelf_title_).empty()) return L"Enter a title for this item.";
+    } else if (modal_ == ModalKind::EmergencyExit && exit_tab_ == 1) {
+        at = TextFieldId::ExitReason;
+        if (text::trim_ascii(PlatformWin::to_utf8(in_exit_reason_)).size() < 4) return L"Add a short reason for ending the block.";
     } else if (modal_ == ModalKind::EditShelf) {
         at = TextFieldId::ShelfName;
         const std::string problem = SqliteStore::shelf_name_problem(shelf_lists_, editing_shelf_list(), PlatformWin::to_utf8(in_shelf_name_));
@@ -248,7 +255,10 @@ void AppWindow::submit_active_modal() {
         t.allowed = rule_fields();
         t.pad = comp_pad_;
         db_.upsert_task(t);
-        if (sched_.session().active && sched_.session().task_id == t.id) {
+        const bool running_now = sched_.session().active && sched_.session().task_id == t.id;
+        if (running_now && session_is_locked(sched_.session())) {
+            show_toast(L"Saved. The running Lockdown block keeps its settings until it ends.");
+        } else if (running_now) {
             sched_.session().title = sched_.session().tiny_mode ? (t.title + " (5 min)") : t.title;
             sched_.session().context_cluster = (!t.context_cluster.empty() && t.context_cluster != "general") ? t.context_cluster : t.title;
             sched_.session().tiny_action = t.tiny_action;
@@ -279,7 +289,7 @@ void AppWindow::submit_active_modal() {
         h.launch_target = PlatformWin::to_utf8(in_block_launch_);
         h.trigger_type = comp_habit_trigger_;
         h.trigger_spec = (comp_habit_trigger_ == TriggerType::Clock)
-            ? PlatformWin::to_utf8(in_block_time_)
+            ? hhmm_of(composer_start_min())
             : std::string(trigger_type_label(comp_habit_trigger_));
         h.strictness = Strictness::L1_Gentle;
         h.bucket = static_cast<LifeBucket>(comp_bucket_);
@@ -354,9 +364,12 @@ void AppWindow::submit_active_modal() {
         persist_settings();
         refresh_progress_summary();
         close_modal();
+    } else if (modal_ == ModalKind::EmergencyExit && exit_tab_ == 1) {
+        submit_emergency_exit();
     } else if (modal_ == ModalKind::GuardAppeal) {
         submit_guard_appeal();
     } else if (modal_ == ModalKind::ConfirmClearData) {
+        audio_muter_.unmute_all();
         activity_tracker_.finalize_current(now_epoch());
         guard_engine_.finalize_open_span(now_epoch());
         db_.clear_all_user_data();
@@ -377,6 +390,23 @@ void AppWindow::submit_active_modal() {
         close_modal();
         show_toast(L"All local data cleared");
     }
+}
+
+void AppWindow::submit_emergency_exit() {
+    const std::string reason = text::trim_ascii(PlatformWin::to_utf8(in_exit_reason_));
+    const std::vector<EmergencyExitRecord> prior = exits_;
+    const bool is_repeat = !prior.empty();
+    const std::string task_title = sched_.session().active ? sched_.session().title : "General";
+    const int64_t row_id = db_.add_emergency_exit_returning_id({now_timestamp_short(), task_title, reason, is_repeat});
+    sched_.stop_active(now_epoch(), /*log_partial=*/true);
+    reload_cache();
+    const std::function<void()> next = std::move(after_exit_);
+    close_modal();
+    if (is_repeat) {
+        refresh_gemini_key_status();
+        dispatch_async_hydrogen_exit_reflection(row_id, task_title, reason, prior);
+    }
+    if (next) next();
 }
 
 void AppWindow::delete_with_undo(const std::wstring& toast, std::function<void()> do_delete,
@@ -472,6 +502,13 @@ std::string AppWindow::build_real_coach_digest() const {
         oss << "\n";
     }
 
+    if (!block_records_.empty()) {
+        oss << "\n## Blocked Apps & Websites (" << range_lbl << ")\n";
+        for (size_t i = 0; i < std::min<size_t>(10, block_records_.size()); ++i) {
+            oss << "- " << block_records_[i].target << ": " << block_records_[i].reason << "\n";
+        }
+    }
+
     oss << "\n## Scheduled Blocks (" << tasks_.size() << ")\n";
     for (const auto& t : tasks_) {
         oss << "- " << t.start_time << " [" << (t.completed ? "x" : (t.active ? "*" : " ")) << "] "
@@ -546,14 +583,12 @@ void AppWindow::on_key_down(WPARAM vk) {
     const bool shift = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
 
     if (ctrl && vk == 'Q') {
-        save_window_geometry();
-        quitting_ = true;
-        DestroyWindow(hwnd_);
+        request_quit();
         return;
     }
     if (ctrl && vk == 'W') {
         if (settings_.close_to_tray) hide_to_tray();
-        else { save_window_geometry(); quitting_ = true; DestroyWindow(hwnd_); }
+        else request_quit();
         return;
     }
     if (ctrl && vk == 'Z' && focused_field_ == TextFieldId::None && toast_has_undo_) {
@@ -690,10 +725,7 @@ void AppWindow::on_key_down(WPARAM vk) {
         return;
     }
     if (vk == VK_SPACE && page_ == NavPage::Today && sched_.session().active) {
-        if (sched_.session().running) sched_.pause();
-        else sched_.resume();
-        refresh_sightline();
-        request_redraw();
+        toggle_pause();
         return;
     }
     // Keyboard scrolling for accessibility

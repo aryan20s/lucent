@@ -59,7 +59,6 @@ private:
     float screen_y_ = 0.0f;
     float screen_w_ = 1920.0f;
     float screen_h_ = 1080.0f;
-    std::atomic<bool> sensitive_fg_{false};
 
     std::atomic<bool> calibrating_{false};
     std::atomic<int64_t> cal_dx_{0};

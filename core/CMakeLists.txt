@@ -23,12 +23,14 @@ add_library(lucent_core STATIC
     src/sqlite_store.cpp
     src/activity_files.cpp
     src/scheduler.cpp
+    src/planner.cpp
     src/recurrence.cpp
     src/activity.cpp
     src/guard_engine.cpp
     src/rule_match.cpp
     src/categories.cpp
     src/text_util.cpp
+    src/loopback_http.cpp
 )
 
 target_include_directories(lucent_core PUBLIC

@@ -33,7 +33,7 @@ const std::vector<Default>& defaults() {
         {"def_03_coding", "Coding tools", "Work", 0, {},
          {"Code.exe", "devenv.exe", "clion64.exe", "idea64.exe", "pycharm64.exe", "rider64.exe", "webstorm64.exe",
           "Cursor.exe", "Windsurf.exe", "nvim.exe", "vim.exe", "sublime_text.exe", "notepad++.exe",
-          "WindowsTerminal.exe", "powershell.exe", "pwsh.exe", "cmd.exe"},
+          "WindowsTerminal.exe", "alacritty.exe", "wezterm-gui.exe", "powershell.exe", "pwsh.exe", "cmd.exe"},
          {"clion", "idea64", "pycharm", "rider", "webstorm", "nvim", "vim", "sublime_text", "notepad++"}},
         {"def_04_dev_sites", "Developer sites", "Work", 0,
          {"github.com", "gitlab.com", "stackoverflow.com", "docs.rs", "cppreference.com", "learn.microsoft.com",

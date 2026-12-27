@@ -1,5 +1,7 @@
 #include "lucent/scheduler.hpp"
+#include "lucent/gemini_client.hpp"
 #include "lucent/pad_synth.hpp"
+#include "lucent/text_util.hpp"
 
 #include <algorithm>
 #include <cstdio>
@@ -11,6 +13,7 @@ namespace lucent {
 namespace {
 
 constexpr int kTinySeconds = 300;
+constexpr int64_t kStaleGapSec = 900; // asleep or closed this long: the block is over
 constexpr const char* kDefaultTinyAction = "Start for 5 minutes";
 
 std::tm to_local_tm(int64_t epoch_s) {
@@ -131,6 +134,91 @@ Occurrence next_task_occurrence(const TaskBlock& t, int64_t after_s, int reset_h
     return {};
 }
 
+// The session as flat JSON, without the fields that change every second.
+std::string session_json(const ActiveSession& s) {
+    std::string out = "{\"active\":true";
+    const auto str = [&](const char* k, const std::string& v) {
+        out += std::string(",\"") + k + "\":\"" + GeminiClient::json_escape(v) + "\"";
+    };
+    const auto num = [&](const char* k, auto v) { out += std::string(",\"") + k + "\":" + std::to_string(v); };
+    const auto flag = [&](const char* k, bool v) { out += std::string(",\"") + k + "\":" + (v ? "true" : "false"); };
+    flag("running", s.running);
+    flag("tiny", s.tiny_mode);
+    flag("extended", s.extended_from_tiny);
+    flag("soft_ended", s.soft_ended);
+    str("task_id", s.task_id);
+    str("source", s.source_kind);
+    str("anchor", s.habit_anchor);
+    str("title", s.title);
+    str("context", s.context_cluster);
+    str("dod", s.definition_of_done);
+    str("tiny_action", s.tiny_action);
+    str("launch", s.launch_target);
+    str("allow_exe", s.allowed.exe);
+    str("allow_title", s.allowed.title);
+    str("allow_url", s.allowed.url);
+    str("allow_package", s.allowed.package);
+    str("except_exe", s.allowed.not_exe);
+    str("except_title", s.allowed.not_title);
+    str("except_url", s.allowed.not_url);
+    str("except_package", s.allowed.not_package);
+    num("bucket", static_cast<int>(s.bucket));
+    num("strict", static_cast<int>(s.strictness));
+    num("total", s.total_seconds);
+    num("started", s.started_epoch_s);
+    str("pad_seed", s.pad.seed);
+    num("pad_timbre", static_cast<int>(s.pad.timbre));
+    num("pad_min_hz", s.pad.min_hz);
+    num("pad_max_hz", s.pad.max_hz);
+    num("pad_step", s.pad.step_sec);
+    num("pad_notes", s.pad.note_count);
+    num("pad_attack", s.pad.attack_sec);
+    num("pad_release", s.pad.release_sec);
+    num("pad_warmth", s.pad.warmth_hz);
+    return out; // the caller adds the clock and closes it
+}
+
+ActiveSession session_from_json(const std::string& j) {
+    ActiveSession s{};
+    const auto str = [&](const char* k) { return text::json_string(j, k, true).value_or(std::string()); };
+    const auto num = [&](const char* k, double fallback = 0.0) { return text::json_number(j, k, true).value_or(fallback); };
+    const auto flag = [&](const char* k) { return text::json_bool(j, k, true).value_or(false); };
+    s.active = flag("active");
+    s.running = flag("running");
+    s.tiny_mode = flag("tiny");
+    s.extended_from_tiny = flag("extended");
+    s.soft_ended = flag("soft_ended");
+    s.task_id = str("task_id");
+    s.source_kind = str("source");
+    s.habit_anchor = str("anchor");
+    s.title = str("title");
+    s.context_cluster = str("context");
+    s.definition_of_done = str("dod");
+    s.tiny_action = str("tiny_action");
+    s.launch_target = str("launch");
+    s.allowed = MatchRules{str("allow_exe"), str("allow_title"), str("allow_url"), str("allow_package"),
+                           str("except_exe"), str("except_title"), str("except_url"), str("except_package")};
+    s.bucket = static_cast<LifeBucket>(std::clamp(static_cast<int>(num("bucket")), 0, 3));
+    s.strictness = static_cast<Strictness>(std::clamp(static_cast<int>(num("strict", 1)), 1, 4));
+    s.total_seconds = static_cast<int>(num("total"));
+    s.remaining_seconds = static_cast<int>(num("remaining"));
+    s.elapsed_seconds = static_cast<int>(num("elapsed"));
+    s.started_epoch_s = static_cast<int64_t>(num("started"));
+    const PadConfig d{};
+    PadConfig p{};
+    p.seed = str("pad_seed");
+    p.timbre = static_cast<PadTimbre>(std::clamp(static_cast<int>(num("pad_timbre")), 0, 3));
+    p.min_hz = static_cast<float>(num("pad_min_hz", d.min_hz));
+    p.max_hz = static_cast<float>(num("pad_max_hz", d.max_hz));
+    p.step_sec = static_cast<float>(num("pad_step", d.step_sec));
+    p.note_count = static_cast<int>(num("pad_notes", d.note_count));
+    p.attack_sec = static_cast<float>(num("pad_attack", d.attack_sec));
+    p.release_sec = static_cast<float>(num("pad_release", d.release_sec));
+    p.warmth_hz = static_cast<float>(num("pad_warmth", d.warmth_hz));
+    s.pad = PadSynth::sanitized(p);
+    return s;
+}
+
 std::string habit_fire_key(const HabitTrigger& h, const std::string& day_key) {
     return "habit::" + h.id + "::" + day_key + "::" + h.trigger_spec;
 }
@@ -155,6 +243,38 @@ void SchedulerEngine::sync_from_store(int64_t now_epoch_s) {
     session_.running = false;
 }
 
+void SchedulerEngine::save_session(int64_t now_epoch_s, bool force) {
+    const std::string key = session_.active ? session_json(session_) : std::string();
+    if (key == saved_session_key_ && (!force || key.empty())) return;
+    std::string state;
+    if (!key.empty()) {
+        state = key + ",\"remaining\":" + std::to_string(session_.remaining_seconds) +
+                ",\"elapsed\":" + std::to_string(session_.elapsed_seconds) +
+                ",\"saved_at\":" + std::to_string(now_epoch_s) + "}";
+    }
+    if (store_.save_session_state(state)) saved_session_key_ = key;
+}
+
+bool SchedulerEngine::restore_session(int64_t now_epoch_s) {
+    const std::string state = store_.load_session_state();
+    session_ = state.empty() ? ActiveSession{} : session_from_json(state);
+    saved_session_key_ = session_.active ? session_json(session_) : std::string();
+    const auto task = session_.task_id.empty() ? std::nullopt : store_.get_task(session_.task_id);
+    if (!session_.active || (task && !task->active)) { // nothing saved, or finished since
+        store_.set_active_task("");
+        session_ = ActiveSession{};
+        save_session(now_epoch_s);
+        return false;
+    }
+    const auto saved_at = static_cast<int64_t>(text::json_number(state, "saved_at", true).value_or(0.0));
+    if (now_epoch_s - saved_at >= kStaleGapSec || day_bucket(session_.started_epoch_s) != day_bucket(now_epoch_s)) {
+        stop_active(std::min(saved_at, now_epoch_s), /*log_partial=*/true);
+        save_session(now_epoch_s);
+        return false;
+    }
+    return true;
+}
+
 bool SchedulerEngine::is_session_task(const std::string& task_id) const noexcept {
     return session_.active && !task_id.empty() && session_.task_id == task_id;
 }
@@ -162,7 +282,8 @@ bool SchedulerEngine::is_session_task(const std::string& task_id) const noexcept
 bool SchedulerEngine::start_task(const std::string& task_id, bool tiny_5min, int64_t now_epoch_s) {
     if (is_session_task(task_id)) return true;
     const auto task_opt = store_.get_task(task_id);
-    if (!task_opt.has_value()) return false;
+    if (!task_opt.has_value() || session_is_strict(session_)) return false;
+    stop_active(now_epoch_s, /*log_partial=*/true);
     const auto occ = occurrence_for_day(*task_opt, now_epoch_s);
     if (occ.has_value()) {
         const std::string key = occurrence_key(*task_opt, *occ);
@@ -198,12 +319,14 @@ bool SchedulerEngine::occurrence_consumed(const TaskBlock& t, const Occurrence& 
     return fired_clock_keys_.count(key) > 0 || store_.has_reminder_fired(key);
 }
 
-void SchedulerEngine::start_ad_hoc(
+bool SchedulerEngine::start_ad_hoc(
     const std::string& title, const std::string& tiny_action,
     const std::string& launch_target, LifeBucket bucket,
     Strictness strictness, int duration_minutes,
     const PadConfig& pad, bool tiny_5min, int64_t now_epoch_s,
     const std::string& source_kind, const std::string& habit_anchor) {
+    if (session_is_strict(session_)) return false;
+    stop_active(now_epoch_s, /*log_partial=*/true);
     store_.set_active_task(""); // An ad-hoc session replaces any active task block
     session_ = fresh_session(tiny_5min, duration_minutes, now_epoch_s);
     session_.source_kind = source_kind.empty() ? "ad_hoc" : source_kind;
@@ -215,10 +338,13 @@ void SchedulerEngine::start_ad_hoc(
     session_.bucket = bucket;
     session_.strictness = strictness;
     session_.pad = PadSynth::sanitized(pad);
+    return true;
 }
 
-void SchedulerEngine::pause() noexcept {
+bool SchedulerEngine::pause() noexcept {
+    if (session_is_locked(session_)) return false;
     session_.running = false;
+    return true;
 }
 
 void SchedulerEngine::resume() noexcept {
@@ -237,6 +363,15 @@ void SchedulerEngine::extend_minutes(int minutes) noexcept {
     session_.total_seconds += add_sec;
     session_.soft_ended = false;
     session_.running = true;
+}
+
+void SchedulerEngine::note_next_step(const std::string& step) {
+    if (!session_.active || step.empty()) return;
+    session_.tiny_action = step;
+    auto t = session_.task_id.empty() ? std::nullopt : store_.get_task(session_.task_id);
+    if (!t || task_is_repeating(*t)) return;
+    t->tiny_action = step;
+    store_.upsert_task(*t);
 }
 
 SessionLog SchedulerEngine::log_active_session(int64_t ended_s, int64_t dur_s, bool completed) {
@@ -263,14 +398,14 @@ void SchedulerEngine::end_session() noexcept {
     session_.extended_from_tiny = false;
 }
 
-void SchedulerEngine::complete_active(int64_t now_epoch_s) {
+bool SchedulerEngine::complete_active(int64_t now_epoch_s) {
+    if (session_is_locked(session_)) return false;
     if (session_.active) {
         const int64_t ended_s = (now_epoch_s > 0) ? now_epoch_s : static_cast<int64_t>(std::time(nullptr));
         if (!session_.task_id.empty()) {
             store_.mark_task_completed_for_day(session_.task_id, day_bucket(ended_s));
         }
-        const int64_t dur_s = std::max<int64_t>(60, session_.soft_ended ? session_.total_seconds : session_.elapsed_seconds);
-        const SessionLog log = log_active_session(ended_s, dur_s, /*completed=*/true);
+        const SessionLog log = log_active_session(ended_s, session_.elapsed_seconds, /*completed=*/true);
         if (log.source_kind == "habit") {
             store_.add_milestone_event(MilestoneEvent{
                 0, log.day_bucket, ended_s, "habit_done", log.title, session_.habit_anchor
@@ -278,6 +413,7 @@ void SchedulerEngine::complete_active(int64_t now_epoch_s) {
         }
     }
     end_session();
+    return true;
 }
 
 void SchedulerEngine::stop_active(int64_t now_epoch_s, bool log_partial) {
@@ -301,7 +437,8 @@ SchedulerTickResult SchedulerEngine::fast_forward_seconds(int seconds, int64_t n
 SchedulerTickResult SchedulerEngine::tick(int dt_sec, int64_t now_epoch_s) {
     SchedulerTickResult res{};
     if (dt_sec > 0 && session_.active && session_.running && !session_.soft_ended) {
-        session_.elapsed_seconds += dt_sec;
+        // One step may be longer than what was left (Android catches up after sleep)
+        session_.elapsed_seconds += std::min(dt_sec, session_.remaining_seconds);
         session_.remaining_seconds -= dt_sec;
         if (session_.remaining_seconds <= 0) {
             session_.remaining_seconds = 0;
@@ -313,14 +450,11 @@ SchedulerTickResult SchedulerEngine::tick(int dt_sec, int64_t now_epoch_s) {
 
     // Check clock-based tasks & habits due right now (within 0..59s window)
     const std::tm now_tm = to_local_tm(now_epoch_s);
-    char hhmm[8]{};
-    std::snprintf(hhmm, sizeof(hhmm), "%02d:%02d", now_tm.tm_hour, now_tm.tm_min);
-    const std::string now_hhmm(hhmm);
+    const int now_min = now_tm.tm_hour * 60 + now_tm.tm_min;
     const std::string day_key = SqliteStore::compute_day_bucket(now_epoch_s, 0);
     const std::string logical_day = day_bucket(now_epoch_s);
 
     for (const auto& t : store_.list_tasks()) {
-        if (t.status == "parked_tomorrow") continue;
         if (task_completed_for_day(t, logical_day)) continue;
         for (const auto& o : occurrences_starting(t, now_epoch_s - 59, now_epoch_s + 1, now_epoch_s)) {
             const std::string key = occurrence_key(t, o);
@@ -332,9 +466,19 @@ SchedulerTickResult SchedulerEngine::tick(int dt_sec, int64_t now_epoch_s) {
         }
     }
 
-    for (const auto& h : store_.list_habits()) {
+    const auto habits = store_.list_habits();
+    for (const auto& [id, at] : store_.take_delayed_habits(now_epoch_s)) {
+        if (now_epoch_s - at > 3600) continue; // Lucent was closed or asleep: too old to ask now
+        for (const auto& h : habits) {
+            if (h.id != id || !h.enabled) continue;
+            const std::string reason = h.trigger_type == TriggerType::Clock ? h.trigger_spec : trigger_type_label(h.trigger_type);
+            res.fired_reminders.push_back(make_reminder(SqliteStore::generate_id("rem"), h, reason, now_epoch_s));
+        }
+    }
+
+    for (const auto& h : habits) {
         if (!h.enabled || h.trigger_type != TriggerType::Clock) continue;
-        if (h.trigger_spec != now_hhmm) continue;
+        if (minute_of_day(h.trigger_spec) != now_min) continue;
         const std::string key = habit_fire_key(h, day_key);
         if (!store_.has_reminder_fired(key) && fired_clock_keys_.insert(key).second) {
             store_.mark_reminder_fired(key, now_epoch_s);
@@ -353,7 +497,6 @@ MissedRemindersResult SchedulerEngine::collect_missed_reminders(int64_t now_epoc
     const int64_t midnight = local_epoch_at(local_day_of(now_epoch_s), 0);
 
     for (const auto& t : store_.list_tasks()) {
-        if (t.status == "parked_tomorrow") continue;
         if (task_completed_for_day(t, logical_day)) continue;
         // Starts earlier today; a legacy one-off instant from an earlier day is reported once
         std::vector<Occurrence> starts = occurrences_starting(t, midnight, now_epoch_s + 1, now_epoch_s);
@@ -375,6 +518,10 @@ MissedRemindersResult SchedulerEngine::collect_missed_reminders(int64_t now_epoc
                                                      late_reason(run.start_time, missed_sec), now_epoch_s));
             } else {
                 out.stale_carryover_titles.push_back(t.title);
+                if (day_bucket(o.start_epoch_s) == logical_day) {
+                    const TaskBlock run = as_occurrence(t, o);
+                    out.stale.push_back(make_reminder(SqliteStore::generate_id("rem"), run, "Missed at " + run.start_time, o.start_epoch_s));
+                }
             }
         }
     }
@@ -384,8 +531,15 @@ MissedRemindersResult SchedulerEngine::collect_missed_reminders(int64_t now_epoc
         const int64_t sched_s = today_epoch_for_hhmm(h.trigger_spec, now_epoch_s);
         if (sched_s <= 0 || sched_s > now_epoch_s) continue;
         const int64_t missed_sec = now_epoch_s - sched_s;
-        if (missed_sec > recent_window_sec) continue;
         if (h.last_fired_epoch_s >= sched_s) continue;
+        if (missed_sec > recent_window_sec) {
+            const std::string late = habit_fire_key(h, day_key);
+            if (day_bucket(sched_s) != logical_day || store_.has_reminder_fired(late)) continue;
+            store_.mark_reminder_fired(late, now_epoch_s);
+            fired_clock_keys_.insert(late);
+            out.stale.push_back(make_reminder(SqliteStore::generate_id("rem"), h, "Missed at " + h.trigger_spec, sched_s));
+            continue;
+        }
 
         const std::string key = habit_fire_key(h, day_key);
         if (store_.has_reminder_fired(key) || fired_clock_keys_.count(key) > 0) continue;
@@ -397,6 +551,7 @@ MissedRemindersResult SchedulerEngine::collect_missed_reminders(int64_t now_epoc
                                              late_reason(h.trigger_spec, missed_sec), now_epoch_s));
     }
 
+    std::stable_sort(out.stale.begin(), out.stale.end(), [](const ReminderEvent& a, const ReminderEvent& b) { return a.fire_epoch_s < b.fire_epoch_s; });
     return out;
 }
 
@@ -404,12 +559,11 @@ PowerResumeResult SchedulerEngine::handle_power_resume(int64_t real_sleep_sec, i
     PowerResumeResult res{};
     if (session_.active) {
         // Crossed the daily reset boundary OR slept > 15 minutes -> close stale session cleanly
-        if (day_bucket(session_.started_epoch_s) != day_bucket(now_epoch_s) || real_sleep_sec >= 900) {
+        if (day_bucket(session_.started_epoch_s) != day_bucket(now_epoch_s) || real_sleep_sec >= kStaleGapSec) {
             stop_active(now_epoch_s, true);
             res.closed_stale_session = true;
         } else if (real_sleep_sec >= 30 && session_.running) {
-            pause();
-            res.paused_short_sleep = true;
+            res.paused_short_sleep = pause();
         }
     }
     res.missed = collect_missed_reminders(now_epoch_s, 3600);
@@ -431,20 +585,51 @@ std::vector<ReminderEvent> SchedulerEngine::fire_anchor_event(
     }
     return out;
 }
-bool SchedulerEngine::parse_hhmm(const std::string& hhmm, int& out_hour, int& out_min) {
-    if (hhmm.size() < 4 || hhmm.size() > 5) return false;
-    const size_t colon = hhmm.find(':');
-    if (colon == std::string::npos) return false;
-    try {
-        const int h = std::stoi(hhmm.substr(0, colon));
-        const int m = std::stoi(hhmm.substr(colon + 1));
-        if (h < 0 || h > 23 || m < 0 || m > 59) return false;
-        out_hour = h;
-        out_min = m;
-        return true;
-    } catch (...) {
-        return false;
+
+std::vector<ReminderEvent> SchedulerEngine::complete_block(int64_t now_epoch_s) {
+    // Finishing an After Block habit is not a focus block: it would set itself off again
+    const bool chains = session_.active && session_.source_kind != "habit";
+    if (!complete_active(now_epoch_s) || !chains) return {};
+    return fire_anchor_event(TriggerType::AfterBlock, now_epoch_s, /*ignore_cooldown=*/true);
+}
+
+std::vector<Occurrence> SchedulerEngine::unfinished_today(const TaskBlock& t, int64_t now_epoch_s) const {
+    int64_t logical = 0;
+    const std::string bucket = day_bucket(now_epoch_s);
+    if (t.bucket != LifeBucket::Work || task_completed_for_day(t, bucket) || !parse_day_key(bucket, logical)) return {};
+    return occurrences_starting(t, local_epoch_at(logical, reset_hour_ * 60), local_epoch_at(logical + 1, reset_hour_ * 60), now_epoch_s);
+}
+
+int SchedulerEngine::count_unfinished_work(int64_t now_epoch_s) const {
+    int n = 0;
+    for (const auto& t : store_.list_tasks()) {
+        n += task_is_repeating(t) || task_first_day(t) == kNoDay || unfinished_today(t, now_epoch_s).empty() ? 0 : 1;
     }
+    return n;
+}
+
+int SchedulerEngine::park_work(int64_t now_epoch_s) {
+    int n = 0;
+    for (auto& t : store_.list_tasks()) {
+        if (task_is_repeating(t) || task_first_day(t) == kNoDay) continue; // comes round by itself
+        const auto left = unfinished_today(t, now_epoch_s);
+        if (left.empty()) continue;
+        ++n;
+        t.start_date = day_key(left.back().day + 1);
+        t.start_time = hhmm_of(left.back().start_min);
+        t.end_time = compute_end_hhmm(t.start_time, t.duration_minutes);
+        t.scheduled_epoch_s = 0;
+        store_.upsert_task(t);
+    }
+    return n;
+}
+
+bool SchedulerEngine::parse_hhmm(const std::string& hhmm, int& out_hour, int& out_min) {
+    const int at = minute_of_day(hhmm);
+    if (at < 0) return false;
+    out_hour = at / 60;
+    out_min = at % 60;
+    return true;
 }
 
 std::string SchedulerEngine::compute_end_hhmm(const std::string& start_hhmm, int duration_minutes) {
@@ -501,7 +686,6 @@ std::vector<ReminderEvent> SchedulerEngine::upcoming_clock_reminders(int64_t now
     std::vector<ReminderEvent> out;
 
     for (const auto& t : store_.list_tasks()) {
-        if (t.status == "parked_tomorrow") continue;
         if (!task_is_repeating(t) && t.completed) continue;
         // Skip starts already used up: fired, or begun early (then stopped or still running)
         Occurrence o = next_task_occurrence(t, now_epoch_s, reset_hour_);

@@ -1471,18 +1471,11 @@ float AppWindow::draw_cal_details_card(D2D1_RECT_F r, const CalItem& it, int64_t
     if (!done && !active && o.day == today) {
         draw_button(D2D1::RectF(ax, y, ax + 60.0f, y + kRowButtonH), L"Start", "cal_d_go", 0,
                     [this, tid = t.id, target = t.launch_target]() {
-            sched_.start_task(tid, false, now_epoch());
-            settings_.off_duty = false;
-            if (!target.empty()) PlatformWin::launch_target(target);
-            reload_cache();
-            switch_page(NavPage::Today);
+            start_task_session(tid, false, target, /*show_today=*/true);
         });
         ax += 60.0f + kRowBtnGap;
         draw_button(D2D1::RectF(ax, y, ax + 60.0f, y + kRowButtonH), L"5 min", "cal_d_five", 0, [this, tid = t.id]() {
-            sched_.start_task(tid, true, now_epoch());
-            settings_.off_duty = false;
-            reload_cache();
-            switch_page(NavPage::Today);
+            start_task_session(tid, true, "", /*show_today=*/true);
         });
         ax += 60.0f + kRowBtnGap;
     }

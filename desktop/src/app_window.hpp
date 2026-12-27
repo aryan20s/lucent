@@ -137,6 +137,11 @@ public:
     // False when none answered (still starting, or already shutting down).
     static bool activate_running_instance();
 
+    // The database, opened by the constructor. Without it nothing is saved, so the app must not run.
+    bool database_open() const noexcept { return db_.is_open(); }
+    bool retry_database() { return open_database(db_path_); }
+    std::wstring database_problem() const; // what to tell the user
+
     explicit AppWindow(bool use_memory_db = false);
     ~AppWindow();
 
@@ -179,8 +184,22 @@ private:
     void persist_telemetry();
     void flush_dirty_state(bool finalize_open_intervals);
     void sample_activity_and_guard(bool from_win_event);
+    void under_ours_idle(int64_t now_s, const std::string& day_b);
+    // Keeps what was blocked and why (Statistics, Coach Digest): one record until it was away for a minute.
+    void record_block(const std::string& key, BlockRecord rec);
+    void dispatch_guard_check(const GuardTarget& tgt); // Tier 3, for the running block
     void handle_guard_shield_action(const GuardShieldEvent& ev, GuardShieldAction act);
     void sync_browser_guard_policy();
+    // Runs `then` now, or, when `held` by a strict block, opens Emergency Exit and runs it once that ends
+    // the block. Closing the dialog drops it.
+    void after_block(bool held, std::function<void()> then);
+    // The two cases: anything that would end a Lockdown block early, and starting something else during
+    // a Focused or Lockdown block.
+    void when_unlocked(std::function<void()> then);
+    void start_task_session(const std::string& task_id, bool tiny, const std::string& launch, bool show_today = false);
+    void start_session(std::function<bool()> start, const std::string& launch, bool show_today = false);
+    void toggle_pause();
+    void request_quit();
     // The usage check-in waiting for an answer ("" / 0: none); the browser extension shows it in-tab.
     void set_pending_checkin(const std::string& service_id, int mark);
     void answer_checkin(const std::string& service_id, int mark);
@@ -189,6 +208,9 @@ private:
     bool promote_desktop_app_to_task_whitelist(const std::string& task_id, const std::string& app_exe);
     void open_guard_appeal_modal(const GuardShieldEvent& ev);
     void submit_guard_appeal();
+    void submit_emergency_exit();
+    void set_input_stats(bool on);
+    bool open_database(const std::string& path);
     void dispatch_async_gemini_check(const std::string& ctx, const std::string& dod,
                                      const GuardTarget& tgt);
     void dispatch_async_hydrogen_exit_reflection(int64_t exit_row_id,
@@ -356,6 +378,7 @@ private:
     float draw_page_settings(D2D1_RECT_F view, float y);
     float draw_stats_progress(D2D1_RECT_F view, float y);
     float draw_stats_activity(D2D1_RECT_F view, float y);
+    float draw_blocked_card(D2D1_RECT_F view, float y);
     // The Categories tab (app_window_categories.cpp)
     float draw_stats_categories(D2D1_RECT_F view, float y);
     void refresh_category_usage(); // time per rule, from the last 7 days; then the view
@@ -690,9 +713,12 @@ private:
     TextRunCache text_cache_;
 
     // Real engines
+    std::string db_path_;
     SqliteStore db_;
     SchedulerEngine sched_;
     DecisionCache guard_cache_;
+    std::shared_ptr<const DecisionCache> browser_cache_; // what the browser listener reads
+    uint64_t browser_cache_rev_ = 0;
     ActivityTracker activity_tracker_;
     GuardEngine guard_engine_;
     WindowsTelemetry win_tel_;
@@ -718,7 +744,6 @@ private:
     ProgressSummary progress_summary_{};
     LiveWindowSnapshot live_snap_{};
     ForegroundInfo live_fg_{};
-    bool telemetry_enabled_ = true;
     bool telemetry_dirty_ = false;
     int periodic_flush_sec_ = 0;
     int activity_ui_refresh_sec_ = 0;
@@ -726,9 +751,13 @@ private:
 
     // Guard enforcement & async Gemini worker state
     HWND last_shielded_hwnd_ = nullptr;
+    HWND last_app_hwnd_ = nullptr; // the window in front before our own card or reminder took over
+    std::function<void()> after_exit_; // waits for Emergency Exit to end the strict block (after_block)
     int64_t last_shield_epoch_s_ = 0;
     std::string last_shield_key_;
     UsageCheckins checkins_;
+    BlockLog block_log_;
+    std::vector<BlockRecord> block_records_; // of the range and filter Statistics shows, newest first
     std::string checkin_service_id_;
     int checkin_mark_ = 0;
     bool gemini_key_available_ = false;
@@ -748,22 +777,27 @@ private:
         std::string reasoning;
         GuardShieldEvent event{};
     };
-    std::shared_ptr<std::atomic<bool>> ai_alive_ = std::make_shared<std::atomic<bool>>(true);
-    std::mutex ai_mu_;
-    std::deque<PendingGeminiResult> ai_completed_;
-    std::deque<PendingExitReflection> ai_exit_reflections_;
-    std::deque<PendingAppealResult> ai_appeals_;
     struct PendingGeminiFailure {
         std::string norm_key;
     };
-    std::deque<PendingGeminiFailure> ai_failed_;
-    std::unordered_map<std::string, int64_t> ai_inflight_;
+    // Where Gemini threads leave their results. They share it and never touch the window, which may be
+    // gone when an answer comes.
+    struct AiInbox {
+        std::mutex mu;
+        bool closed = false;
+        std::deque<PendingGeminiResult> completed;
+        std::deque<PendingExitReflection> exit_reflections;
+        std::deque<PendingAppealResult> appeals;
+        std::deque<PendingGeminiFailure> failed;
+        std::unordered_map<std::string, int64_t> inflight;
+
+        // Runs `put` under the lock and wakes `target`; does nothing once the window has closed it.
+        void deliver(HWND target, const std::function<void(AiInbox&)>& put);
+        void close();
+    };
+    std::shared_ptr<AiInbox> ai_ = std::make_shared<AiInbox>();
     // Targets whose Tier 3 check failed: blocked in memory only (never cached) until a check succeeds.
     std::unordered_set<std::string> offline_blocked_;
-    // Shield currently shown for an offline block, so retries continue while the shield has focus.
-    bool offline_shield_active_ = false;
-    std::string offline_shield_key_;
-    GuardTarget offline_shield_target_{};
 
     // High-FPS animation & dirty-driven idle state
     NavPage page_ = NavPage::Today;
@@ -793,6 +827,9 @@ private:
     int suggestion_idx_ = 0;
     bool suggestion_hidden_ = false;
     bool shutdown_show_sugg_ = false;
+    std::string adjust_task_id_;      // Adjust Block is about this delayed block, not the running one
+    int park_count_ = 0;              // unfinished Work blocks Park & Close moves
+    uint64_t park_count_gen_ = ~0ULL; // the data it was counted from
     bool tune_open_modal_ = false;
     bool strict_help_pinned_ = false;
     bool strict_help_hovered_ = false;

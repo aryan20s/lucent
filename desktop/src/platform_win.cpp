@@ -4,6 +4,7 @@
 #include <shellapi.h>
 #include <shlobj.h>
 
+#include <algorithm>
 #include <cstring>
 #include <filesystem>
 
@@ -122,20 +123,39 @@ std::wstring PlatformWin::paste_from_clipboard(HWND owner) {
 }
 
 ForegroundInfo PlatformWin::active_foreground_info() {
+    return window_info(GetForegroundWindow());
+}
+
+ForegroundInfo PlatformWin::window_info(HWND fg) {
     ForegroundInfo info{};
-    HWND fg = GetForegroundWindow();
     if (!fg) return info;
 
-    wchar_t title[256]{};
-    const int tlen = GetWindowTextW(fg, title, 255);
-    if (tlen > 0) {
-        info.window_title = to_utf8(std::wstring(title, static_cast<size_t>(tlen)));
-    }
+    // Whole: a browser signs its titles at the end, and the extension's title is compared with it
+    std::wstring title(static_cast<size_t>(std::clamp(GetWindowTextLengthW(fg), 0, 2048)) + 1, L'\0');
+    title.resize(static_cast<size_t>(std::max(0, GetWindowTextW(fg, title.data(), static_cast<int>(title.size())))));
+    info.window_title = to_utf8(title);
 
     DWORD pid = 0;
     GetWindowThreadProcessId(fg, &pid);
     info.exe_name = exe_name_for_pid(pid);
     return info;
+}
+
+void PlatformWin::bring_forward(HWND hwnd) {
+    if (!hwnd || (SetForegroundWindow(hwnd) && GetForegroundWindow() == hwnd)) return;
+    const HWND front = GetForegroundWindow();
+    const DWORD theirs = front ? GetWindowThreadProcessId(front, nullptr) : 0;
+    const DWORD ours = GetCurrentThreadId();
+    // Sharing input with the thread in front passes its right to change the foreground to us
+    if (theirs != 0 && theirs != ours && !IsHungAppWindow(front) && AttachThreadInput(ours, theirs, TRUE)) {
+        BringWindowToTop(hwnd);
+        SetForegroundWindow(hwnd);
+        AttachThreadInput(ours, theirs, FALSE);
+    }
+    if (GetForegroundWindow() == hwnd) return;
+    // Still refused: at least show it over the other window, without the keyboard
+    SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+    SetWindowPos(hwnd, HWND_NOTOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
 }
 
 std::string PlatformWin::exe_name_for_pid(DWORD pid) {

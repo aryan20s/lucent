@@ -2,9 +2,12 @@
 
 #include <windows.h>
 
+#include <functional>
 #include <mutex>
 #include <string>
+#include <unordered_map>
 #include <unordered_set>
+#include <vector>
 
 namespace lucent::win {
 
@@ -31,12 +34,22 @@ public:
 
     bool is_muted_by_us(const std::string& exe_name) const;
 
+    // Told the muted apps whenever the list changes, so it can be stored; restore() takes them back after
+    // a copy of Lucent that was killed.
+    using ChangeCallback = std::function<void(const std::vector<std::string>&)>;
+    void on_change(ChangeCallback fn);
+    void restore(const std::vector<std::string>& exes);
+
 private:
+    void unmute(const std::unordered_set<std::string>& targets);
+    void notify_changed();
     static std::string exe_name_for_pid(DWORD pid);
 
     mutable std::mutex mu_;
     std::unordered_set<std::string> muted_exes_;
     std::unordered_set<DWORD> muted_pids_;
+    std::unordered_map<std::string, ULONGLONG> retry_at_ms_; // apps that had nothing to unmute
+    ChangeCallback changed_;
 };
 
 } // namespace lucent::win

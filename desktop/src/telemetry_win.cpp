@@ -1,6 +1,4 @@
 #include "telemetry_win.hpp"
-#include "lucent/activity.hpp"
-#include "platform_win.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -118,10 +116,6 @@ void WindowsTelemetry::refresh_cached_state() {
         screen_w_ = static_cast<float>(std::max(1, GetSystemMetrics(SM_CXSCREEN)));
         screen_h_ = static_cast<float>(std::max(1, GetSystemMetrics(SM_CYSCREEN)));
     }
-
-    const ForegroundInfo fg = PlatformWin::active_foreground_info();
-    const bool sensitive = ActivityTracker::is_sensitive_window(fg.exe_name, fg.window_title);
-    sensitive_fg_.store(sensitive);
 }
 
 LRESULT CALLBACK WindowsTelemetry::wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
@@ -201,7 +195,7 @@ void WindowsTelemetry::handle_raw_input(HRAWINPUT hraw) {
             fresh = key_down_ms_[key] == 0 || now_ms - key_down_ms_[key] > kRepeatGapMs;
             key_down_ms_[key] = now_ms;
         }
-        if (fresh && !sensitive_fg_.load()) {
+        if (fresh) {
             total_keys_.fetch_add(1);
             const int b = vk_to_bucket(k.VKey);
             if (b >= 0 && b < 30) {

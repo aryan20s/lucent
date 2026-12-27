@@ -19,22 +19,24 @@ struct ActivitySample {
     std::string day_bucket;
     std::string app_exe;
     std::string window_title;
-    std::string domain; // Optional (from browser watcher or title extraction)
+    std::string domain; // Optional (from the browser extension; never guessed from the title)
     std::string url;    // Optional (from browser watcher)
     bool is_afk = false;
 };
 
 // Pure portable C++20 activity tracking core:
-//  - Sensitivity / privacy redaction (password managers & private/incognito browsing)
-//  - Browser exe detection & URL/title domain extraction
+//  - Browser exe detection & URL domain extraction
 //  - Rule-based categorization (every category comes from an editable CategoryRule)
 //  - In-memory interval coalescing (0 SQLite writes per second while in the same window!)
 //  - ActivitySummary aggregation (Top Apps, Top Domains, Category breakdown, Timeline)
 class ActivityTracker {
 public:
     static bool is_browser_exe(const std::string& app_exe);
-    static bool is_sensitive_window(const std::string& app_exe, const std::string& window_title, const std::string& url = "");
     static std::string extract_domain_from_url(const std::string& url);
+    // Lucent and the Windows shell, by exact name.
+    static bool is_shell_exe(const std::string& app_exe);
+    // The site a browser title is signed with at its end ("Lecture 1 - YouTube"), or empty. Only for
+    // judging a window during a focus block without the extension: activity and limits never guess.
     static std::string infer_domain_from_title(const std::string& app_exe, const std::string& window_title);
     // Page title without the trailing browser name ("Thermodynamics - Wikipedia — Zen Browser" ->
     // "Thermodynamics - Wikipedia") and without a leading unread counter ("(3) Inbox" -> "Inbox").
@@ -50,6 +52,11 @@ public:
                                          const std::string& domain,
                                          const std::string& url);
 
+    // Whether a browser window's title is of the page the extension reported, even when either was cut short.
+    static bool same_page_title(const std::string& window_title, const std::string& page_title);
+    // A private or incognito window, by what the browser itself adds to the title (not the page's words).
+    // Such windows are tracked like any other; only what the extension may see in them differs.
+    static bool is_private_browser_title(const std::string& window_title);
     static ClassifiedActivity classify(const std::string& app_exe,
                                        const std::string& window_title,
                                        const std::string& domain,

@@ -691,8 +691,11 @@ void AppWindow::draw_sidebar(float sb_w, float h) {
     }
 
     draw_button(D2D1::RectF(12.0f, park_top, sb_w - 12.0f, park_top + kButtonH), L"Park & Close…", "sb_park", 0, [this]() {
-        shutdown_show_sugg_ = false;
-        open_modal(ModalKind::ShutdownRitual);
+        when_unlocked([this]() {
+            shutdown_show_sugg_ = false;
+            park_count_gen_ = ~0ULL;
+            open_modal(ModalKind::ShutdownRitual);
+        });
     });
     draw_button(D2D1::RectF(12.0f, exit_top, sb_w - 12.0f, exit_top + kButtonH), L"Emergency Exit…", "sb_exit", 0, [this]() {
         open_modal(ModalKind::EmergencyExit);

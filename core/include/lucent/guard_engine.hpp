@@ -76,6 +76,17 @@ private:
     std::unordered_map<std::string, Seen> seen_;
 };
 
+// Turns "still blocked", seen every few seconds, into one record per block: the same thing counts again
+// only after it was away for more than a minute.
+class BlockLog {
+public:
+    static constexpr int64_t kGapSec = 60;
+    bool is_new(const std::string& key, int64_t now_epoch_s);
+
+private:
+    std::unordered_map<std::string, int64_t> seen_;
+};
+
 // Pure portable C++20 Phase 5 Guard & Quota Engine:
 //  - Matches live foreground apps and pages to the category rules that have a limit (rule_match.hpp)
 //  - Coalesces foreground UsageSpans in RAM (0 SQLite writes/sec; flushed on switch or 60s batch)
@@ -116,6 +127,13 @@ public:
                                   const DecisionCache& cache,
                                   bool utility_unlocked,
                                   const std::unordered_set<std::string>* offline_blocked = nullptr);
+
+    // Whether `dec` lets through something whose daily limit is running, so its check-ins apply.
+    static bool allowed_within_limit(const GuardDecision& dec) noexcept {
+        return dec.verdict == GuardVerdict::Allow && !dec.matched_service_id.empty();
+    }
+    // Whether the rule deciding for `target` names its app (exe or package) rather than a page or title.
+    static bool decided_by_app_rule(const std::vector<CategoryRule>& rules, const GuardTarget& target);
 
     // Card text for a usage check-in at `used_sec`.
     static GuardPrompt checkin_prompt(const CategoryRule& svc, int64_t used_sec);

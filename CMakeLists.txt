@@ -60,6 +60,7 @@ if(WIN32)
         wtsapi32
         comdlg32
         ws2_32
+        iphlpapi
         winhttp
         ole32
     )

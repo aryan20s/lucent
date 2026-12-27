@@ -10,6 +10,7 @@
 #include <atomic>
 #include <cstdint>
 #include <deque>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <thread>
@@ -26,7 +27,7 @@ struct LiveWindowSnapshot {
     std::string domain;
     std::string url;
     bool is_afk = false;
-    bool browser_ext_active = false;
+    bool ext_browser = false;     // a browser whose extension reports to Lucent, whatever tab it shows
 };
 
 struct BrowserGuardPolicy {
@@ -35,7 +36,7 @@ struct BrowserGuardPolicy {
     ActiveSession session{};
     std::vector<CategoryRule> category_rules; // with their daily limits
     std::unordered_map<std::string, int64_t> used_sec_by_service;
-    std::vector<GuardEntry> cache_entries;
+    std::shared_ptr<const DecisionCache> cache;
     std::unordered_set<std::string> offline_blocked;
     std::string checkin_service_id; // usage check-in waiting for an answer, shown in the service's tabs
     int checkin_mark = 0;
@@ -49,7 +50,9 @@ struct BrowserGuardPolicy {
 };
 
 struct BrowserActionRequest {
-    std::string action;       // "allow_once" | "appeal" | "emergency_exit" | "checkin_keep" | "checkin_close"
+    std::string action;       // "appeal" | "emergency_exit" | "checkin_keep" | "checkin_close", or from the
+                              // watcher itself "ai_check": the reported tab needs a Tier 3 check, and
+                              // "blocked": the tab in front is blocked (source and reason say why)
     std::string context;
     std::string cache_target;
     std::string url;
@@ -59,6 +62,8 @@ struct BrowserActionRequest {
     std::string task_id;
     std::string service_id;   // check-in answers
     int checkin_mark = 0;
+    std::string source;       // "blocked"
+    std::string reason;
 };
 
 // Phase 4 & 5 Native Windows Watchers:
@@ -66,10 +71,14 @@ struct BrowserActionRequest {
 //  - AFK / Idle Watcher via GetLastInputInfo
 //  - Two-way local loopback HTTP server on 127.0.0.1:56100 for the Manifest V3 Browser Extension:
 //      * POST /api/v1/browser-heartbeat -> ingests tab activity AND returns per-tab Guard verdict
-//      * POST /api/v1/browser-action    -> handles in-tab Allow Once / Emergency Exit / check-in answers
+//      * POST /api/v1/browser-action    -> handles in-tab Appeal / Emergency Exit / check-in answers
+//    Only a browser extension is answered (loopback_http.hpp), never a web page.
 class ActivityWatcherWin {
 public:
     static constexpr uint16_t kDefaultPort = 56100;
+    // The extension reports every 5 s from a visible page, and from any other tab by an alarm that
+    // packed Chrome builds run at most every 30 s.
+    static constexpr int64_t kReportFreshSec = 45;
 
     ActivityWatcherWin() = default;
     ~ActivityWatcherWin();
@@ -88,21 +97,40 @@ public:
     // Updates the thread-safe snapshot of Guard policy evaluated for incoming browser heartbeats.
     void update_guard_policy(BrowserGuardPolicy policy);
 
-    // Drains pending actions posted from the browser extension (Allow Once / Emergency Exit).
+    // Drains pending actions posted from the browser extension.
     std::vector<BrowserActionRequest> drain_browser_actions();
 
-    // Captures current foreground app + title + browser tab URL/domain (if browser is active) + AFK status.
-    LiveWindowSnapshot capture_snapshot(int64_t now_epoch_s, int afk_threshold_sec) const;
+    // Captures app + title + browser tab URL/domain (if a browser) + AFK status of `window`, or of the
+    // foreground window when null. Call it on the UI thread.
+    LiveWindowSnapshot capture_snapshot(int64_t now_epoch_s, int afk_threshold_sec, HWND window = nullptr) const;
 
     // For unit/QA injection or direct browser heartbeat update
-    void ingest_browser_heartbeat(const std::string& url, const std::string& title, bool incognito, int64_t now_epoch_s);
+    void ingest_browser_heartbeat(const std::string& url, const std::string& title, int64_t now_epoch_s);
 
 private:
     static void CALLBACK win_event_proc(HWINEVENTHOOK hook, DWORD event, HWND hwnd,
                                         LONG idObject, LONG idChild, DWORD dwEventThread, DWORD dwmsEventTime);
+    // A browser is known by its first process, for as long as that runs.
+    struct ProcessKey {
+        DWORD pid = 0;
+        uint64_t created = 0;
+        bool operator==(const ProcessKey&) const = default;
+    };
+    static uint64_t process_created(DWORD pid);
+    static ProcessKey browser_root(DWORD pid);
+
     void listener_thread_main();
-    std::string handle_http_request(const std::string& req_text);
-    std::string evaluate_browser_tab_json(const std::string& url, const std::string& title, bool incognito) const;
+    void serve_client(uintptr_t client_socket);
+    void remember_extension_browser(DWORD pid);
+    void remember_private_access(bool allowed);
+    // Whether the extension reports this browser's tabs: its private ones only once the user allowed that.
+    bool is_extension_browser(DWORD window_pid, bool private_window) const;
+    void queue_action(BrowserActionRequest act);
+    std::string handle_api_request(const std::string& path, const std::string& body);
+    // The extension's answer for one tab. `dec` receives the decision behind it, and `label` the blocked
+    // tab's name as its card shows it.
+    std::string evaluate_browser_tab_json(const std::string& url, const std::string& title,
+                                          GuardDecision& dec, std::string& label) const;
 
     static std::atomic<ActivityWatcherWin*> s_instance_;
 
@@ -122,10 +150,16 @@ private:
     std::string browser_domain_;
     std::string browser_title_;
     int64_t browser_seen_epoch_s_ = 0;
+    std::vector<ProcessKey> ext_browsers_;
+    std::vector<ProcessKey> private_browsers_; // those whose private tabs are reported too
+
+    ProcessKey sender_{};                    // listener thread: the process last looked up, and that it is known
+    ProcessKey sender_root_{};
+    mutable ProcessKey window_process_{};    // UI thread: the same for windows
+    mutable ProcessKey window_root_{};
 
     mutable std::mutex policy_mu_;
     BrowserGuardPolicy policy_{};
-    DecisionCache policy_cache_{};
 
     mutable std::mutex action_mu_;
     std::deque<BrowserActionRequest> pending_actions_;

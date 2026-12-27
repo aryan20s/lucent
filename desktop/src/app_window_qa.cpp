@@ -422,6 +422,12 @@ bool AppWindow::run_visual_qa(const std::wstring& out_dir) {
         }
         db_.add_milestone_event(MilestoneEvent{0, qday, tnow - 500, "shelf_progress", "Frieren", "Ep 13"});
         db_.add_milestone_event(MilestoneEvent{0, qday, tnow - 400, "off_duty", "Off-Duty Mode", ""});
+        db_.add_block_record({0, qday, tnow - 5000, "browser", "x.com", "Home / X", "tier0-drift",
+                              "Mindless Drift blocked during Study Physics, Ch.4 Dynamics (Focused)", "Study Physics, Ch.4 Dynamics"});
+        db_.add_block_record({0, qday, tnow - 1800, "browser", "YouTube", "Funny Cats Compilation", "decision-2",
+                              "Not on task (94%)", "Study Physics, Ch.4 Dynamics"});
+        db_.add_block_record({0, qday, tnow - 600, "Discord.exe", "Discord", "#general - Discord", "quota",
+                              "Discord daily limit reached (30 / 30 min)", ""});
         db_.upsert_category_rule(CategoryRule{"qa_cr1", MatchRules{"Discord.exe", "", "", "", "", "", "", ""}, "Fun", LifeBucket::Fun, 50});
         db_.upsert_category_rule(CategoryRule{"qa_cr2", MatchRules{"", "", rule_match::site_pattern("ocw.mit.edu"), "", "", "Archive", "", ""},
                                               "Study", LifeBucket::Work, 50});
@@ -431,6 +437,13 @@ bool AppWindow::run_visual_qa(const std::wstring& out_dir) {
         reload_cache();
     }
     page_ = NavPage::Today; settle_and_snap(L"11_today_active");
+    // Lockdown: no Pause, Adjust or Complete; anything else that would end it opens Emergency Exit
+    sched_.session().strictness = Strictness::L3_Lockdown;
+    settle_and_snap(L"11b_today_lockdown");
+    start_task_session("qa_t2", false, "");
+    settle_and_snap(L"11c_exit_before_other_block");
+    close_modal();
+    sched_.session().strictness = Strictness::L2_Focused;
     page_ = NavPage::Schedule; settle_and_snap(L"12_schedule_populated");
     {
         // Calendar states: the side panel, a selected block, Day and Month views, quick add, the
@@ -713,8 +726,17 @@ bool AppWindow::run_visual_qa(const std::wstring& out_dir) {
 
     // Remaining dialogs, so every dialog's spacing is inspected
     page_ = NavPage::Today;
+    open_modal(ModalKind::NewBlock);
+    comp_bucket_ = 1; // Focused does not guard a Hobby block, and says so
+    strict_help_pinned_ = true;
+    settle_and_snap(L"19a0_modal_newblock_hobby_focused");
     open_modal(ModalKind::NewHabit);
     settle_and_snap(L"19a_modal_newhabit");
+    comp_habit_trigger_ = TriggerType::Clock; // a habit saved with a clock time
+    in_block_title_ = L"Drink water";
+    in_block_time_ = L"9h";
+    submit_active_modal();
+    settle_and_snap(L"19a2_modal_habit_clock_invalid");
     open_modal(ModalKind::NewShelfItem);
     settle_and_snap(L"19b_modal_shelf_item");
     // Save with no title: the problem is told and the title gets focus
@@ -733,6 +755,8 @@ bool AppWindow::run_visual_qa(const std::wstring& out_dir) {
     in_shelf_title_.clear();
     open_modal(ModalKind::BarrierTriage);
     settle_and_snap(L"19c_modal_adjust_block");
+    if (!tasks_.empty()) adjust_task_id_ = tasks_.front().id;
+    settle_and_snap(L"19c2_modal_adjust_delayed_block");
     open_modal(ModalKind::SoftBlockEnd);
     settle_and_snap(L"19d_modal_block_complete");
     shutdown_show_sugg_ = false;
@@ -742,6 +766,9 @@ bool AppWindow::run_visual_qa(const std::wstring& out_dir) {
     settle_and_snap(L"19f_modal_exit_utility");
     exit_tab_ = 1;
     settle_and_snap(L"19g_modal_exit_full");
+    focused_field_ = TextFieldId::ExitReason;
+    on_key_down(VK_RETURN); // without a reason: told what is missing
+    settle_and_snap(L"19g2_modal_exit_no_reason");
     close_modal();
 
     // Capture the real 8x downscale + 4px Gaussian (~32px) blurred Guard Shield over the app window!
@@ -845,6 +872,11 @@ bool AppWindow::run_visual_qa(const std::wstring& out_dir) {
 
     scroll_y_ = 480.0f; scroll_target_ = 480.0f;
     settle_and_snap(L"18e_stats_progress_lower", /*reset_scroll=*/false);
+    stats_range_ = 2;
+    refresh_progress_summary();
+    settle_and_snap(L"18e2_stats_progress_30_days");
+    stats_range_ = 1;
+    refresh_progress_summary();
     scroll_y_ = 0.0f; scroll_target_ = 0.0f;
 
     open_modal(ModalKind::ProgressGoals);
@@ -857,6 +889,8 @@ bool AppWindow::run_visual_qa(const std::wstring& out_dir) {
 
     scroll_y_ = 320.0f; scroll_target_ = 320.0f;
     settle_and_snap(L"18b_stats_activity_apps", /*reset_scroll=*/false);
+    scroll_y_ = scroll_target_ = std::max(0.0f, content_height_ - viewport_height_);
+    settle_and_snap(L"18b2_stats_activity_blocked", /*reset_scroll=*/false);
     scroll_y_ = 0.0f; scroll_target_ = 0.0f;
 
     // Categories: the list, a search, a filter with nothing in it, and a rule added from the list
@@ -1090,7 +1124,9 @@ bool AppWindow::run_visual_qa(const std::wstring& out_dir) {
                 SendMessageW(rh, WM_MOUSEMOVE, 0, lpt);
                 SendMessageW(rh, WM_LBUTTONDOWN, MK_LBUTTON, lpt);
                 SendMessageW(rh, WM_LBUTTONUP, 0, lpt);
-                click_just5m_ok = (!reminder_win_.is_visible() && sched_.session().active && sched_.session().tiny_mode);
+                // The running Focused block is not replaced: it has to be ended first
+                click_just5m_ok = !reminder_win_.is_visible() &&
+                    (session_is_strict(sched_.session()) ? modal_ == ModalKind::EmergencyExit : sched_.session().active && sched_.session().tiny_mode);
             }
         }
         reminder_win_.hide_reminder();

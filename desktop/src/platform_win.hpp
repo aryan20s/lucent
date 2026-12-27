@@ -36,6 +36,10 @@ struct PlatformWin {
 
     // Real live foreground window title + process executable name
     static ForegroundInfo active_foreground_info();
+    static ForegroundInfo window_info(HWND hwnd);
+    // Brings our window to the front although another program has the focus. Windows refuses that to a
+    // program the user is not in, so only call it for something the user just clicked elsewhere.
+    static void bring_forward(HWND hwnd);
 
     // Detects true legacy Exclusive Fullscreen (DX9/DX11/OpenGL) via SHQueryUserNotificationState.
     static bool is_exclusive_fullscreen();

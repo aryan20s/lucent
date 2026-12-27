@@ -44,6 +44,33 @@ struct ActiveSession {
     int64_t started_epoch_s = 0;
 };
 
+// A Focused or Lockdown block whose time is not up yet: nothing else may take its place.
+inline bool session_is_strict(const ActiveSession& s) noexcept {
+    return s.active && !s.soft_ended &&
+           (s.strictness == Strictness::L2_Focused || s.strictness == Strictness::L3_Lockdown);
+}
+// A Lockdown block whose time is not up yet: only Emergency Exit ends it early.
+inline bool session_is_locked(const ActiveSession& s) noexcept {
+    return session_is_strict(s) && s.strictness == Strictness::L3_Lockdown;
+}
+// Whether the guard judges apps and sites for `s`: Lockdown always, Focused while a Work block runs.
+inline bool session_guards(const ActiveSession& s) noexcept {
+    return session_is_locked(s) || (session_is_strict(s) && s.running && s.bucket == LifeBucket::Work);
+}
+
+// A Focused Hobby or Fun block keeps Mindless Drift out and judges nothing else: its title seldom says what
+// belongs to it.
+inline bool session_guards_drift(const ActiveSession& s) noexcept {
+    return !session_guards(s) && session_is_strict(s) && s.running;
+}
+
+// Off-Duty lasts until the daily reset. True when it was over: the caller saves the settings.
+inline bool end_off_duty_if_over(AppSettings& s, const std::string& today_bucket) {
+    if (!s.off_duty || s.off_duty_day == today_bucket) return false;
+    s.off_duty = false;
+    return true;
+}
+
 struct SchedulerTickResult {
     bool soft_block_ended = false;
     std::vector<ReminderEvent> fired_reminders;
@@ -52,6 +79,7 @@ struct SchedulerTickResult {
 struct MissedRemindersResult {
     std::vector<ReminderEvent> fire_now;             // Missed within recent_window_sec (e.g. 60m) -> show overlay now
     std::vector<std::string> stale_carryover_titles; // Missed >60m ago or yesterday -> calm carryover, no popup spam
+    std::vector<ReminderEvent> stale;                // the same blocks of today, and habits missed as long ago, by time
 };
 
 struct PowerResumeResult {
@@ -72,27 +100,48 @@ public:
     // Logical day bucket for `epoch_s` under this scheduler's reset hour.
     std::string day_bucket(int64_t epoch_s) const;
 
-    // Synchronize active session if a task is marked active in SQLite on startup.
+    // Starts the block marked active in SQLite afresh, at its full length. Only for callers that keep
+    // the time already run themselves (Android's state file); everyone else uses restore_session().
     void sync_from_store(int64_t now_epoch_s);
+
+    // Startup: continues the saved session with the time it had left. Time while Lucent was closed is
+    // not counted; as after sleep, 15 minutes of it or a daily reset ends the block, crediting the time
+    // it ran. A block marked active without a saved session is ended: how long it ran is unknown.
+    bool restore_session(int64_t now_epoch_s);
+    // Saves the session for restore_session(). Without `force` it writes only when something other
+    // than the running clock changed, so it can be called every second.
+    void save_session(int64_t now_epoch_s, bool force = false);
 
     // Active block controls. Starting a block uses up its start for the day (a one-off block's
     // only start), early or late: that start passes without a reminder, and is not reported as
     // missed, even if the block is stopped first. A repeating block's later days stay pending.
     // Starting the block that is already the current session keeps its timer (returns true).
+    // Both starts return false and change nothing while a strict block runs (session_is_strict): it
+    // has to be ended first. Any other session they replace is logged with the time it ran.
     bool start_task(const std::string& task_id, bool tiny_5min, int64_t now_epoch_s);
     // True while `task_id` is the block of the current session (running, paused or at 00:00).
     bool is_session_task(const std::string& task_id) const noexcept;
-    void start_ad_hoc(const std::string& title, const std::string& tiny_action,
+    bool start_ad_hoc(const std::string& title, const std::string& tiny_action,
                       const std::string& launch_target, LifeBucket bucket,
                       Strictness strictness, int duration_minutes,
                       const PadConfig& pad, bool tiny_5min, int64_t now_epoch_s,
                       const std::string& source_kind = "ad_hoc",
                       const std::string& habit_anchor = "");
-    void pause() noexcept;
+    bool pause() noexcept;                         // false: a Lockdown block does not pause
     void resume() noexcept;
     void extend_minutes(int minutes) noexcept;
-    void complete_active(int64_t now_epoch_s = 0);
+    // Where to pick the running block up again. A one-off block keeps it as its first step.
+    void note_next_step(const std::string& step);
+    bool complete_active(int64_t now_epoch_s = 0); // false: a Lockdown block is not completed early
+    // complete_active(), then the After Block habits. Every completed block sets them off, however soon
+    // after the last one; completing a habit does not.
+    std::vector<ReminderEvent> complete_block(int64_t now_epoch_s);
     void stop_active(int64_t now_epoch_s = 0, bool log_partial = true);
+
+    // Park & Close: today's unfinished one-off Work blocks move to the same time a day later. Repeating
+    // ones keep their time and still remind today.
+    int count_unfinished_work(int64_t now_epoch_s) const;
+    int park_work(int64_t now_epoch_s); // returns how many
 
     // Testing Mode fast-forward helpers
     SchedulerTickResult fast_forward_seconds(int seconds, int64_t now_epoch_s);
@@ -145,12 +194,15 @@ public:
 
 private:
     bool occurrence_consumed(const TaskBlock& t, const Occurrence& o) const;
+    // Today's starts of a Work block that is not done today, passed or still to come.
+    std::vector<Occurrence> unfinished_today(const TaskBlock& t, int64_t now_epoch_s) const;
     SessionLog log_active_session(int64_t ended_s, int64_t dur_s, bool completed);
     void end_session() noexcept;
 
     SqliteStore& store_;
     int reset_hour_ = 4;
     ActiveSession session_{};
+    std::string saved_session_key_; // what save_session() last wrote, without its clock
     std::unordered_set<std::string> fired_clock_keys_;
 };
 

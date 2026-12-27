@@ -132,13 +132,14 @@ struct TaskBlock {
     bool local_presence_check = false;
     bool in_todays_three = false;
     int snooze_count = 0;
-    std::string status = "scheduled"; // scheduled | active | completed | parked_tomorrow | carried_over
+    std::string status = "scheduled"; // scheduled | active | completed
     int64_t scheduled_epoch_s = 0;    // Legacy one-off start instant, used only while start_date is empty
     std::string start_date;           // YYYY-MM-DD: a one-off block's date, or a repeating block's first day
     RepeatRule repeat{};              // RepeatFreq::None = once
     std::vector<TaskException> exceptions; // days of a repeating block changed on their own
     std::string last_completed_day;   // YYYY-MM-DD logical day bucket when repeating block was last completed
     MatchRules allowed;               // Per-block whitelist: what Focused and Lockdown always let through
+    std::string due_day;              // YYYY-MM-DD it has to be finished by, or empty
 };
 
 inline bool task_is_repeating(const TaskBlock& t) noexcept {
@@ -209,6 +210,7 @@ struct ShelfItem {
     std::string launch_target;
     std::string tiny_action;
     bool completed = false;
+    std::string due_day;              // YYYY-MM-DD, or empty
 };
 
 struct UsageSpan {
@@ -241,19 +243,36 @@ struct ReminderEvent {
     int64_t fire_epoch_s = 0;
 };
 
+// Days taken off, a balance: 3 to begin with, and one more for every 2 days with a Work session.
+struct DaysOff {
+    static constexpr int kStart = 3;
+    static constexpr int kWorkDaysEach = 2;
+    int left = kStart;
+    int work_days_to_next = kWorkDaysEach;
+    bool today = false;        // today is one of them
+    bool worked_today = false; // a Work block was logged today
+};
+
 struct AppSettings {
     bool testing_mode = false;
     bool sightline_enabled = true;
     bool fullscreen_breakthrough = true;
     bool close_to_tray = true;
     bool off_duty = false;
+    std::string off_duty_day; // logical day bucket Off-Duty began on: it ends with that day
     bool cloudflare_sync_enabled = false;
     bool opt_in_verify_default = false;
     bool local_presence_default = false;
     bool activity_tracking_enabled = true;
+    bool input_stats_enabled = true;  // keyboard and mouse statistics (Windows)
     bool guard_enforcement_enabled = true;
     int afk_threshold_sec = 180;
     int daily_reset_hour = 4;
+    bool morning_plan = true;         // cover the screen with Plan Today when the day is first used
+    std::string plan_day;             // logical day bucket last planned (or taken off)
+    bool time_checks = true;          // ask what is next after a while without a block
+    int task_from_min = 9 * 60;       // hours Plan Today picks times in; an end before the start is the next day
+    int task_to_min = 22 * 60;
     int deep_work_cap_minutes = 240;
     // Non-punitive rolling consistency goals (replaces fragile consecutive streaks)
     int consistency_window_days = 20; // 14 | 20 | 30 rolling days
@@ -348,6 +367,19 @@ struct MilestoneEvent {
     std::string detail; // Anchor label ("After Block") or shelf progress cursor ("Ep 13")
 };
 
+// Something the guard blocked: what it was, and the reason shown for it.
+struct BlockRecord {
+    int64_t id = 0;
+    std::string day_bucket;
+    int64_t epoch_s = 0;
+    std::string app;     // exe or package; "browser" when the extension blocked a tab
+    std::string target;  // the name on the card: a limit, a site or an app
+    std::string title;   // the page or window
+    std::string source;  // GuardDecision::source
+    std::string reason;
+    std::string context; // the focus block it happened in, if any
+};
+
 struct DailyProgressPoint {
     std::string day_bucket;
     std::string short_label; // e.g. "12-16" or "Today"
@@ -416,7 +448,7 @@ struct ProgressSummary {
 
     // Visual series (chronological oldest -> today)
     std::vector<DailyProgressPoint> rolling_days;
-    std::vector<DailyProgressPoint> daily_14d;
+    std::vector<DailyProgressPoint> daily; // 7 days for Today and 7 Days, else 30
     std::vector<SessionLog> recent_wins;
 };
 

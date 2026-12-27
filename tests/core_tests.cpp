@@ -3,8 +3,10 @@
 #include "lucent/decision_cache.hpp"
 #include "lucent/gemini_client.hpp"
 #include "lucent/guard_engine.hpp"
+#include "lucent/loopback_http.hpp"
 #include "lucent/pad_synth.hpp"
 #include "lucent/recurrence.hpp"
+#include "lucent/planner.hpp"
 #include "lucent/scheduler.hpp"
 #include "lucent/sqlite_store.hpp"
 #include "lucent/state_store.hpp"
@@ -188,7 +190,7 @@ int main() {
     CHECK(fetched->title == "Sketch Practice");
     CHECK(fetched->tiny_action == "Draw 1 cube (5m)");
     CHECK(fetched->launch_target == "https://krita.org");
-    CHECK(db.increment_task_snooze("t_custom"));
+    CHECK(db.increment_task_snooze("t_custom", "2026-01-05"));
     CHECK(db.get_task("t_custom")->snooze_count == 1);
 
     // Shelf Ep +1 auto-advance
@@ -371,7 +373,16 @@ int main() {
         CHECK(vr_pass.model == "gemini-4-hydrogen");
 
         const std::string hydro_fail = R"({"candidates":[{"content":{"parts":[{"text":"VERDICT: FAIL Not related to the active block."}]}}]})";
-        CHECK(!GeminiClient::parse_verification_response(hydro_fail, true).passed);
+        const VerificationResult vr_fail = GeminiClient::parse_verification_response(hydro_fail, true);
+        CHECK(!vr_fail.passed && vr_fail.reasoning == "Not related to the active block."); // the user sees the reason only
+        CHECK(vr_pass.reasoning == "Clearly relevant to physics homework.");
+        const auto reason_of = [](const std::string& reply) {
+            return GeminiClient::parse_verification_response(
+                R"({"candidates":[{"content":{"parts":[{"text":")" + reply + R"("}]}}]})", true).reasoning;
+        };
+        CHECK(reason_of("**VERDICT: FAIL** - Off topic.") == "Off topic.");
+        CHECK(reason_of("VERDICT: FAIL") == "Appeal declined.");
+        CHECK(reason_of("Not needed for this. VERDICT: FAIL").rfind("Not needed for this.", 0) == 0);
 
         // Grounded Tier 4 reply: text split over parts, grounding metadata after the content
         const std::string hydro_grounded = R"({"candidates":[{"content":{"parts":[{"text":"VERDICT: "},{"text":"PASS The \"docs\" page covers the API."}],"role":"model"},)"
@@ -590,21 +601,20 @@ int main() {
         CHECK(tracker.current_event()->category == "Work");
         CHECK(tracker.current_event()->end_epoch_s == t0 + 5);
 
-        // Switching to browser emits the finalized Code.exe event and infers domain from title
+        // Switching to browser emits the finalized Code.exe event. Without the extension no site is guessed.
         auto fin1 = tracker.on_sample({t0 + 6, day, "chrome.exe", "Home / X - Google Chrome", "", "", false}, rules);
         CHECK(fin1.has_value());
         CHECK(fin1->app_exe == "Code.exe");
         CHECK(adb.upsert_activity_event(*fin1));
-        CHECK(tracker.current_event()->domain == "x.com");
-        CHECK(tracker.current_event()->category == "Mindless Drift");
+        CHECK(tracker.current_event()->domain.empty());
+        CHECK(tracker.current_event()->category == "Uncategorized");
 
-        // Privacy redaction for incognito / password managers
+        // Private windows are recorded like any other
         auto fin2 = tracker.on_sample({t0 + 20, day, "chrome.exe", "Secret Bank - Incognito", "bank.com", "https://bank.com", false}, rules);
         CHECK(fin2.has_value());
         CHECK(adb.upsert_activity_event(*fin2));
-        CHECK(tracker.current_event()->window_title == "Private window");
-        CHECK(tracker.current_event()->domain.empty());
-        CHECK(tracker.current_event()->url.empty());
+        CHECK(tracker.current_event()->window_title == "Secret Bank - Incognito" && tracker.current_event()->domain == "bank.com");
+        CHECK(tracker.current_event()->url == "https://bank.com");
 
         // Single batched periodic WAL flush updates open activity + telemetry + usage span together
         SqliteStore::PersistedTelemetry pt{};
@@ -703,8 +713,15 @@ int main() {
         CHECK(prog.consistency_window_days == 20);
         CHECK(prog.consistency_target_days == 15);
         CHECK(prog.rolling_days.size() == 20);
-        CHECK(prog.daily_14d.size() == 14);
-        CHECK(prog.daily_14d.back().completed_blocks == 1);
+        CHECK(prog.daily.back().completed_blocks == 1);
+        // The chart follows the range (Today keeps a week around it); the strip keeps its own window
+        for (const auto& [range, days] : std::vector<std::pair<int, size_t>>{{1, 7}, {7, 7}, {30, 30}, {0, 30}}) {
+            ProgressOptions ro = popts;
+            ro.range_days = range;
+            const auto p = ActivityTracker::compute_progress(p_now, 4, ro, sess60, act60, miles60, svcs, spans60);
+            CHECK(p.daily.size() == days && p.daily.back().short_label == "Today");
+            CHECK(p.rolling_days.size() == static_cast<size_t>(p.consistency_window_days));
+        }
         CHECK(prog.habits_done == 1 && prog.top_habit_anchor == "After Block");
         CHECK(prog.shelf_advances == 1);
         CHECK(prog.off_duty_evenings == 1);
@@ -780,6 +797,114 @@ int main() {
             const GuardTarget mail{"com.google.android.gm", "Gmail", "", "", "com.google.android.gm"};
             CHECK(judge(mail, idle_sess, {all}, used_under, rules, cache, true).source == "utility-unlock");
             CHECK(judge(mail, idle_sess, {all}, used_under, rules, cache, false).verdict == GuardVerdict::Block);
+        }
+
+        // Utility Access goes by app and site; for maps the word anywhere in a title or address is enough
+        {
+            const auto web = [](const char* title, const char* url) {
+                return GuardEngine::is_utility_target({"browser", title, ActivityTracker::extract_domain_from_url(url), url});
+            };
+            CHECK(web("Paris", "https://www.google.com/maps/place/Paris") && web("Maps", "https://maps.google.com/"));
+            CHECK(web("Inbox", "https://mail.google.com/mail/u/0/") && web("Login", "https://netbanking.hdfcbank.com/"));
+            CHECK(web("Trail Maps", "https://parks.example/") && web("Directions", "https://city.example/live?view=maps"));
+            CHECK(web("Inbox (3)", "https://mail.example/") && web("Live transit times", "https://city.example/") && web("Online Banking", "https://x.example/"));
+            CHECK(!web("Minecraft", "https://films.example/calendar") && !web("Cats - YouTube", "https://www.youtube.com/watch?v=a"));
+            CHECK(GuardEngine::is_utility_target(GuardEngine::enrich_target({"zen.exe", "Paris - Google Maps \xE2\x80\x94 Zen Browser", "", ""})));
+            CHECK(GuardEngine::is_utility_target(GuardEngine::enrich_target({"zen.exe", "Fun maps to play \xE2\x80\x94 Zen Browser", "", ""})));
+            CHECK(GuardEngine::is_utility_target({"CalculatorApp.exe", "Calculator", "", ""}));
+            CHECK(GuardEngine::is_utility_target({"game.exe", "World maps", "", ""}));
+            CHECK(GuardEngine::is_utility_target({"com.samsung.android.calendar", "Calendar", "", "", "com.samsung.android.calendar"}));
+        }
+
+        // Whole words, so "bus" does not open every business page
+        for (const char* yes : {"Bus times", "Metro map", "Next buses", "City Hospital"}) CHECK(GuardEngine::is_utility_target({"browser", yes, "a.example", "https://a.example/"}));
+        CHECK(GuardEngine::is_utility_target({"browser", "Plan", "metro.example", "https://metro.example/plan"}) && GuardEngine::is_utility_target({"browser", "Plan", "a.example", "https://a.example/bus/12"}));
+        for (const char* no : {"Business news", "Columbus Day", "Metropolis", "Abuse report"}) CHECK(!GuardEngine::is_utility_target({"browser", no, "a.example", "https://a.example/"}));
+
+        // Things a strict block must not get in the way of
+        {
+            ActiveSession s{};
+            s.active = s.running = true; s.title = "Essay"; s.strictness = Strictness::L3_Lockdown;
+            const auto asks = [&](const char* app, const char* title, const char* url) {
+                return GuardEngine::evaluate({app, title, "", url}, s, {}, {}, DecisionCache{}, false).needs_ai_check;
+            };
+            for (const char* u : {"http://localhost:3000/a", "http://127.0.0.1/", "http://192.168.1.1/login", "http://172.20.0.4:80/", "http://router/", "http://nas.local/",
+                                  "http://[::1]:8080/", "https://accounts.google.com/signin", "http://captive.apple.com/hotspot-detect.html"}) CHECK(!asks("browser", "Page", u));
+            for (const char* u : {"https://10.evil.com/", "https://localhost@evil.com/", "http://172.40.0.1/", "https://accounts.google.com.evil.com/", "http://8.8.8.8/"}) CHECK(asks("browser", "Page", u));
+
+            // What the block opens itself: that page and below, not the whole site
+            s.launch_target = "https://www.ocw.example/physics/";
+            CHECK(!asks("browser", "Physics", "https://ocw.example/physics") && !asks("browser", "Week 2", "https://ocw.example/physics/week-2?x=1"));
+            CHECK(asks("browser", "Other", "https://ocw.example/physics-memes") && asks("browser", "Other", "https://ocw.example/"));
+            s.launch_target = "https://videos.example";
+            CHECK(!asks("browser", "Home", "https://videos.example/") && asks("browser", "Cats", "https://videos.example/watch?v=1"));
+            s.launch_target = "\"C:\\Tools\\Draw.exe\" plan.drw";
+            CHECK(!asks("draw.exe", "plan", "") && asks("other.exe", "plan", ""));
+            s.launch_target = "C:\\Notes\\Chapter 4.pdf";
+            CHECK(!asks("Reader.exe", "Chapter 4.pdf - Reader", "") && asks("Reader.exe", "Novel.pdf - Reader", ""));
+            s.launch_target = "chrome.exe";
+            CHECK(asks("chrome.exe", "Cats - Google Chrome", ""));
+            // A limit and an always-block rule still win over it
+            CategoryRule never = make_svc("n", "Videos", 0, "", "", "^https://videos\\.example", "");
+            s.launch_target = "https://videos.example";
+            CHECK(GuardEngine::evaluate({"browser", "Home", "", "https://videos.example/"}, s, {never}, {}, DecisionCache{}, false).source == "quota");
+        }
+
+        // Saved verdicts: one app's window each; an appeal holds when the page's title changes; the unclear are not kept
+        {
+            ActiveSession s{};
+            s.active = s.running = true; s.title = "Essay"; s.strictness = Strictness::L2_Focused;
+            CHECK(GuardEngine::build_cache_target({"a.exe", "Settings", "", ""}) != GuardEngine::build_cache_target({"b.exe", "Settings", "", ""}));
+            SqliteStore vdb;
+            CHECK(vdb.open(":memory:", /*seed_if_empty=*/false));
+            DecisionCache c;
+            c.pin_allow("Essay", "https://v.example/w?v=1 Song", "hydrogen", 0.94f, &vdb);
+            const auto page = [&](const DecisionCache& from, const char* title, const char* url) {
+                return GuardEngine::evaluate({"browser", title, "", url}, s, {}, {}, from, false).source;
+            };
+            CHECK(page(c, "Song (paused)", "https://v.example/w?v=1#t=9") == "hydrogen" && page(c, "Song", "https://v.example/w?v=2") == "local-allow");
+            c.put(GuardEntry{"Essay", "https://u.example/ Hm", GuardVerdict::Block, 0.5f, "decision-2", GuardEngine::kUncertainCategory, false}, &vdb);
+            for (int i = 0; i < 30; ++i) c.put(GuardEntry{"Essay", "https://p.example/" + std::to_string(i) + " P", GuardVerdict::Block, 0.9f, "decision-2", "distraction", false}, &vdb);
+            CHECK(page(c, "Hm", "https://u.example/") == "decision-2");
+            const auto rev = c.revision();
+            c.forget_uncertain();
+            CHECK(c.revision() != rev && page(c, "Hm", "https://u.example/") == "local-allow" && page(c, "P", "https://p.example/3") == "decision-2");
+            // After a restart with more verdicts than are loaded: the appeal and the newest are there
+            DecisionCache next;
+            next.load_from_store(vdb, 12);
+            CHECK(next.size() == 12 && page(next, "Song", "https://v.example/w?v=1") == "hydrogen");
+            CHECK(page(next, "P", "https://p.example/29") == "decision-2" && page(next, "P", "https://p.example/0") == "local-allow");
+        }
+
+        // Apps are known by their whole name, not by part of it
+        for (const char* e : {"zen.exe", "Chrome.exe", "floorp.exe", "thorium.exe", "helium.exe"}) CHECK(ActivityTracker::is_browser_exe(e));
+        for (const char* e : {"kaizen.exe", "monarc.exe", "", "notchrome.exe"}) CHECK(!ActivityTracker::is_browser_exe(e));
+        CHECK(GuardEngine::is_system_safe_app("dwm.exe") && GuardEngine::is_system_safe_app("Explorer.EXE"));
+        {
+            // Windows' own desktop is never blocked: not in Lockdown, not offline, not by a rule that always blocks it
+            CategoryRule never{};
+            never.id = "never"; never.name = "Never"; never.rules.exe = "dwm.exe"; never.daily_limit_sec = 0;
+            ActiveSession lock{};
+            lock.active = lock.running = true; lock.title = "Essay"; lock.strictness = Strictness::L3_Lockdown;
+            for (const char* app : {"Bitwarden.exe", "KeePassXC.exe", "CredentialUIBroker.exe", "osk.exe", "Narrator.exe", "SnippingTool.exe", "com.x8bit.bitwarden"}) {
+                CHECK(GuardEngine::evaluate({app, "Vault", "", ""}, lock, {}, {}, DecisionCache{}, false).source == "system");
+            }
+            CHECK(!GuardEngine::is_system_safe_app("WhatsApp.exe") && !GuardEngine::is_system_safe_app("notbitwarden.exe"));
+            CHECK(GuardEngine::evaluate({"dwm.exe", "Desktop Window Manager", "", ""}, lock, {never}, {}, DecisionCache{}, false).verdict == GuardVerdict::Allow);
+        }
+        CHECK(!GuardEngine::is_system_safe_app("gamedwm.exe") && !GuardEngine::is_system_safe_app("iexplorer.exe"));
+
+        // A site is guessed only from the name a title is signed with
+        {
+            const auto site = [](const std::string& title) { return ActivityTracker::infer_domain_from_title("chrome.exe", title + " - Google Chrome"); };
+            CHECK(site("MIT 8.01 Lecture 1 - YouTube") == "youtube.com" && site("YouTube") == "youtube.com");
+            CHECK(site("(3) Home / X") == "x.com" && site("sqlite.org") == "sqlite.org" && site("reddit.com/r/cpp") == "reddit.com");
+            CHECK(site("Dropbox.com") == "dropbox.com" && site("linux.com") == "linux.com");
+            CHECK(site("Paris \xC2\xB7 Trip | Reddit") == "reddit.com");
+            for (const char* t : {"Claude Monet", "Amazon rainforest", "Why YouTube works", "Discord in the ranks", "Malcolm - X",
+                                  "Is x.com down?", "v1.2 released today"}) CHECK(site(t).empty());
+            CHECK(ActivityTracker::infer_domain_from_title("notepad.exe", "notes - YouTube").empty());
+            CHECK(GuardEngine::enrich_target({"Code.exe", "main.cpp - VS Code", "", ""}).domain.empty());
         }
 
         // Each rule kind matches only its own field (the report: a terminal titled "WhatsApp backup
@@ -1054,6 +1179,97 @@ int main() {
         auto d5 = judge({"Code.exe", "main.cpp", "", ""}, foc, svcs, used_under, rules, cache, false);
         CHECK(d5.verdict == GuardVerdict::Allow);
 
+        // A limited site or app is judged on its content during the block, not blocked for having a limit
+        {
+            CategoryRule yt = make_svc("svc_yt", "YouTube", 1800, "", "", "^https://(www\\.)?youtube\\.com", "");
+            const GuardTarget lecture{"browser", "MIT 8.01 Lecture 1 - YouTube", "youtube.com", "https://www.youtube.com/watch?v=MIT801"};
+            const std::vector<CategoryRule> lim{yt};
+            auto open = judge(lecture, foc, lim, {{"svc_yt", 0}}, rules, cache, false);
+            CHECK(open.verdict == GuardVerdict::Allow && open.needs_ai_check);
+            CHECK(open.matched_service_id == "svc_yt");            // its time still counts
+            CHECK(GuardEngine::allowed_within_limit(open));        // and its check-ins still come
+
+            // The saved Tier 3 verdict decides, either way
+            for (const auto v : {GuardVerdict::Allow, GuardVerdict::Block}) {
+                DecisionCache saved;
+                GuardEntry ge{};
+                ge.context_cluster = GuardEngine::session_context_cluster(foc);
+                ge.target = open.cache_target;
+                ge.verdict = v;
+                ge.confidence = 0.95f;
+                ge.source = "decision-2";
+                saved.put(ge, nullptr);
+                CHECK(judge(lecture, foc, lim, {{"svc_yt", 60}}, rules, saved, false).verdict == v);
+                // A used-up limit blocks whatever the content
+                const auto over = judge(lecture, foc, lim, {{"svc_yt", 1800}}, rules, saved, false);
+                CHECK(over.verdict == GuardVerdict::Block && over.source == "quota");
+            }
+            yt.daily_limit_sec = 0;
+            CHECK(judge(lecture, foc, {yt}, {}, rules, cache, false).source == "quota");
+            yt.daily_limit_sec = 1800;
+
+            // Obvious drift on the limited site is blocked without asking
+            const GuardTarget shorts{"browser", "cat #shorts - YouTube", "youtube.com", "https://www.youtube.com/shorts/abc"};
+            const auto sh = judge(shorts, foc, lim, {}, rules, cache, false);
+            CHECK(sh.verdict == GuardVerdict::Block && sh.source == "tier0-drift");
+
+            // A failed check blocks until Gemini is reachable
+            const std::unordered_set<std::string> off{DecisionCache::normalize_key(
+                GuardEngine::session_context_cluster(foc), open.cache_target)};
+            CHECK(judge(lecture, foc, lim, {}, rules, cache, false, &off).source == "offline");
+
+            // A limited app filed under Work is judged too; without a limit its rule allows it
+            CategoryRule chat = make_svc("svc_chat", "Chat", 1800, "Chat.exe", "", "", "");
+            chat.category = "Work";
+            CHECK(judge({"Chat.exe", "Study group", "", ""}, foc, {chat}, {}, rules, cache, false).needs_ai_check);
+            chat.daily_limit_sec = -1;
+            CHECK(!judge({"Chat.exe", "Study group", "", ""}, foc, {chat}, {}, rules, cache, false).needs_ai_check);
+        }
+
+        // Every Focused or Lockdown block keeps drift out. Pausing turns Focused off and leaves Lockdown on.
+        {
+            const GuardTarget feed{"chrome.exe", "Home / X", "x.com", "https://x.com"};
+            for (const auto b : {LifeBucket::Work, LifeBucket::Hobby, LifeBucket::Fun}) {
+                for (const auto lvl : {Strictness::L1_Gentle, Strictness::L2_Focused, Strictness::L3_Lockdown}) {
+                    ActiveSession s = foc;
+                    s.bucket = b;
+                    s.strictness = lvl;
+                    const bool guarded = lvl != Strictness::L1_Gentle;
+                    CHECK((judge(feed, s, svcs, used_under, rules, cache, false).verdict == GuardVerdict::Block) == guarded);
+                    s.running = false;
+                    const bool still = lvl == Strictness::L3_Lockdown;
+                    CHECK((judge(feed, s, svcs, used_under, rules, cache, false).verdict == GuardVerdict::Block) == still);
+                    s.soft_ended = true; // time is up
+                    CHECK(judge(feed, s, svcs, used_under, rules, cache, false).verdict == GuardVerdict::Allow);
+                }
+            }
+            // In a Focused Hobby block that is all: nothing else is judged, whatever was saved for its title
+            {
+                ActiveSession guitar = foc;
+                guitar.bucket = LifeBucket::Hobby;
+                guitar.title = "Guitar";
+                const GuardTarget video{"browser", "Chords - YouTube", "youtube.com", "https://www.youtube.com/watch?v=chords"};
+                const auto v = judge(video, guitar, svcs, used_under, rules, cache, false);
+                CHECK(v.verdict == GuardVerdict::Allow && !v.needs_ai_check);
+                DecisionCache saved;
+                saved.put({"Guitar", v.cache_target, GuardVerdict::Block, 0.95f, "decision-2", "distraction", false}, nullptr);
+                CHECK(judge(video, guitar, svcs, used_under, rules, saved, false).verdict == GuardVerdict::Allow);
+                CategoryRule yt = make_svc("svc_yt", "YouTube", 1800, "", "", "youtube\\.com", "");
+                const auto lim = judge(video, guitar, {yt}, {{"svc_yt", 60}}, rules, cache, false);
+                CHECK(lim.verdict == GuardVerdict::Allow && GuardEngine::allowed_within_limit(lim)); // its check-ins still come
+                CHECK(judge({"browser", "x #shorts - YouTube", "youtube.com", "https://www.youtube.com/shorts/a"}, guitar, {yt}, {{"svc_yt", 60}}, rules, cache, false).source == "tier0-drift");
+                guitar.allowed.url = "x\\.com";
+                CHECK(judge(feed, guitar, svcs, used_under, rules, cache, false).verdict == GuardVerdict::Allow); // allowed by the block
+            }
+            // A block's own kind of app is allowed; another kind is judged against the block
+            ActiveSession art = foc;
+            art.bucket = LifeBucket::Hobby;
+            art.title = "Model a chair";
+            art.strictness = Strictness::L3_Lockdown;
+            CHECK(!judge({"blender.exe", "chair.blend", "", ""}, art, svcs, used_under, rules, cache, false).needs_ai_check);
+            CHECK(judge({"Code.exe", "main.cpp", "", ""}, art, svcs, used_under, rules, cache, false).needs_ai_check);
+        }
+
         // System-safe app never blocked
         auto d6 = judge({"lucent.exe", "Guard - Lucent", "", ""}, foc, svcs, used_over, rules, cache, false);
         CHECK(d6.verdict == GuardVerdict::Allow);
@@ -1248,6 +1464,22 @@ int main() {
         GuardDecision drift = unclear;
         drift.reason = "Mindless Drift blocked during Study Physics (Focused)";
         CHECK(GuardEngine::block_prompt(drift, "x.com", foc, 0, "").meta.empty()); // already in the reason
+        CHECK(GuardEngine::block_prompt(drift, "x.com", foc, 0, "Tab is muted.").message ==
+              "Mindless Drift blocked during Study Physics (Focused). Tab is muted.");
+
+        // Blocks are recorded once each, not every few seconds
+        BlockLog blog;
+        CHECK(blog.is_new("a", 100) && !blog.is_new("a", 105) && !blog.is_new("a", 160) && blog.is_new("b", 160));
+        CHECK(blog.is_new("a", 300));
+        SqliteStore bdb;
+        CHECK(bdb.open(":memory:", /*seed_if_empty=*/false));
+        CHECK(bdb.add_block_record({0, "2026-12-26", 100, "browser", "x.com", "Home / X", "tier0-drift", "Drift", "Essay"}));
+        CHECK(bdb.add_block_record({0, "2026-12-27", 200, "Discord.exe", "Discord", "#general", "quota", "Limit", ""}));
+        CHECK(bdb.list_block_records({}).size() == 2 && bdb.list_block_records({}).front().target == "Discord");
+        const auto on_day = bdb.list_block_records({"2026-12-26"});
+        CHECK(on_day.size() == 1 && on_day[0].reason == "Drift" && on_day[0].context == "Essay" && on_day[0].title == "Home / X");
+        CHECK(bdb.list_block_records({}, 1).size() == 1);
+        CHECK(bdb.clear_all_user_data() && bdb.list_block_records({}).empty());
 
         // Stored with the limit; an old database gains the column with check-ins off
         SqliteStore cdb;
@@ -1495,12 +1727,12 @@ int main() {
         CHECK(judge(thermo_win, rsched.session(), rsvcs, rused, rrules, wcache, false).verdict == GuardVerdict::Allow);
         CHECK(judge(game_tab, rsched.session(), rsvcs, rused, rrules, wcache, false).verdict == GuardVerdict::Block);
 
-        // A Work rule allows a whole site locally, one of the starting rules too
+        // A Work rule the user made allows a whole site locally
         std::vector<CategoryRule> wiki_rule{CategoryRule{"r_wiki", MatchRules{"", "", "^https://en\\.wikipedia\\.org/", "", "", "", "", ""}, "Work", LifeBucket::Work, 10}};
         auto d_wiki_rule = judge(game_tab, rsched.session(), rsvcs, rused, wiki_rule, rcache, false);
         CHECK(d_wiki_rule.verdict == GuardVerdict::Allow);
         CHECK(!d_wiki_rule.needs_ai_check);
-        CHECK(judge(game_tab, rsched.session(), rsvcs, rused, categories::default_rules(), rcache, false).source == "local-allow");
+        // ...and so does a starting one
         CHECK(!judge(game_tab, rsched.session(), rsvcs, rused, categories::default_rules(), rcache, false).needs_ai_check);
 
         // A browser in the block's allowed apps does not whitelist every page...
@@ -1541,11 +1773,11 @@ int main() {
             "Study Physics", "", thermo_url, "Thermodynamics - Wikipedia");
         CHECK(topic_req.find("not the site it is on") != std::string::npos);
 
-        // If YouTube also has a Service Quota, page1 stays allowed (pinned) while page2 is blocked
+        // If YouTube also has a daily limit, page1 stays allowed (pinned) and page2 still goes to Tier 3
         CategoryRule yt_svc = make_svc("svc_yt", "YouTube", 900, "", "", "^https://(www\\.)?youtube\\.com/", "");
         std::vector<CategoryRule> rsvcs_yt{bl_svc, yt_svc};
         CHECK(judge(page1, rsched.session(), rsvcs_yt, rused, rrules, rcache, false).verdict == GuardVerdict::Allow);
-        CHECK(judge(page2, rsched.session(), rsvcs_yt, rused, rrules, rcache, false).verdict == GuardVerdict::Block);
+        CHECK(judge(page2, rsched.session(), rsvcs_yt, rused, rrules, rcache, false).needs_ai_check);
 
         // Complete today's occurrence of repeating task -> done today, still scheduled for tomorrow!
         const std::string today_b = SqliteStore::compute_day_bucket(ref_now, 4);
@@ -2103,6 +2335,7 @@ int main() {
         tb.id = "t_restore";
         tb.title = "Write report";
         tb.duration_minutes = 50;
+        tb.strictness = Strictness::L1_Gentle; // a strict block is not replaced (below)
         CHECK(sdb.upsert_task(tb));
         const int64_t t0 = static_cast<int64_t>(std::time(nullptr));
 
@@ -2132,6 +2365,420 @@ int main() {
         CHECK(e.reset_hour() == 6);
         CHECK(e.day_bucket(t0) == SqliteStore::compute_day_bucket(t0, 6));
     }
+    // A strict block is not replaced by another one, and Lockdown ends early only through stop_active
+    {
+        SqliteStore sdb;
+        CHECK(sdb.open(":memory:", /*seed_if_empty=*/false));
+        TaskBlock a{};
+        a.id = "t_a"; a.title = "Essay"; a.duration_minutes = 50; a.strictness = Strictness::L2_Focused;
+        TaskBlock b = a;
+        b.id = "t_b"; b.title = "Break"; b.strictness = Strictness::L1_Gentle;
+        CHECK(sdb.upsert_task(a) && sdb.upsert_task(b));
+        const int64_t t0 = local_epoch_at(local_day_of(static_cast<int64_t>(std::time(nullptr))), 12 * 60);
+        SchedulerEngine s(sdb);
+        const auto ad_hoc = [&]() {
+            return s.start_ad_hoc("Quick", "", "", LifeBucket::Fun, Strictness::L1_Gentle, 10, PadConfig{}, false, t0);
+        };
+        CHECK(s.start_task("t_a", false, t0));
+        CHECK(!s.start_task("t_b", false, t0) && !ad_hoc());
+        CHECK(s.session().task_id == "t_a" && sdb.get_task("t_a")->active && !sdb.get_task("t_b")->active);
+        CHECK(s.pause() && !s.session().running); // Focused pauses, and is still not replaced
+        CHECK(!ad_hoc());
+        s.stop_active(t0, true);
+
+        // A Gentle one is, and the time it ran is logged
+        CHECK(s.start_task("t_b", false, t0));
+        s.session().elapsed_seconds = 600;
+        CHECK(ad_hoc());
+        const auto logs = sdb.list_session_logs({});
+        CHECK(logs.size() == 1 && logs[0].title == "Break" && logs[0].duration_sec == 600 && !logs[0].completed);
+        CHECK(!sdb.get_task("t_b")->active);
+        s.stop_active(t0, false);
+
+        a.strictness = Strictness::L3_Lockdown;
+        CHECK(sdb.upsert_task(a) && s.start_task("t_a", false, t0));
+        CHECK(!s.pause() && s.session().running);
+        CHECK(!s.complete_active(t0) && s.session().active);
+        CHECK(!s.handle_power_resume(60, t0 + 60).paused_short_sleep && s.session().running);
+        s.session().remaining_seconds = 1;
+        CHECK(s.tick(1, t0 + 100).soft_block_ended);
+        CHECK(s.complete_active(t0 + 100) && !s.session().active); // its time is up
+    }
+
+    // A restart continues the block with the time it had left
+    {
+        SqliteStore sdb;
+        CHECK(sdb.open(":memory:", /*seed_if_empty=*/false));
+        TaskBlock tb{};
+        tb.id = "t_run"; tb.title = "Say \"hi\" \\ \xC3\xA9"; tb.duration_minutes = 50;
+        tb.strictness = Strictness::L3_Lockdown; tb.bucket = LifeBucket::Hobby;
+        tb.allowed.exe = "Code.exe"; tb.allowed.not_url = "^https://a\\.b/";
+        tb.pad.seed = "PAD-1234"; tb.pad.min_hz = 250.0f;
+        CHECK(sdb.upsert_task(tb));
+        const int64_t t0 = local_epoch_at(local_day_of(static_cast<int64_t>(std::time(nullptr))), 12 * 60);
+        SchedulerEngine a(sdb);
+        CHECK(a.start_task("t_run", false, t0));
+        for (int i = 1; i <= 600; ++i) a.tick(1, t0 + i);
+        a.save_session(t0 + 600, /*force=*/true);
+        {
+            SchedulerEngine b(sdb);
+            CHECK(b.restore_session(t0 + 660)); // closed for a minute, which is not counted
+            const ActiveSession& s = b.session();
+            CHECK(s.running && s.remaining_seconds == 2400 && s.elapsed_seconds == 600 && s.total_seconds == 3000);
+            CHECK(s.title == tb.title && s.context_cluster == a.session().context_cluster);
+            CHECK(s.strictness == Strictness::L3_Lockdown && s.bucket == LifeBucket::Hobby && s.allowed == tb.allowed);
+            CHECK(s.started_epoch_s == t0 && s.pad.seed == "PAD-1234" && s.pad.min_hz == 250.0f);
+            // Only the clock moved: nothing to write until it is forced
+            b.tick(1, t0 + 661);
+            b.save_session(t0 + 661);
+            SchedulerEngine c(sdb);
+            CHECK(c.restore_session(t0 + 662) && c.session().remaining_seconds == 2400);
+        }
+        {
+            SchedulerEngine b(sdb); // closed too long: over, crediting the time it ran
+            CHECK(!b.restore_session(t0 + 600 + 900) && !b.session().active);
+            const auto logs = sdb.list_session_logs({});
+            CHECK(logs.size() == 1 && logs[0].duration_sec == 600 && logs[0].ended_epoch_s == t0 + 600);
+            CHECK(!sdb.get_task("t_run")->active && sdb.load_session_state().empty());
+        }
+        {
+            SchedulerEngine b(sdb); // active without a saved session (an older version): ended, not started afresh
+            CHECK(sdb.set_active_task("t_run"));
+            CHECK(!b.restore_session(t0 + 2000) && !sdb.get_task("t_run")->active);
+            // Sessions that are not blocks continue too
+            CHECK(b.start_ad_hoc("Quick", "", "", LifeBucket::Fun, Strictness::L1_Gentle, 10, PadConfig{}, false, t0, "habit", "After Block"));
+            b.tick(30, t0 + 30);
+            b.save_session(t0 + 30);
+            SchedulerEngine c(sdb);
+            CHECK(c.restore_session(t0 + 40) && c.session().remaining_seconds == 570);
+            CHECK(c.session().source_kind == "habit" && c.session().habit_anchor == "After Block");
+            c.stop_active(t0 + 50, false);
+            c.save_session(t0 + 50);
+            CHECK(sdb.load_session_state().empty());
+        }
+    }
+
+    // Planning: quick entries, what waits, what is next, free slots, and time checks
+    {
+        const int64_t mon = days_from_civil(2026, 12, 28); // a Monday
+        const auto q = [&](const char* s) { const QuickEntry e = parse_quick_entry(s, mon); return e.title + "|" + e.due_day; };
+        CHECK(q("Finish lab report by Friday") == "Finish lab report|2027-01-01");
+        CHECK(q(" Pay rent due tomorrow ") == "Pay rent|2026-12-29");
+        CHECK(q("Essay BY mon") == "Essay|2026-12-28");
+        CHECK(q("Stand by me") == "Stand by me|" && q("by Friday") == "by Friday|" && q("Call mum Friday") == "Call mum Friday|");
+        CHECK(q("Read") == "Read|" && q("") == "|" && q("Pass by  today") == "Pass|2026-12-28");
+        CHECK(due_label("2026-12-27", mon) == "Overdue" && due_label("2026-12-28", mon) == "Due today" && due_label("", mon).empty());
+        CHECK(due_label("2026-12-29", mon) == "Due tomorrow" && due_label("2027-01-01", mon) == "Due " + short_date(mon + 4, mon));
+        CHECK(first_step(" Start for 5 minutes ").empty() && first_step(" Open it ") == "Open it");
+
+        SqliteStore pdb;
+        CHECK(pdb.open(":memory:", /*seed_if_empty=*/false));
+        SchedulerEngine s(pdb);
+        Planner p(pdb, s);
+        const auto at = [&](int64_t day, int h, int m = 0) { return local_epoch_at(day, h * 60 + m); };
+        const auto add = [&](const char* id, int64_t day, const char* start, LifeBucket b = LifeBucket::Work, bool daily = false) {
+            TaskBlock t{};
+            t.id = id; t.title = id; t.start_date = day_key(day); t.start_time = start; t.duration_minutes = 30; t.bucket = b;
+            t.tiny_action = "Open"; t.strictness = Strictness::L1_Gentle;
+            if (daily) t.repeat = RepeatRule::daily();
+            return pdb.upsert_task(t);
+        };
+        const auto ids = [&](int64_t now) { std::string o; for (const auto& w : p.waiting(now)) o += w.title + " "; return o; };
+        CHECK(p.waiting(at(mon, 9)).empty() && !p.next(at(mon, 9)));
+        CHECK(add("old", mon - 3, "10:00") && add("yday", mon - 1, "18:00") && add("late", mon, "02:00")); // 02:00 is still Sunday
+        CHECK(add("fun", mon - 1, "20:00", LifeBucket::Fun) && add("gym", mon - 9, "17:00", LifeBucket::Work, true));
+        const std::string soon = p.add("soon", "Open", day_key(mon + 3)), any = p.add("any", "Open", "");
+        CHECK(!soon.empty() && !p.add("urgent", "Open", day_key(mon)).empty());
+        CHECK(ids(at(mon, 9)) == "urgent late yday old soon any fun ");
+        CHECK(p.waiting(at(mon, 9))[1].note == "From yesterday" && p.waiting(at(mon, 9))[0].note == "Due today");
+        CHECK(ids(at(mon, 1)).find("late") == std::string::npos); // before the reset it is tonight's
+        CHECK(p.next(at(mon, 9))->item.title == "urgent");
+        CHECK(add("physics", mon, "08:00") && p.next(at(mon, 9))->missed && p.next(at(mon, 9))->item.id == "physics");
+
+        // A picked shelf item becomes a block with its due day, an old block moves, both keep their step
+        const auto w = p.waiting(at(mon, 9));
+        const std::string t1 = p.schedule(w[0], at(mon, 9, 5), 45, PadConfig{});
+        const auto b1 = pdb.get_task(t1);
+        CHECK(b1 && b1->start_time == "09:05" && b1->start_date == day_key(mon) && b1->end_time == "09:50" && b1->due_day == day_key(mon));
+        CHECK(b1->tiny_action == "Open" && b1->strictness == Strictness::L2_Focused && ids(at(mon, 9)) == "late yday old soon any fun ");
+        CHECK(p.schedule(w[2], at(mon, 11), 25, PadConfig{}) == "yday" && pdb.get_task("yday")->start_time == "11:00");
+        CHECK(ids(at(mon, 9)) == "late old soon any fun " && p.schedule({"gym", true}, at(mon, 9), 25, PadConfig{}).empty());
+        // Not finished today: it waits again tomorrow, without anything being pressed
+        CHECK(ids(at(mon + 1, 9)).find("yday") != std::string::npos && ids(at(mon + 1, 9)).find("urgent") == 0);
+
+        CHECK(p.set_step(p.waiting(at(mon, 9))[3], "Write it") && p.waiting(at(mon, 9))[3].step == "Write it");
+        const auto free = Planner::slots({25, 45, 15}, at(mon, 9, 2), {{at(mon, 9, 20), at(mon, 10)}, {at(mon, 11, 30), at(mon, 12)}});
+        CHECK(free == (std::vector<int64_t>{at(mon, 10, 10), at(mon, 10, 45), at(mon, 12, 10)}));
+
+        // Within the task hours, else the next day; hours may end after midnight
+        CHECK(Planner::slots({25, 25}, at(mon, 2), {}) == (std::vector<int64_t>{at(mon, 9), at(mon, 9, 35)}));
+        CHECK(Planner::slots({25, 25}, at(mon, 21, 20), {}) == (std::vector<int64_t>{at(mon, 21, 20), at(mon + 1, 9)}));
+        CHECK(Planner::slots({60}, at(mon, 21, 20), {{at(mon + 1, 9), at(mon + 1, 10)}}) == (std::vector<int64_t>{at(mon + 1, 10, 10)}));
+        CHECK(Planner::slots({25}, at(mon, 1), {}, {14 * 60, 2 * 60}) == (std::vector<int64_t>{at(mon, 1)}));
+        CHECK(Planner::slots({25}, at(mon, 3), {}, {14 * 60, 2 * 60}) == (std::vector<int64_t>{at(mon, 14)}));
+        CHECK(Planner::slots({90}, at(mon, 3), {}, {9 * 60, 10 * 60}) == (std::vector<int64_t>{at(mon, 9)})); // longer than the hours
+        CHECK(Planner::next_at(9 * 60, at(mon, 2)) == at(mon, 9) && Planner::next_at(9 * 60, at(mon, 9)) == at(mon + 1, 9));
+        {
+            SqliteStore d2;
+            CHECK(d2.open(":memory:", /*seed_if_empty=*/false));
+            SchedulerEngine sch2(d2);
+            Planner p2(d2, sch2);
+            TaskBlock gym{};
+            gym.id = "gym"; gym.title = "gym"; gym.start_date = day_key(mon); gym.start_time = "09:00"; gym.duration_minutes = 60; gym.repeat = RepeatRule::daily();
+            CHECK(d2.upsert_task(gym));
+            // One time set by hand, the others around it and the blocks of the next day
+            CHECK(p2.plan_slots({{25, 0}, {30, at(mon, 11)}, {45, 0}}, at(mon, 2)) == (std::vector<int64_t>{at(mon, 10, 10), at(mon, 11), at(mon, 11, 40)}));
+
+            // Due: the day before, the day itself, and again 3 hours before the task hours end
+            ShelfItem i{};
+            i.id = "tax"; i.title = "tax"; i.shelf = 0; i.due_day = day_key(mon + 1);
+            CHECK(d2.upsert_shelf_item(i));
+            const auto due = [&](int64_t t) { const auto v = p2.due_now(t); p2.mark_due(v, t); return v.empty() ? std::string("-") : v[0].note; };
+            CHECK(due(at(mon, 8)) == "-" && due(at(mon, 9)) == "Due tomorrow" && due(at(mon, 12)) == "-" && due(at(mon, 20)) == "-");
+            CHECK(due(at(mon + 1, 8)) == "-" && due(at(mon + 1, 9)) == "Due today" && due(at(mon + 1, 18)) == "-");
+            CHECK(due(at(mon + 1, 19)) == "Due today" && due(at(mon + 1, 21)) == "-" && due(at(mon + 2, 10)) == "Overdue" && due(at(mon - 1, 10)) == "-");
+            CHECK(d2.delete_shelf_item("tax") && due(at(mon + 3, 10)) == "-");
+
+            // Missed long ago while Lucent was closed: blocks and clock habits, by time
+            HabitTrigger h{};
+            h.id = "pills"; h.title = "pills"; h.trigger_type = TriggerType::Clock; h.trigger_spec = "08:00";
+            CHECK(d2.upsert_habit(h));
+            const auto m = sch2.collect_missed_reminders(at(mon + 4, 15), 3600);
+            CHECK(m.fire_now.empty() && m.stale.size() == 2 && m.stale[0].title == "pills" && m.stale[1].trigger_reason == "Missed at 09:00");
+            CHECK(sch2.collect_missed_reminders(at(mon + 4, 16), 3600).stale.empty());
+        }
+
+        // Pausing with a note: a one-off block remembers it, a repeating one keeps its own first step
+        CHECK(s.start_task("old", false, at(mon, 9)));
+        s.note_next_step("Problem 4");
+        CHECK(s.session().tiny_action == "Problem 4" && pdb.get_task("old")->tiny_action == "Problem 4" && ids(at(mon, 9)).find("old") == std::string::npos);
+        CHECK(s.start_task("gym", false, at(mon, 9)));
+        s.note_next_step("Bench");
+        CHECK(s.session().tiny_action == "Bench" && pdb.get_task("gym")->tiny_action == "Open");
+
+        AppSettings prefs = pdb.load_settings();
+        CHECK(prefs.morning_plan && prefs.time_checks && prefs.plan_day.empty());
+        prefs.morning_plan = prefs.time_checks = false; prefs.plan_day = "2026-12-28";
+        CHECK(pdb.save_settings(prefs) && !pdb.load_settings().morning_plan && !pdb.load_settings().time_checks && pdb.load_settings().plan_day == "2026-12-28");
+        CHECK(prefs.task_from_min == 540 && prefs.task_to_min == 1320);
+        prefs.task_from_min = 840; prefs.task_to_min = 120;
+        CHECK(pdb.save_settings(prefs) && pdb.load_settings().task_from_min == 840 && pdb.load_settings().task_to_min == 120);
+
+        // Days off: 3, and one more for every 2 days worked
+        const auto worked = [&](int64_t day, const char* kind = "block", LifeBucket b = LifeBucket::Work) {
+            SessionLog l{};
+            l.day_bucket = day_key(day); l.started_epoch_s = at(day, 10); l.ended_epoch_s = at(day, 11); l.duration_sec = 3600;
+            l.title = "w"; l.bucket = b; l.source_kind = kind;
+            return pdb.add_session_log(l);
+        };
+        const auto off = [&](int64_t day) { return pdb.days_off(day_key(day)); };
+        CHECK(worked(mon - 1) && worked(mon - 2)); // before counting began
+        CHECK(off(mon).left == 3 && off(mon).work_days_to_next == 2 && !off(mon).today && !off(mon).worked_today);
+        CHECK(pdb.set_day_off(day_key(mon), true) && pdb.set_day_off(day_key(mon), true) && off(mon).left == 2 && off(mon).today);
+        CHECK(worked(mon) && off(mon).left == 2 && off(mon).work_days_to_next == 2); // Anki on a day off is no working day
+        CHECK(pdb.set_day_off(day_key(mon + 1), true) && pdb.set_day_off(day_key(mon + 2), true) && off(mon + 3).left == 0);
+        CHECK(worked(mon + 3) && worked(mon + 3) && off(mon + 3).left == 0 && off(mon + 3).work_days_to_next == 1 && off(mon + 3).worked_today);
+        CHECK(worked(mon + 4, "habit") && worked(mon + 4, "block", LifeBucket::Fun) && off(mon + 4).left == 0 && !off(mon + 4).worked_today);
+        CHECK(worked(mon + 5) && off(mon + 5).left == 1 && off(mon + 5).work_days_to_next == 2);
+        CHECK(pdb.set_day_off(day_key(mon + 2), false) && off(mon + 5).left == 2);
+
+        TimeCheck c;
+        int64_t now = at(mon, 9);
+        const auto run = [&](int secs, const char* place, bool away = false) { for (int i = 0; i < secs; ++i) if (c.on_second(++now, false, away, place)) return i + 1; return 0; };
+        CHECK(run(TimeCheck::kDueSec + 60, "youtube.com") == 0 && c.mostly() == "youtube.com");
+        CHECK(run(5, "Code") == 1);                         // the next switch of apps
+        for (int i = 0; i < 3; ++i) { // an hour of quiet, every time
+            c.wait_until(now + TimeCheck::kFreeSec);
+            CHECK(run(3590, "Code") == 0 && run(30, "Code") > 0);
+        }
+        CHECK(!c.on_second(++now, true, false, "Code") && c.used_sec() == 0);
+        CHECK(run(TimeCheck::kDueSec + TimeCheck::kPatienceSec, "Code") == TimeCheck::kDueSec + TimeCheck::kPatienceSec);
+        CHECK(run(TimeCheck::kLongAwaySec, "", true) == 0 && c.used_sec() == 0); // away half an hour is a break
+    }
+
+    // Park & Close, Off-Duty, After Block habits, delays and what a session logs
+    {
+        SqliteStore sdb;
+        CHECK(sdb.open(":memory:", /*seed_if_empty=*/false));
+        const int64_t today = local_day_of(static_cast<int64_t>(std::time(nullptr)));
+        const auto at = [&](int64_t day, int h, int m = 0) { return local_epoch_at(day, h * 60 + m); };
+        const auto add = [&](const char* id, const char* start, int64_t day, bool daily, LifeBucket b = LifeBucket::Work) {
+            TaskBlock t{};
+            t.id = id; t.title = id; t.start_time = start; t.start_date = day_key(day); t.bucket = b;
+            t.strictness = Strictness::L1_Gentle;
+            if (daily) t.repeat = RepeatRule::daily();
+            return sdb.upsert_task(t);
+        };
+        const auto fired = [&](SchedulerEngine& s, int64_t when) {
+            std::string ids;
+            for (const auto& e : s.tick(1, when).fired_reminders) ids += e.source_id + " ";
+            return ids;
+        };
+        CHECK(add("once", "19:00", today, false));
+        CHECK(add("night", "02:00", today + 1, false));            // still this logical day
+        CHECK(add("daily", "20:00", today - 3, true));
+        CHECK(add("later", "09:00", today + 4, false));
+        CHECK(add("fun", "21:00", today, false, LifeBucket::Fun));
+        CHECK(add("done", "17:00", today - 3, true));
+        CHECK(sdb.mark_task_completed_for_day("done", day_key(today)));
+        SchedulerEngine s(sdb);
+        CHECK(s.count_unfinished_work(at(today, 18)) == 2 && s.park_work(at(today, 18)) == 2);
+        CHECK(s.count_unfinished_work(at(today, 18)) == 0);
+        CHECK(fired(s, at(today, 19)).empty() && fired(s, at(today, 20)) == "daily "); // a repeating block still reminds
+        CHECK(fired(s, at(today, 21)) == "fun ");
+        CHECK(sdb.get_task("once")->start_date == day_key(today + 1) && sdb.get_task("night")->start_date == day_key(today + 2));
+        CHECK(sdb.get_task("later")->start_date == day_key(today + 4));
+        CHECK(fired(s, at(today + 1, 2)).empty());
+        CHECK(s.next_scheduled_reminder(at(today + 1, 18))->source_id == "once"); // what Android sets its alarm for
+        CHECK(fired(s, at(today + 1, 19)) == "once ");
+        CHECK(fired(s, at(today + 1, 20)) == "daily ");
+        CHECK(fired(s, at(today + 4, 9)) == "later ");
+
+        AppSettings prefs = sdb.load_settings();
+        CHECK(prefs.input_stats_enabled);
+        prefs.off_duty = true; prefs.off_duty_day = day_key(today); prefs.input_stats_enabled = false;
+        CHECK(sdb.save_settings(prefs));
+        prefs = sdb.load_settings();
+        CHECK(prefs.off_duty && prefs.off_duty_day == day_key(today) && !prefs.input_stats_enabled);
+        CHECK(!end_off_duty_if_over(prefs, s.day_bucket(at(today + 1, 3, 59))) && prefs.off_duty);
+        CHECK(end_off_duty_if_over(prefs, s.day_bucket(at(today + 1, 4))) && !prefs.off_duty);
+        CHECK(!end_off_duty_if_over(prefs, "2030-01-01"));
+
+        // A clock habit typed as 9:00
+        HabitTrigger h{};
+        h.id = "clock"; h.title = "Water"; h.trigger_type = TriggerType::Clock; h.trigger_spec = "9:00";
+        CHECK(sdb.upsert_habit(h) && sdb.list_habits()[0].trigger_spec == "09:00");
+        CHECK(fired(s, at(today + 6, 9)) == "clock ");
+        // Delayed: back once, 15 minutes later, and also after a restart; not when it is an hour late
+        CHECK(sdb.delay_habit("clock", at(today + 6, 9, 20)) && fired(s, at(today + 6, 9, 19)).empty());
+        {
+            SchedulerEngine later(sdb);
+            CHECK(fired(later, at(today + 6, 9, 20)) == "clock " && fired(later, at(today + 6, 9, 21)).empty());
+            CHECK(sdb.delay_habit("clock", at(today + 6, 10)) && fired(later, at(today + 6, 11, 1)).empty() && fired(later, at(today + 6, 11, 2)).empty());
+        }
+        CHECK(sdb.delete_habit("clock"));
+
+        // An After Block habit follows every completed block, but not itself
+        h.id = "after"; h.trigger_type = TriggerType::AfterBlock; h.trigger_spec = "After Block";
+        CHECK(sdb.upsert_habit(h));
+        const int64_t t0 = at(today, 12);
+        const auto run = [&](const char* kind, int secs, int64_t start) -> int {
+            if (!s.start_ad_hoc("X", "", "", LifeBucket::Work, Strictness::L1_Gentle, 25, PadConfig{}, false, start, kind)) return -1;
+            if (secs > 0) s.tick(secs, start + secs);
+            return static_cast<int>(s.complete_block(start + secs).size());
+        };
+        CHECK(run("ad_hoc", 600, t0) == 1 && run("block", 600, t0 + 700) == 1);
+        CHECK(run("habit", 60, t0 + 1400) == 0);
+        CHECK(s.complete_block(t0 + 1500).empty());          // nothing was running
+        CHECK(run("ad_hoc", 0, t0 + 1600) == 1);
+        const auto logs = sdb.list_session_logs({});
+        CHECK(logs.size() == 4 && logs[0].duration_sec == 0 && logs[0].completed); // finished at once: 0 s, not 60
+        // Shrunk after 10 minutes and left to run out: all of it counts. One long step adds no more than was left
+        CHECK(s.start_ad_hoc("X", "", "", LifeBucket::Work, Strictness::L1_Gentle, 50, PadConfig{}, false, t0 + 2000));
+        s.tick(600, t0 + 2600);
+        s.session().remaining_seconds = s.session().total_seconds = 600;
+        CHECK(s.tick(5000, t0 + 7600).soft_block_ended);
+        s.complete_block(t0 + 7600);
+        CHECK(sdb.list_recent_session_logs(1)[0].duration_sec == 1200);
+
+        // Delays count per day, and starting the block clears them
+        const auto delays = [&]() { return sdb.get_task("daily")->snooze_count; };
+        CHECK(sdb.increment_task_snooze("daily", "2026-01-05") && sdb.increment_task_snooze("daily", "2026-01-05") && delays() == 2);
+        CHECK(sdb.increment_task_snooze("daily", "2026-01-06") && delays() == 1);
+        CHECK(s.start_task("daily", false, t0 + 8000) && delays() == 0);
+        s.stop_active(t0 + 8000, false);
+
+        CHECK(sdb.save_muted_apps({"b.exe", "a.exe"}) && sdb.list_muted_apps() == std::vector<std::string>({"a.exe", "b.exe"}));
+        CHECK(sdb.save_muted_apps({}) && sdb.list_muted_apps().empty());
+
+        // Episode numbers of any length
+        ShelfItem item{};
+        item.id = "ep"; item.title = "Show";
+        for (const auto& [from, to] : std::vector<std::pair<std::string, std::string>>{
+                 {"Ep 12", "Ep 13"}, {"Ep 09", "Ep 10"}, {"Ep 99", "Ep 100"}, {"S2 E9 (dub)", "S2 E10 (dub)"}, {"", "Ep 2"}, {"Part", "Part +1"},
+                 {"Ep 99999999999999999999", "Ep 100000000000000000000"}}) {
+            item.progress_cursor = from;
+            CHECK(sdb.upsert_shelf_item(item) && sdb.advance_shelf_progress("ep") == to);
+        }
+        std::unordered_set<std::string> ids;
+        for (int i = 0; i < 20000; ++i) ids.insert(SqliteStore::generate_id("t")); // 24 bits collided about 12 times here
+        CHECK(ids.size() == 20000 && ids.begin()->size() == 18);
+    }
+
+    // A database that cannot be used is an error, not an app that saves nothing; blocks silenced by an
+    // older Park & Close ring again
+    {
+        namespace fs = std::filesystem;
+        const fs::path dir = fs::temp_directory_path() / ("lucent_open_" + SqliteStore::generate_id("t"));
+        fs::create_directories(dir);
+        const auto at = [&](const char* name) { const auto u = (dir / name).u8string(); return std::string(u.begin(), u.end()); };
+        std::ofstream(dir / "bad.db", std::ios::binary) << std::string(4096, 'x');
+        {
+            SqliteStore bad;
+            CHECK(!bad.open(at("bad.db"), false) && !bad.is_open() && !bad.last_error().empty());
+            CHECK(!bad.open(at("no_such_folder/x.db"), false) && !bad.is_open() && !bad.last_error().empty());
+        }
+        CHECK(fs::file_size(dir / "bad.db") == 4096); // left as it was
+        TaskBlock t{};
+        t.id = "p"; t.title = "Parked"; t.status = "parked_tomorrow";
+        {
+            SqliteStore a;
+            CHECK(a.open(at("ok.db"), false) && a.upsert_task(t));
+        }
+        SqliteStore b;
+        CHECK(b.open(at("ok.db"), false) && b.get_task("p")->status == "scheduled");
+        b.close();
+        fs::remove_all(dir);
+    }
+
+    // A long title pairs with the extension's even when one of them was cut
+    {
+        const std::string a(300, 'a');
+        CHECK(ActivityTracker::same_page_title("Docs - Google Chrome", "Docs"));
+        CHECK(!ActivityTracker::same_page_title("Docs - Google Chrome", "Mail"));
+        CHECK(!ActivityTracker::same_page_title("New Tab - Google Chrome", ""));
+        CHECK(ActivityTracker::same_page_title(a + "b", a + "b and the rest"));
+        CHECK(ActivityTracker::same_page_title(a + "\xE2\x80\xA6 - Google Chrome", a + "b"));
+        CHECK(!ActivityTracker::same_page_title(a + "b", a + "c"));
+        CHECK(!ActivityTracker::same_page_title("Do - Google Chrome", "Docs"));
+    }
+
+    // The localhost API answers the browser extension only
+    {
+        namespace lb = loopback;
+        const auto ok = [](const std::string& headers) {
+            lb::Request r;
+            return lb::parse_request("POST /api/v1/browser-heartbeat HTTP/1.1\r\n" + headers + "\r\n{}", r) &&
+                   lb::from_extension(r, 56100);
+        };
+        const std::string host = "Host: 127.0.0.1:56100\r\n";
+        CHECK(ok(host + "Origin: chrome-extension://abcdef\r\n"));
+        CHECK(ok(host + "Origin: moz-extension://1b2c\r\n"));
+        CHECK(ok(host + "X-Lucent-Extension: 1\r\n"));
+        CHECK(ok(host + "origin: null\r\nx-lucent-extension: 1\r\n"));
+        CHECK(!ok(host));                                                  // a script without an origin
+        CHECK(!ok(host + "Origin: https://evil.example\r\n"));
+        CHECK(!ok(host + "Origin: null\r\n"));                             // a sandboxed frame
+        CHECK(!ok(host + "Origin: https://evil.example\r\nX-Lucent-Extension: 1\r\n"));
+        CHECK(!ok(host + "Origin: https://a-extension.com\r\n"));
+        CHECK(!ok("Host: evil.example:56100\r\nX-Lucent-Extension: 1\r\n")); // a name pointed at 127.0.0.1
+        CHECK(!ok("Origin: chrome-extension://abcdef\r\n"));
+
+        lb::Request r;
+        CHECK(!lb::parse_request("POST /x HTTP/1.1\r\nHost: a\r\n", r)); // headers still arriving
+        CHECK(!lb::parse_request("nonsense\r\n\r\n", r));
+        CHECK(lb::parse_request("POST /x HTTP/1.1\r\nContent-Length: 12\r\n\r\n{\"a\"", r));
+        CHECK(r.method == "POST" && r.path == "/x" && r.content_length == 12 && r.body == "{\"a\"");
+    }
+
+    // Private windows are told by what the browser adds to the title, not by the page's own words
+    for (const char* t : {"News - Google Chrome (Incognito)", "News \xE2\x80\x94 Mozilla Firefox Private Browsing",
+                          "New tab - [InPrivate] - Microsoft Edge", "Zen Browser Private Browsing"}) {
+        CHECK(ActivityTracker::is_private_browser_title(t));
+    }
+    CHECK(!ActivityTracker::is_private_browser_title("How incognito mode works - Google Chrome"));
+    CHECK(!ActivityTracker::is_private_browser_title("Private browsing \xE2\x80\x94 Zen Browser"));
+
     // Shared JSON reader: \uXXXX (incl. surrogate pairs) decodes to UTF-8, keys inside values are skipped
     {
         const std::string j = R"({"note":"\"url\": decoy","url":"https://a.com/\u00e9","t":"\ud83d\ude00 \u4e2d","n":-2.5e1,"b":true,"o":{"k":1}})";
@@ -2193,11 +2840,13 @@ int main() {
         CHECK(es.caret == 1);
         CHECK(te::erase(es, emoji, true, false) && emoji == L"az");
     }
-    // One privacy list for activity, browser and keystroke telemetry
-    CHECK(ActivityTracker::is_sensitive_window("firefox.exe", "Mozilla Firefox Private Browsing"));
-    CHECK(ActivityTracker::is_sensitive_window("Dashlane.exe", "Vault"));
-    CHECK(ActivityTracker::is_sensitive_window("chrome.exe", "Reset password - Example"));
-    CHECK(!ActivityTracker::is_sensitive_window("code.exe", "main.cpp - Lucent"));
+    // A private window's title says the same as the page's own
+    CHECK(ActivityTracker::clean_browser_title("News - YouTube - Google Chrome (Incognito)") == "News - YouTube");
+    CHECK(ActivityTracker::clean_browser_title("News \xE2\x80\x94 Mozilla Firefox Private Browsing") == "News");
+    CHECK(ActivityTracker::clean_browser_title("News - [InPrivate] - Microsoft Edge") == "News");
+    CHECK(ActivityTracker::clean_browser_title("Zen Browser Private Browsing").empty());
+    CHECK(ActivityTracker::infer_domain_from_title("chrome.exe", "Cats - YouTube - Google Chrome (Incognito)") == "youtube.com");
+    CHECK(ActivityTracker::is_browser_internal_title("New Incognito tab"));
 
     // Rule-tester input parsing is shared by desktop and Android
     CHECK(GuardEngine::target_from_query("Steam.exe").app_exe == "Steam.exe");

@@ -135,7 +135,7 @@ float AppWindow::modal_height(bool compact, float err_h) {
         return (compact ? (12.0f + 28.0f + 6.0f + 48.0f) : (18.0f + kDlgTitleStep + 6.0f + 60.0f)) +
                (modal_content_h_ > 0.0f ? modal_content_h_ : 540.0f);
     case ModalKind::NewHabit:
-        return composer_chrome + field * 3.0f + choice + sound + err_h + tune_h;
+        return composer_chrome + field * (comp_habit_trigger_ == TriggerType::Clock ? 4.0f : 3.0f) + choice + sound + err_h + tune_h;
     case ModalKind::NewShelfItem:
     {
         const auto rows = shelf_choice_rects(0.0f, 0.0f, std::min(548.0f, dc_->GetSize().width - 36.0f) - 44.0f, kChoiceH);
@@ -151,7 +151,7 @@ float AppWindow::modal_height(bool compact, float err_h) {
         return dialog_h(shutdown_show_sugg_ ? 72.0f : 56.0f, false);
     case ModalKind::EmergencyExit:
         // Fixed to the taller tab (reason field + last exit), so switching tabs never resizes the dialog
-        return dialog_h(kLabelStep + kFieldH + kFormGap + 40.0f, false);
+        return dialog_h(kLabelStep + kFieldH + kFormGap + 40.0f, false) + err_h;
     case ModalKind::CalibrateMouse:
         return dialog_h(kLabelStep * 2.0f + kChoiceH * 2.0f + 68.0f + kFieldH + kFormGap * 3.0f, compact) + err_h;
     case ModalKind::ConfirmClearData:
@@ -758,7 +758,8 @@ void AppWindow::draw_modal_composer(const DialogFrame& f) {
     // Inline help directly below Strictness (KDE HIG: never hide important explanation exclusively in hover tooltips)
     const wchar_t* strict_summary = L"Topmost reminder and contextual app & site guard during the block.";
     if (comp_strict_ == Strictness::L1_Gentle) strict_summary = L"Topmost reminder, warm pad chime, and 1-click open. No blocking.";
-    else if (comp_strict_ == Strictness::L3_Lockdown) strict_summary = L"Topmost reminder, app & site guard, and anti-bypass lockdown.";
+    else if (comp_strict_ == Strictness::L2_Focused && comp_bucket_ != 0) strict_summary = L"Topmost reminder. Apps & sites are guarded in Work blocks only.";
+    else if (comp_strict_ == Strictness::L3_Lockdown) strict_summary = L"App & site guard with no pausing. Only Emergency Exit ends it early.";
     draw_text(strict_summary, D2D1::RectF(ml, cy, br, cy + hint_h), fmt_small_.Get(), kTextMuted);
     cy += hint_h + gap;
 
@@ -909,6 +910,16 @@ void AppWindow::draw_modal_habit(const DialogFrame& f) {
                    [this](int i) { comp_habit_trigger_ = kHabitTriggers[i]; });
     cy += bh + gap;
 
+    // A habit saved with a clock time keeps it until another trigger is picked. A bad one is told beside it.
+    const bool bad_time = f.show_err && comp_habit_trigger_ == TriggerType::Clock && !in_block_title_.empty() && composer_start_min() < 0;
+    if (comp_habit_trigger_ == TriggerType::Clock) {
+        label(L"Every day at");
+        cy += lbl_h + lbl_gap;
+        draw_text_input(D2D1::RectF(ml, cy, ml + 96.0f, cy + ih), TextFieldId::BlockTime, in_block_time_, L"19:00");
+        if (bad_time) draw_inline_message(D2D1::RectF(ml + 96.0f + kFormGap, cy, br, cy + ih), f.err, 2);
+        cy += ih + gap;
+    }
+
     label(L"First 5-minute step (optional)");
     cy += lbl_h + lbl_gap;
     draw_text_input(D2D1::RectF(ml, cy, br, cy + ih), TextFieldId::BlockTiny, in_block_tiny_, L"Write Problem 1 variables");
@@ -933,7 +944,7 @@ void AppWindow::draw_modal_habit(const DialogFrame& f) {
     });
     cy += snd_h + gap;
 
-    if (f.show_err) {
+    if (f.show_err && !bad_time) {
         draw_inline_message(D2D1::RectF(ml, cy, br, cy + kErrH), f.err, 2);
         cy += kErrH + gap;
     }
@@ -981,7 +992,7 @@ void AppWindow::draw_strictness_help(const DialogFrame& f) {
         L"Topmost reminder & warm pad chime",
         L"1-click target open & 5-minute start",
         L"Contextual app & site guard",
-        L"Cross-device lockdown & anti-bypass"
+        L"No pausing or finishing early"
     };
     const wchar_t* titles[3] = {L"Gentle", L"Focused", L"Lockdown"};
 
@@ -1005,7 +1016,7 @@ void AppWindow::draw_strictness_help(const DialogFrame& f) {
     draw_text(titles[sel_idx], D2D1::RectF(pop.left + 12.0f, pop.top + 8.0f, pop.right - 12.0f, pop.top + 26.0f), fmt_mono_.Get(), kAccentCyan);
     float iy = pop.top + 28.0f;
     for (int k = 0; k < 4; ++k) {
-        const bool on = k < sel_idx + 2;
+        const bool on = k < sel_idx + 2 && !(k == 2 && sel_idx == 1 && comp_bucket_ != 0); // Focused guards Work only
         draw_text(on ? L"✓" : L"×", D2D1::RectF(pop.left + 12.0f, iy, pop.left + 28.0f, iy + 19.0f),
                   fmt_mono_.Get(), on ? kAccentMint : kTextMuted);
         draw_text(items[k], D2D1::RectF(pop.left + 28.0f, iy, pop.right - 12.0f, iy + 19.0f),
@@ -1098,14 +1109,13 @@ void AppWindow::draw_modal_soft_block_end(const DialogFrame& f) {
             refresh_sightline();
         }, 160.0f},
         {L"Complete Block", "se_wr", 1, [this]() {
-            sched_.complete_active(now_epoch());
+            const auto after = sched_.complete_block(now_epoch());
             ++telemetry_.shipped_blocks_total;
             telemetry_dirty_ = true;
             persist_telemetry();
             reload_cache();
             close_modal();
-            auto after = sched_.fire_anchor_event(TriggerType::AfterBlock, now_epoch());
-            if (!after.empty()) dispatch_reminders(after);
+            dispatch_reminders(after);
         }, 126.0f},
     });
 }
@@ -1115,6 +1125,27 @@ void AppWindow::draw_modal_barrier_triage(const DialogFrame& f) {
     float cy = f.top;
     draw_dialog_title(f, cy, L"Adjust Block", "bt_x");
     cy += kDlgTitleStep;
+    if (const auto t = std::find_if(tasks_.begin(), tasks_.end(), [&](const TaskBlock& b) { return b.id == adjust_task_id_; });
+        !adjust_task_id_.empty() && t != tasks_.end()) {
+        // Opened by a second delay: nothing of this block runs yet, so it can start shorter
+        draw_text(L"Delayed twice: " + to_wide(t->title), D2D1::RectF(ml, cy, mr, cy + 22.0f), fmt_small_.Get(), kTextSecondary); cy += 30.0f;
+        const auto start_for = [this, id = t->id, launch = t->launch_target](int secs) {
+            close_modal();
+            start_session([this, id, secs]() {
+                settings_.off_duty = false;
+                if (!sched_.start_task(id, false, now_epoch())) return false;
+                sched_.session().remaining_seconds = sched_.session().total_seconds = secs;
+                return true;
+            }, launch);
+            refresh_sightline();
+        };
+        draw_button(D2D1::RectF(ml, cy, mr, cy + kFieldH), L"Start a 10-Minute Step", "bt1", 1, [start_for]() { start_for(600); });
+        cy += kFieldH + 8.0f;
+        draw_button(D2D1::RectF(ml, cy, mr, cy + kFieldH), L"Start a 20-Minute Sprint", "bt3", 0, [start_for]() { start_for(1200); });
+        cy += kFieldH + 8.0f;
+        draw_button(D2D1::RectF(ml, cy, mr, cy + kFieldH), L"Keep the Delay", "bt2", 0, [this]() { close_modal(); });
+        return;
+    }
     draw_text(L"Time already spent still counts.", D2D1::RectF(ml, cy, mr, cy + 22.0f), fmt_small_.Get(), kTextSecondary); cy += 30.0f;
     auto shrink_to = [this](int secs) {
         sched_.session().remaining_seconds = secs;
@@ -1138,8 +1169,11 @@ void AppWindow::draw_modal_shutdown(const DialogFrame& f) {
     if (!shutdown_show_sugg_) {
         draw_dialog_title(f, cy, L"Park & Close", "sd_x");
         cy += kDlgTitleStep;
-        int open_cnt = 0;
-        for (const auto& t : tasks_) if (!t.completed && t.bucket == LifeBucket::Work) ++open_cnt;
+        if (park_count_gen_ != data_gen_) { // counted once, not every frame
+            park_count_gen_ = data_gen_;
+            park_count_ = sched_.count_unfinished_work(now_epoch());
+        }
+        const int open_cnt = park_count_;
         draw_glass_well(D2D1::RectF(ml, cy, mr, cy + 56.0f), false, kCornerRadius);
         const std::wstring msg = (open_cnt == 0)
             ? L"No unfinished work blocks remain. Enter Off-Duty mode for the evening."
@@ -1149,14 +1183,15 @@ void AppWindow::draw_modal_shutdown(const DialogFrame& f) {
         draw_dialog_footer(f, {
             {L"Enter Off-Duty Mode", "sd_go", 1, [this]() {
                 const int64_t now_s = now_epoch();
-                for (const auto& t : tasks_) if (!t.completed && t.bucket == LifeBucket::Work) db_.set_task_status(t.id, "parked_tomorrow");
                 sched_.stop_active(now_s, /*log_partial=*/true);
+                sched_.park_work(now_s);
                 if (!settings_.off_duty) {
                     db_.add_milestone_event(MilestoneEvent{
                         0, sched_.day_bucket(now_s), now_s, "off_duty", "Off-Duty Mode", ""
                     });
                 }
                 settings_.off_duty = true;
+                settings_.off_duty_day = sched_.day_bucket(now_s);
                 persist_settings();
                 reload_cache();
                 play_pad_preview(settings_.default_pad);
@@ -1231,8 +1266,14 @@ void AppWindow::draw_modal_emergency_exit(const DialogFrame& f) {
         return;
     }
 
-    draw_text(L"Reason (saved to Coach Digest)", D2D1::RectF(ml, cy, mr, cy + kLabelH), fmt_small_.Get(), kTextSecondary); cy += kLabelStep;
+    // Opened by something the running block does not allow: say what has to end first
+    const std::wstring first = (after_exit_ && sched_.session().active) ? L"End “" + to_wide(sched_.session().title) + L"” first. " : L"";
+    draw_text(first + L"Reason (saved to Coach Digest)", D2D1::RectF(ml, cy, mr, cy + kLabelH), fmt_small_.Get(), kTextSecondary); cy += kLabelStep;
     draw_text_input(D2D1::RectF(ml, cy, mr, cy + kFieldH), TextFieldId::ExitReason, in_exit_reason_, L"Brief note on why the session ended early"); cy += kFieldH + kFormGap;
+    if (f.show_err) {
+        draw_inline_message(D2D1::RectF(ml, cy, mr, cy + kErrH), f.err, 2);
+        cy += kErrH + kFormGap;
+    }
     if (!exits_.empty()) {
         draw_glass_well(D2D1::RectF(ml, cy, mr, cy + 40.0f), false, kCornerRadius);
         draw_text(to_wide(exits_.front().timestamp),
@@ -1240,28 +1281,9 @@ void AppWindow::draw_modal_emergency_exit(const DialogFrame& f) {
         draw_text(to_wide(exits_.front().justification),
                   D2D1::RectF(ml + 124.0f, cy, mr - kRowPadX, cy + 40.0f), fmt_small_.Get(), kTextSecondary);
     }
-    const bool can_exit = PlatformWin::to_utf8(in_exit_reason_).size() >= 4;
+    const bool can_exit = f.err.empty();
     draw_dialog_footer(f, {
-        {L"End Active Block", "ex_gof", 3, [this]() {
-            const std::string reason = PlatformWin::to_utf8(in_exit_reason_);
-            if (reason.size() < 4) return;
-            const std::vector<EmergencyExitRecord> prior = exits_;
-            const bool is_repeat = !prior.empty();
-            const std::string task_title = sched_.session().active ? sched_.session().title : "General";
-            const int64_t row_id = db_.add_emergency_exit_returning_id({
-                now_timestamp_short(),
-                task_title,
-                reason,
-                is_repeat
-            });
-            sched_.stop_active(now_epoch(), /*log_partial=*/true);
-            reload_cache();
-            close_modal();
-            if (is_repeat) {
-                refresh_gemini_key_status();
-                dispatch_async_hydrogen_exit_reflection(row_id, task_title, reason, prior);
-            }
-        }, 142.0f, can_exit},
+        {L"End Active Block", "ex_gof", 3, [this]() { submit_active_modal(); }, 142.0f, can_exit},
         cancel_action("ex_c"),
     });
 }

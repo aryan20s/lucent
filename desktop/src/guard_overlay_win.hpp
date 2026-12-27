@@ -57,6 +57,8 @@ public:
     void destroy();
 
     void show_shield(const GuardShieldEvent& ev, bool immediate_anim = false);
+    // New text and targets for the window already covered; nothing is captured or focused again.
+    void update_shield(const GuardShieldEvent& ev);
     void dismiss(bool immediate = false);
     bool is_visible() const noexcept { return visible_; }
     bool showing_checkin() const noexcept { return visible_ && current_.prompt.checkin; }

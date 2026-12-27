@@ -1,4 +1,5 @@
 #include "lucent/decision_cache.hpp"
+#include "lucent/guard_engine.hpp"
 #include "lucent/sqlite_store.hpp"
 #include "lucent/text_util.hpp"
 
@@ -12,14 +13,16 @@ using text::to_lower_ascii;
 void DecisionCache::load_from_store(const SqliteStore& db, size_t limit) {
     clear();
     auto rows = db.list_decision_cache(limit);
-    for (const auto& e : rows) {
-        put(e, nullptr);
+    for (auto it = rows.rbegin(); it != rows.rend(); ++it) { // newest last, as if just made
+        if (it->category != GuardEngine::kUncertainCategory) put(*it, nullptr);
     }
 }
 
 void DecisionCache::clear() {
     entries_.clear();
     insertion_order_.clear();
+    ++revision_;
+    has_uncertain_ = false;
     lookups_.store(0);
     hits_.store(0);
 }
@@ -56,7 +59,10 @@ void DecisionCache::put(const GuardEntry& entry, SqliteStore* db) {
         insertion_order_.push_back(key);
     }
     entries_[key] = entry;
-    if (db && db->is_open()) {
+    ++revision_;
+    const bool uncertain = entry.category == GuardEngine::kUncertainCategory;
+    has_uncertain_ = has_uncertain_ || uncertain;
+    if (db && db->is_open() && !uncertain) {
         GuardEntry norm = entry;
         norm.context_cluster = to_lower_ascii(entry.context_cluster);
         norm.target = to_lower_ascii(entry.target);
@@ -64,9 +70,33 @@ void DecisionCache::put(const GuardEntry& entry, SqliteStore* db) {
     }
 }
 
+std::string DecisionCache::page_of(const std::string& target) {
+    return target.find("://") == std::string::npos ? target : target.substr(0, target.find(' '));
+}
+
+void DecisionCache::pin_allow(const std::string& context_cluster, const std::string& target, const std::string& source, float confidence, SqliteStore* db) {
+    if (target.empty()) return;
+    GuardEntry pin{context_cluster.empty() ? "general" : context_cluster, target, GuardVerdict::Allow, confidence, source, "on_task_override", true};
+    put(pin, db);
+    if (const std::string page = page_of(target); page != target) {
+        pin.target = page;
+        put(pin, db);
+    }
+}
+
+void DecisionCache::forget_uncertain() {
+    if (!has_uncertain_) return;
+    const auto unclear = [&](const std::string& key) { return entries_.at(key).category == GuardEngine::kUncertainCategory; };
+    std::erase_if(insertion_order_, unclear);
+    std::erase_if(entries_, [](const auto& kv) { return kv.second.category == GuardEngine::kUncertainCategory; });
+    has_uncertain_ = false;
+    ++revision_;
+}
+
 void DecisionCache::remove(const std::string& context_cluster, const std::string& target, SqliteStore* db) {
     const std::string key = normalize_key(context_cluster, target);
     entries_.erase(key);
+    ++revision_;
     insertion_order_.erase(std::remove(insertion_order_.begin(), insertion_order_.end(), key), insertion_order_.end());
     if (db && db->is_open()) {
         db->delete_decision_cache_entry(to_lower_ascii(context_cluster), to_lower_ascii(target));

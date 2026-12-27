@@ -287,6 +287,18 @@ void GuardOverlayWindow::show_shield(const GuardShieldEvent& ev, bool immediate_
     if (animate) start_anim_timer();
 }
 
+void GuardOverlayWindow::update_shield(const GuardShieldEvent& ev) {
+    if (!visible_) return;
+    const GuardPrompt& a = current_.prompt;
+    const GuardPrompt& b = ev.prompt;
+    const bool same_card = a.title == b.title && a.meta == b.meta && a.message == b.message &&
+                           a.meter_used_sec == b.meter_used_sec && a.meter_limit_sec == b.meter_limit_sec;
+    current_ = ev; // an appeal is about what is on screen now
+    if (same_card) return;
+    layout_card();
+    paint_layered();
+}
+
 float GuardOverlayWindow::text_width(IDWriteTextFormat* fmt, const std::wstring& s) const {
     if (!dwrite_ || !fmt || s.empty()) return 0.0f;
     ComPtr<IDWriteTextLayout> layout;

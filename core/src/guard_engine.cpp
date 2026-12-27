@@ -1,10 +1,14 @@
 #include "lucent/guard_engine.hpp"
 #include "lucent/text_util.hpp"
 #include "lucent/activity.hpp"
+#include "lucent/categories.hpp"
 #include "lucent/sqlite_store.hpp"
 
 #include <algorithm>
 #include <cctype>
+#include <cstdlib>
+#include <string_view>
+#include <utility>
 
 namespace lucent {
 
@@ -21,6 +25,70 @@ std::string format_min_ratio(int64_t used_s, int64_t limit_s) {
     const int64_t um = used_s / 60;
     const int64_t lm = std::max<int64_t>(1, limit_s / 60);
     return std::to_string(um) + " / " + std::to_string(lm) + " min";
+}
+
+// Whether one of `words` stands in `s` on its own: "bus" is in "Bus times", not in "business".
+bool has_word(const std::string& s, std::initializer_list<std::string_view> words) {
+    const std::string lo = text::to_lower_ascii(s);
+    const auto part = [&](size_t i) { return i < lo.size() && std::isalnum(static_cast<unsigned char>(lo[i])) != 0; };
+    for (const std::string_view w : words) {
+        for (size_t at = lo.find(w); at != std::string::npos; at = lo.find(w, at + 1)) {
+            if (!(at > 0 && part(at - 1)) && !part(at + w.size())) return true;
+        }
+    }
+    return false;
+}
+
+// The host of a page address, without user name or port.
+std::string url_host(const std::string& url) {
+    const size_t scheme = url.find("://");
+    if (scheme == std::string::npos) return {};
+    std::string h = url.substr(scheme + 3, url.find_first_of("/?#", scheme + 3) - (scheme + 3));
+    if (const size_t at = h.rfind('@'); at != std::string::npos) h.erase(0, at + 1);
+    if (h.empty() || h.front() != '[') h.resize(std::min(h.find(':'), h.size()));
+    return text::to_lower_ascii(h);
+}
+
+// Pages a focus block has no business judging: this computer and the local network (a router, a dev server),
+// sign-in pages, and those Wi-Fi hotspots answer on. Blocking the last would keep the computer offline, and
+// with it everything "blocked until Gemini is reachable".
+bool is_infrastructure_page(const std::string& url) {
+    static const std::unordered_set<std::string> kHosts = {
+        "accounts.google.com", "login.microsoftonline.com", "login.microsoft.com", "login.live.com", "appleid.apple.com",
+        "captive.apple.com", "msftconnecttest.com", "www.msftconnecttest.com", "detectportal.firefox.com", "neverssl.com",
+        "connectivitycheck.gstatic.com"};
+    const std::string h = url_host(url);
+    if (h.empty()) return false;
+    if (kHosts.count(h) > 0 || h == "[::1]" || h.find('.') == std::string::npos) return true; // "localhost", "router"
+    for (const char* tail : {".localhost", ".local", ".lan", ".home.arpa", ".internal"}) if (h.ends_with(tail)) return true;
+    if (h.find_first_not_of("0123456789.") != std::string::npos) return false; // a name: "10.example.com"
+    const int a = std::atoi(h.c_str()), b = std::atoi(h.c_str() + h.find('.') + 1);
+    return a == 10 || a == 127 || (a == 192 && b == 168) || (a == 172 && b >= 16 && b <= 31) || (a == 169 && b == 254);
+}
+
+// What the block itself opens when it starts: its page (and what lies under it), app, file or package.
+bool is_launch_target(const std::string& launch_target, const GuardTarget& t) {
+    std::string want = text::to_lower_ascii(text::trim_ascii(launch_target));
+    std::erase(want, '"');
+    if (want.empty()) return false;
+    if (want.starts_with("http://") || want.starts_with("https://")) {
+        const auto plain = [](std::string u) {
+            u.erase(0, u.find("://") == std::string::npos ? 0 : u.find("://") + 3);
+            if (u.starts_with("www.")) u.erase(0, 4);
+            u.resize(std::min(u.find('#'), u.size()));
+            while (!u.empty() && u.back() == '/') u.pop_back();
+            return u;
+        };
+        const std::string page = plain(want), at = plain(text::to_lower_ascii(t.url));
+        if (at.empty() || !at.starts_with(page)) return false;
+        // A bare site opens only its front page: it must not let the whole site through
+        return at.size() == page.size() || (page.find('/') != std::string::npos && std::string_view("/?&").find(at[page.size()]) != std::string_view::npos);
+    }
+    if (!t.package.empty()) return want == text::to_lower_ascii(t.package);
+    if (const size_t args = want.find(".exe "); args != std::string::npos) want.resize(args + 4);
+    const std::string file = want.substr(want.find_last_of("\\/") + 1);
+    if (file.ends_with(".exe")) return !GuardEngine::is_browser_target(t) && file == text::to_lower_ascii(t.app_exe);
+    return file.size() > 4 && file.find('.') != std::string::npos && text::to_lower_ascii(t.window_title).find(file) != std::string::npos;
 }
 
 } // namespace
@@ -98,12 +166,16 @@ GuardPrompt GuardEngine::block_prompt(const GuardDecision& dec, const std::strin
     p.title = title;
     // A service matched only by a window title says so: that is the match a user may not expect
     std::string title_note;
-    if ((dec.source == "quota" || dec.source == "quota-focus") && dec.service_match.kind == MatchKind::Title) {
+    if (dec.source == "quota" && dec.service_match.kind == MatchKind::Title) {
         title_note = "Counted by its window title (\xE2\x80\x9C" + dec.service_match.text + "\xE2\x80\x9D).";
     }
     const auto with_note = [&](std::string m) {
-        if (!title_note.empty()) m += (m.empty() ? "" : " ") + title_note;
-        if (!muted_note.empty()) m += (m.empty() ? "" : " ") + muted_note;
+        for (const std::string& note : {title_note, muted_note}) {
+            if (note.empty()) continue;
+            // Reasons are written without a full stop: they get one before another sentence
+            if (!m.empty()) m += std::string_view(".!?").find(m.back()) == std::string_view::npos ? ". " : " ";
+            m += note;
+        }
         return m;
     };
     if (dec.source == "quota") {
@@ -130,29 +202,69 @@ std::optional<MatchedService> GuardEngine::find_matching_service(const std::vect
     return rule_match::find(rules, target);
 }
 
-bool GuardEngine::is_system_safe_app(const std::string& app_exe) {
-    const std::string e = text::to_lower_ascii(app_exe);
-    return contains_any(e, {"lucent.exe", "explorer.exe", "taskmgr.exe", "searchhost.exe",
-                            "shellexperiencehost.exe", "startmenuexperiencehost.exe",
-                            "lockapp.exe", "dwm.exe", "csrss.exe", "applicationframehost.exe",
-                            "systemsettings.exe"});
+bool GuardEngine::decided_by_app_rule(const std::vector<CategoryRule>& rules, const GuardTarget& target) {
+    for (const auto& r : rules) {
+        if (const RuleMatch m = rule_match::match(r.rules, target)) {
+            return m.kind == MatchKind::Exe || m.kind == MatchKind::Package;
+        }
+    }
+    return false;
 }
 
+bool GuardEngine::is_system_safe_app(const std::string& app_exe) {
+    static const std::unordered_set<std::string> kAlso = {
+        "dwm.exe", "csrss.exe", "applicationframehost.exe",
+        // Sign-in prompts, typing aids, accessibility and screenshots
+        "logonui.exe", "consent.exe", "credentialuibroker.exe", "textinputhost.exe", "tabtip.exe", "osk.exe", "magnify.exe",
+        "msiexec.exe", "openwith.exe", "pickerhost.exe", "searchapp.exe", "sechealthui.exe", "securityhealthhost.exe", "werfault.exe",
+        "narrator.exe", "voiceaccess.exe", "livecaptions.exe", "snippingtool.exe", "screenclippinghost.exe", "screensketch.exe",
+        // Password managers: being locked out of one locks out of everything else
+        "1password.exe", "bitwarden.exe", "keepass.exe", "keepassxc.exe", "lastpass.exe", "dashlane.exe", "enpass.exe",
+        "nordpass.exe", "proton pass.exe", "protonpass.exe", "com.x8bit.bitwarden", "com.onepassword.android",
+        "com.agilebits.onepassword", "com.lastpass.lpandroid", "com.dashlane", "proton.android.pass", "com.kunzisoft.keepass.free",
+        "com.kunzisoft.keepass.libre", "keepass2android.keepass2android", "io.enpass.app", "com.nordpass.android.app.password.manager"};
+    return ActivityTracker::is_shell_exe(app_exe) || kAlso.count(text::to_lower_ascii(app_exe)) > 0;
+}
+
+// What may be needed in an emergency, told by app or site, or by a word: too much is let through rather
+// than too little.
 bool GuardEngine::is_utility_target(const GuardTarget& target) {
-    const std::string e = text::to_lower_ascii(target.app_exe);
-    const std::string d = text::to_lower_ascii(target.domain);
-    const std::string t = text::to_lower_ascii(target.window_title);
-    // Android names mail, maps, calendar and banking apps by package
-    for (const char* id : {"com.google.android.gm", "com.google.android.apps.maps", "com.google.android.calendar",
-                           "com.samsung.android.email.provider", "com.yahoo.mobile.client.android.mail",
-                           "ch.protonmail.android"}) {
-        if (target.package == id) return true;
+    for (const std::string* s : {&target.window_title, &target.url, &target.domain}) {
+        if (text::to_lower_ascii(*s).find("maps") != std::string::npos || has_word(*s, {"metro", "bus", "buses"})) return true;
     }
-    return contains_any(e, {"calc", "calculator", "outlook", "thunderbird", "phoneexperiencehost", "notepad.exe",
-                            "bank", "paypal"}) ||
-           contains_any(d, {"mail.google.com", "calendar.google.com", "maps.google.com",
-                            "outlook.live.com", "outlook.office.com", "bank", "chase.com", "paypal.com"}) ||
-           contains_any(t, {"maps", "calendar", "inbox", "banking", "calculator", "transit"});
+    if (has_word(target.window_title, {"calendar", "inbox", "banking", "transit", "emergency", "hospital", "ambulance", "pharmacy"})) return true;
+    if (is_web_target(target)) {
+        const std::string host = text::to_lower_ascii(target.domain);
+        if (host.empty()) return false;
+        const auto on = [&](std::string_view site) {
+            return host == site || (host.size() > site.size() && host.ends_with(site) && host[host.size() - site.size() - 1] == '.');
+        };
+        for (const char* site : {"mail.google.com", "outlook.live.com", "outlook.office.com", "outlook.office365.com",
+                                 "mail.yahoo.com", "mail.proton.me", "calendar.google.com", "calendar.proton.me",
+                                 "openstreetmap.org", "citymapper.com",
+                                 "moovitapp.com", "transitapp.com", "chase.com", "paypal.com"}) {
+            if (on(site)) return true;
+        }
+        // "hdfcbank.com", "bankofamerica.com": a name in the address that starts or ends with "bank"
+        for (size_t at = 0; at < host.size();) {
+            const size_t dot = std::min(host.find('.', at), host.size());
+            const std::string_view label = std::string_view(host).substr(at, dot - at);
+            if (dot < host.size() && (label.starts_with("bank") || label.ends_with("bank"))) return true;
+            at = dot + 1;
+        }
+        return false;
+    }
+    const std::string app = text::to_lower_ascii(!target.package.empty() ? target.package : target.app_exe);
+    if (!target.package.empty()) {
+        // Android names mail, maps, calendar and banking apps by package
+        return contains_any(app, {"com.google.android.gm", ".maps", ".calendar", ".email", "android.mail", "protonmail",
+                                  "outlook", "thunderbird", "calculator", "citymapper", "moovit", "transit", "com.waze",
+                                  "bank", "paypal"});
+    }
+    static const std::unordered_set<std::string> kApps = {
+        "calc.exe", "calculator.exe", "calculatorapp.exe", "win32calc.exe", "outlook.exe", "olk.exe", "hxoutlook.exe",
+        "hxcalendarappimm.exe", "thunderbird.exe", "phoneexperiencehost.exe", "notepad.exe", "maps.exe"};
+    return kApps.count(app) > 0 || contains_any(app, {"bank", "paypal"});
 }
 
 bool GuardEngine::is_browser_target(const GuardTarget& target) {
@@ -181,8 +293,9 @@ std::string GuardEngine::build_cache_target(const GuardTarget& target) {
     if (!target.domain.empty()) {
         return target.window_title.empty() ? target.domain : (target.domain + " " + target.window_title);
     }
+    // Two apps can show the same title ("Settings"): a verdict is of one app's window
     if (!target.window_title.empty()) {
-        return target.window_title;
+        return (is_browser_target(target) || target.app_exe.empty()) ? target.window_title : target.app_exe + " | " + target.window_title;
     }
     return target.app_exe;
 }
@@ -199,11 +312,13 @@ GuardTarget GuardEngine::enrich_target(const GuardTarget& target) {
     }
     if (enriched.domain.empty() && !enriched.window_title.empty()) {
         enriched.domain = ActivityTracker::infer_domain_from_title(enriched.app_exe, enriched.window_title);
-        if (enriched.domain.empty() && enriched.window_title.find('.') != std::string::npos) {
-            enriched.domain = ActivityTracker::extract_domain_from_url(enriched.window_title);
-        }
     }
     return enriched;
+}
+
+bool BlockLog::is_new(const std::string& key, int64_t now_epoch_s) {
+    std::erase_if(seen_, [&](const auto& kv) { return now_epoch_s - kv.second > kGapSec; });
+    return !std::exchange(seen_[key], now_epoch_s);
 }
 
 GuardEntry GuardEngine::resolve_tier3_entry(GuardEntry entry) {
@@ -214,6 +329,15 @@ GuardEntry GuardEngine::resolve_tier3_entry(GuardEntry entry) {
     return entry;
 }
 
+// Asked in this order; the first that knows decides:
+//   always allowed (Windows itself, Utility Access, the block's whitelist, the browser's own pages)
+//   an approved appeal
+//   the daily limit
+//   outside a guarding block: allowed
+//   what the block opens itself, and sign-in and local pages
+//   in a Focused Hobby or Fun block: drift, and nothing else
+//   the saved verdict, drift, the block's own kind of app or site
+//   Gemini, allowed while it is asked and blocked while it cannot be
 GuardDecision GuardEngine::evaluate(const GuardTarget& target,
                                     const ActiveSession& session,
                                     const std::vector<CategoryRule>& rules,
@@ -222,185 +346,94 @@ GuardDecision GuardEngine::evaluate(const GuardTarget& target,
                                     bool utility_unlocked,
                                     const std::unordered_set<std::string>* offline_blocked) {
     GuardDecision out{};
-
-    // 0. Never block Lucent itself or core OS shell
-    if (is_system_safe_app(target.app_exe)) {
-        out.verdict = GuardVerdict::Allow;
-        out.source = "system";
-        out.reason = "Allowed (system application)";
+    const auto decide = [&out](GuardVerdict v, std::string source, std::string reason, float confidence = 1.0f) {
+        out.verdict = v;
+        out.source = std::move(source);
+        out.reason = std::move(reason);
+        out.confidence = confidence;
         return out;
+    };
+    constexpr GuardVerdict kAllow = GuardVerdict::Allow, kBlock = GuardVerdict::Block;
+    const auto percent = [](float c) { return " (" + std::to_string(static_cast<int>(c * 100.0f)) + "%)"; };
+
+    if (is_system_safe_app(target.app_exe)) return decide(kAllow, "system", "Allowed (system application)");
+    const GuardTarget t = enrich_target(target);
+    if (utility_unlocked && is_utility_target(t)) return decide(kAllow, "utility-unlock", "Allowed during Utility Access window");
+
+    const bool guarding = session_guards(session);
+    const bool drift_only = session_guards_drift(session);
+    // What the whitelist excludes is not blocked by that alone: it is judged below like anything else
+    if (session.active && (session.running || guarding) && rule_match::match_allowed(session.allowed, t)) {
+        return decide(kAllow, "task-whitelist", "Allowed by task whitelist");
     }
 
-    const GuardTarget enriched = enrich_target(target);
-
-    // 1. Utility Access (30 min emergency utility unlock)
-    if (utility_unlocked && is_utility_target(enriched)) {
-        out.verdict = GuardVerdict::Allow;
-        out.source = "utility-unlock";
-        out.reason = "Allowed during Utility Access window";
-        return out;
-    }
-
-    const bool strict_block_active =
-        session.active && session.running &&
-        (session.strictness == Strictness::L2_Focused || session.strictness == Strictness::L3_Lockdown) &&
-        session.bucket == LifeBucket::Work;
-
-    const bool browser = is_browser_target(enriched);
-    // The app as activity records it: the package on Android, where a browser's app_exe is "browser"
-    const std::string& app = enriched.package.empty() ? enriched.app_exe : enriched.package;
-
-    // 1b. Per-Block App Whitelist (runs ahead of Service Quotas, Drift rules, and Tier 3/4 AI).
-    // What it excludes is not blocked by that alone: it is judged below like anything else.
-    if (session.active && session.running && rule_match::match_allowed(session.allowed, enriched)) {
-        out.verdict = GuardVerdict::Allow;
-        out.confidence = 1.0f;
-        out.source = "task-whitelist";
-        out.reason = "Allowed by task whitelist";
-        return out;
-    }
-
-    // 1c. Browser UI pages without web content (new tab, add-ons, settings). A limit on the browser
-    // app itself still counts there.
-    const auto service = find_matching_service(rules, enriched);
+    // New tab, add-ons, settings. A limit on the browser app itself still counts there.
+    const auto service = find_matching_service(rules, t);
     const bool app_limited = service && (service->match.kind == MatchKind::Exe || service->match.kind == MatchKind::Package);
-    if (browser && !app_limited && enriched.url.empty() && ActivityTracker::is_browser_internal_title(enriched.window_title)) {
-        out.verdict = GuardVerdict::Allow;
-        out.confidence = 1.0f;
-        out.source = "local-allow";
-        out.reason = "Allowed (browser page)";
-        return out;
+    if (is_browser_target(t) && !app_limited && t.url.empty() && ActivityTracker::is_browser_internal_title(t.window_title)) {
+        return decide(kAllow, "local-allow", "Allowed (browser page)");
     }
-
-    const std::string ctx = session_context_cluster(session);
-    const std::string cache_target = build_cache_target(enriched);
-    out.cache_target = cache_target;
 
     // Nothing identifiable to judge: never look up, check, or cache an empty target
-    if (cache_target.empty()) {
-        out.verdict = GuardVerdict::Allow;
-        out.confidence = 1.0f;
-        out.source = "local-allow";
-        out.reason = "Allowed (no window details)";
-        return out;
+    const std::string ctx = session_context_cluster(session);
+    out.cache_target = build_cache_target(t);
+    if (out.cache_target.empty()) return decide(kAllow, "local-allow", "Allowed (no window details)");
+
+    const auto cached = cache.lookup(ctx, out.cache_target);
+    // An appeal is approved for the page: its title may change (a counter, a playing song) without undoing it
+    const auto pinned = (cached && cached->pinned) || t.url.empty() ? cached : cache.lookup(ctx, DecisionCache::page_of(out.cache_target));
+    if (pinned && pinned->pinned) {
+        const std::string source = pinned->source.empty() ? "cache" : pinned->source;
+        return decide(pinned->verdict, source, pinned->verdict == kBlock ? "Blocked (pinned rule)"
+                                             : source == "hydrogen" ? "Allowed on appeal for this page" : "Allowed (pinned for this block)", pinned->confidence);
     }
 
-    // 2. Check cached / pinned exact-page override first if active
-    const auto cached = cache.lookup(ctx, cache_target);
-    if (cached.has_value() && cached->pinned) {
-        out.verdict = cached->verdict;
-        out.confidence = cached->confidence;
-        out.source = cached->source.empty() ? "cache" : cached->source;
-        out.reason = (cached->verdict == GuardVerdict::Allow)
-            ? (out.source == "hydrogen" ? "Allowed on appeal for this page" : "Allowed (pinned for this block)")
-            : "Blocked (pinned rule)";
-        return out;
+    if (service) {
+        const CategoryRule& svc = service->service;
+        const auto used = used_sec_by_rule.find(svc.id);
+        out.matched_service_id = svc.id;
+        out.matched_service_name = svc.name;
+        out.service_match = service->match;
+        out.quota_used_sec = used != used_sec_by_rule.end() ? used->second : 0;
+        out.quota_limit_sec = svc.daily_limit_sec;
+        const std::string ratio = format_min_ratio(out.quota_used_sec, svc.daily_limit_sec);
+        if (svc.daily_limit_sec <= 0) return decide(kBlock, "quota", svc.name + " is blocked (0 min limit)");
+        if (out.quota_used_sec >= svc.daily_limit_sec) return decide(kBlock, "quota", svc.name + " daily limit reached (" + ratio + ")");
+        if (!guarding && !drift_only) return decide(kAllow, "quota", "Matched " + svc.name + " (" + ratio + " used)");
     }
 
-    // 3. Tier 0: the matching rule's daily limit
-    if (const auto& hit = service) {
-        const CategoryRule* svc = &hit->service;
-        int64_t used_s = 0;
-        if (auto it = used_sec_by_rule.find(svc->id); it != used_sec_by_rule.end()) {
-            used_s = it->second;
-        }
-        out.matched_service_id = svc->id;
-        out.matched_service_name = svc->name;
-        out.service_match = hit->match;
-        out.quota_used_sec = used_s;
-        out.quota_limit_sec = svc->daily_limit_sec;
+    // The app as activity records it: the package on Android, where a browser's app_exe is "browser"
+    const ClassifiedActivity cls = ActivityTracker::classify(t.package.empty() ? t.app_exe : t.package, t.window_title, t.domain, t.url, false, rules);
+    if (!guarding && !drift_only) return decide(kAllow, "local-allow", "Allowed (" + cls.category + ", no matching limit or strict block)");
 
-        if (svc->daily_limit_sec <= 0) {
-            out.verdict = GuardVerdict::Block;
-            out.confidence = 1.0f;
-            out.source = "quota";
-            out.reason = svc->name + " is blocked (0 min limit)";
-            return out;
-        }
-        if (used_s >= svc->daily_limit_sec) {
-            out.verdict = GuardVerdict::Block;
-            out.confidence = 1.0f;
-            out.source = "quota";
-            out.reason = svc->name + " daily limit reached (" + format_min_ratio(used_s, svc->daily_limit_sec) + ")";
-            return out;
-        }
-        if (strict_block_active) {
-            out.verdict = GuardVerdict::Block;
-            out.confidence = 1.0f;
-            out.source = "quota-focus";
-            out.reason = svc->name + " blocked during " + session.title + " (" + strictness_label(session.strictness) + ")";
-            return out;
-        }
+    if (is_launch_target(session.launch_target, t)) return decide(kAllow, "local-allow", "Allowed (opened by this block)");
+    if (is_infrastructure_page(t.url)) return decide(kAllow, "local-allow", "Allowed (sign-in or local page)");
 
-        out.verdict = GuardVerdict::Allow;
-        out.confidence = 1.0f;
-        out.source = "quota";
-        out.reason = "Matched " + svc->name + " (" + format_min_ratio(used_s, svc->daily_limit_sec) + " used)";
-        return out;
+    if (cached && guarding) {
+        const std::string source = cached->source.empty() ? "cache" : cached->source;
+        return decide(cached->verdict, source,
+                      (cached->verdict == kAllow ? "Allowed by " + source
+                       : cached->category == kUncertainCategory ? std::string("Unclear if this is on task") : std::string("Not on task")) + percent(cached->confidence),
+                      cached->confidence);
     }
 
-    // 4. Active Focused / Lockdown block enforcement
-    if (strict_block_active) {
-        if (cached.has_value()) {
-            out.verdict = cached->verdict;
-            out.confidence = cached->confidence;
-            out.source = cached->source.empty() ? "cache" : cached->source;
-            if (cached->verdict == GuardVerdict::Block && cached->category == kUncertainCategory) {
-                out.reason = "Unclear if this is on task (" +
-                             std::to_string(static_cast<int>(cached->confidence * 100.0f)) + "%)";
-                return out;
-            }
-            out.reason = (cached->verdict == GuardVerdict::Allow)
-                ? ("Allowed by " + out.source + " (" + std::to_string(static_cast<int>(cached->confidence * 100.0f)) + "%)")
-                : ("Blocked by " + out.source + " (" + std::to_string(static_cast<int>(cached->confidence * 100.0f)) + "%)");
-            return out;
-        }
+    // A limit names a whole site and matches before the drift rules, so those are looked at on their own
+    const bool drift = cls.category == categories::kDrift || (service && std::any_of(rules.begin(), rules.end(), [&](const CategoryRule& r) {
+        return r.category == categories::kDrift && rule_match::match(r.rules, t);
+    }));
+    if (drift) return decide(kBlock, "tier0-drift", "Mindless Drift blocked during " + session.title + " (" + strictness_label(session.strictness) + ")");
 
-        const ClassifiedActivity cls = ActivityTracker::classify(
-            app, enriched.window_title, enriched.domain, enriched.url, false, rules);
-        if (cls.category == "Mindless Drift") {
-            out.verdict = GuardVerdict::Block;
-            out.confidence = 1.0f;
-            out.source = "tier0-drift";
-            out.reason = "Mindless Drift blocked during " + session.title + " (" + strictness_label(session.strictness) + ")";
-            return out;
-        }
-        // A Work rule allows what it names, whole sites included. Pages no rule covers go to Tier 3.
-        if (cls.category == "Work" || cls.category == "System") {
-            out.verdict = GuardVerdict::Allow;
-            out.confidence = 1.0f;
-            out.source = "local-allow";
-            out.reason = "Allowed (" + cls.category + ")";
-            return out;
-        }
+    if (drift_only) return decide(kAllow, service ? "quota" : "local-allow", "Allowed (not Mindless Drift)");
 
-        // Ambiguous target whose Tier 3 check failed: block until Gemini is reachable (never cached)
-        if (offline_blocked && offline_blocked->count(DecisionCache::normalize_key(ctx, cache_target)) > 0) {
-            out.verdict = GuardVerdict::Block;
-            out.confidence = 1.0f;
-            out.source = "offline";
-            out.needs_ai_check = true; // keep retrying so a successful check lifts the block
-            out.reason = "Offline \xE2\x80\x94 blocked until Gemini is reachable";
-            return out;
-        }
+    // A rule of the block's own kind allows what it names, whole sites included, unless it has a limit
+    const bool own_kind = session.bucket == LifeBucket::Work ? cls.category == "Work" : (cls.category != "Uncategorized" && cls.bucket == session.bucket);
+    if (cls.category == "System" || (own_kind && !service)) return decide(kAllow, "local-allow", "Allowed (" + cls.category + ")");
 
-        // Ambiguous app/site during Focused/Lockdown: allow locally while flagging optional async Gemini check
-        out.verdict = GuardVerdict::Allow;
-        out.confidence = 0.5f;
-        out.source = "local-allow";
-        out.needs_ai_check = true;
-        out.reason = "Allowed locally (" + cls.category + "; no matching limit)";
-        return out;
+    out.needs_ai_check = true; // while blocked too, so the first check that succeeds lifts it
+    if (offline_blocked && offline_blocked->count(DecisionCache::normalize_key(ctx, out.cache_target)) > 0) {
+        return decide(kBlock, "offline", "Offline \xE2\x80\x94 blocked until Gemini is reachable");
     }
-
-    // 5. No active strict block and no exceeded service limit
-    const ClassifiedActivity cls = ActivityTracker::classify(
-        app, enriched.window_title, enriched.domain, enriched.url, false, rules);
-    out.verdict = GuardVerdict::Allow;
-    out.confidence = 1.0f;
-    out.source = "local-allow";
-    out.reason = "Allowed (" + cls.category + " — no matching limit or strict block)";
-    return out;
+    return decide(kAllow, "local-allow", "Allowed locally (" + cls.category + (service ? "; within its daily limit)" : "; no matching limit)"), 0.5f);
 }
 
 std::optional<UsageSpan> GuardEngine::tick_usage_span(int64_t now_epoch_s,

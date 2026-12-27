@@ -7,7 +7,9 @@
 #include <cctype>
 #include <ctime>
 #include <sstream>
+#include <string_view>
 #include <unordered_map>
+#include <unordered_set>
 
 namespace lucent {
 
@@ -36,25 +38,17 @@ std::string trim_copy(const std::string& s) {
 } // namespace
 
 bool ActivityTracker::is_browser_exe(const std::string& app_exe) {
-    const std::string e = to_lower_ascii(app_exe);
-    return contains_any(e, {"chrome.exe", "msedge.exe", "firefox.exe", "brave.exe",
-                            "opera.exe", "vivaldi.exe", "arc.exe", "zen.exe",
-                            "waterfox.exe", "librewolf.exe", "chromium.exe"});
+    static const std::unordered_set<std::string> kBrowsers = {
+        "chrome.exe", "msedge.exe", "firefox.exe", "brave.exe", "opera.exe", "vivaldi.exe", "arc.exe", "zen.exe",
+        "waterfox.exe", "librewolf.exe", "chromium.exe", "floorp.exe", "thorium.exe", "helium.exe"};
+    return kBrowsers.count(to_lower_ascii(app_exe)) > 0;
 }
 
-bool ActivityTracker::is_sensitive_window(const std::string& app_exe,
-                                          const std::string& window_title,
-                                          const std::string& url) {
-    // The one privacy list: activity redaction, browser heartbeats and keystroke telemetry all
-    // call this, so a private window can never be redacted in one place but logged in another.
-    // "password" in a title is deliberately broad: over-redacting is the safe failure.
-    const std::string e = to_lower_ascii(app_exe);
-    const std::string t = to_lower_ascii(window_title);
-    const std::string u = to_lower_ascii(url);
-    return contains_any(e, {"keepass", "1password", "bitwarden", "lastpass", "dashlane"}) ||
-           contains_any(t, {"inprivate", "incognito", "private browsing", "password",
-                            "bitwarden", "keepass", "lastpass", "dashlane"}) ||
-           contains_any(u, {"chrome://", "edge://", "about:private"});
+bool ActivityTracker::is_shell_exe(const std::string& app_exe) {
+    static const std::unordered_set<std::string> kShell = {
+        "lucent.exe", "explorer.exe", "searchhost.exe", "shellexperiencehost.exe", "startmenuexperiencehost.exe",
+        "taskmgr.exe", "lockapp.exe", "systemsettings.exe"};
+    return kShell.count(to_lower_ascii(app_exe)) > 0;
 }
 
 std::string ActivityTracker::extract_domain_from_url(const std::string& url) {
@@ -78,7 +72,8 @@ std::string ActivityTracker::extract_domain_from_url(const std::string& url) {
 std::string ActivityTracker::clean_browser_title(const std::string& window_title) {
     static const char* kBrowserNames[] = {
         "zen browser", "zen", "mozilla firefox", "firefox", "google chrome", "chrome", "chromium",
-        "microsoft edge", "edge", "brave", "vivaldi", "opera", "librewolf", "waterfox", "arc"};
+        "microsoft edge", "edge", "brave", "vivaldi", "opera", "librewolf", "waterfox", "arc",
+        "floorp", "ablaze floorp", "thorium", "helium"};
     // " — " (em dash), " – " (en dash), " - "
     static const char* kSeparators[] = {" \xE2\x80\x94 ", " \xE2\x80\x93 ", " - "};
 
@@ -86,6 +81,9 @@ std::string ActivityTracker::clean_browser_title(const std::string& window_title
         // Edge writes "Microsoft\u200B Edge"; drop zero-width spaces before comparing
         for (size_t p; (p = s.find("\xE2\x80\x8B")) != std::string::npos;) s.erase(p, 3);
         s = to_lower_ascii(trim_copy(s));
+        for (const std::string_view mark : {" (incognito)", " (private)", " (inprivate)", " private browsing", " (private browsing)"}) {
+            if (s.ends_with(mark)) s.resize(s.size() - mark.size());
+        }
         for (const char* n : kBrowserNames) {
             if (s == n) return true;
         }
@@ -106,6 +104,8 @@ std::string ActivityTracker::clean_browser_title(const std::string& window_title
     }
     if (cut != std::string::npos && is_browser_name(t.substr(cut + sep_len))) {
         t = trim_copy(t.substr(0, cut));
+        constexpr std::string_view kEdgePrivate = " - [InPrivate]";
+        if (t.ends_with(kEdgePrivate)) t = trim_copy(t.substr(0, t.size() - kEdgePrivate.size()));
     }
 
     // Leading unread counter: "(3) Inbox" / "(12) YouTube"
@@ -119,6 +119,30 @@ std::string ActivityTracker::clean_browser_title(const std::string& window_title
     return t;
 }
 
+bool ActivityTracker::same_page_title(const std::string& window_title, const std::string& page_title) {
+    std::string win = clean_browser_title(window_title);
+    const std::string page = clean_browser_title(page_title);
+    if (win == page || (!page_title.empty() && window_title.rfind(page_title, 0) == 0)) return true;
+    // Windows and browsers cut very long titles short, so one may be only the start of the other
+    for (const char* dots : {"\xE2\x80\xA6", "..."}) {
+        if (win.ends_with(dots)) win.resize(win.size() - std::char_traits<char>::length(dots));
+    }
+    constexpr size_t kLong = 200;
+    const size_t n = std::min(win.size(), page.size());
+    return n >= kLong && win.compare(0, n, page, 0, n) == 0;
+}
+
+bool ActivityTracker::is_private_browser_title(const std::string& window_title) {
+    const std::string t = to_lower_ascii(window_title);
+    if (t.find("[inprivate]") != std::string::npos) return true;
+    size_t tail = 0; // after the last separator: "Page - Google Chrome (Incognito)"
+    for (const char* sep : {" \xE2\x80\x94 ", " \xE2\x80\x93 ", " - "}) {
+        const size_t p = t.rfind(sep);
+        if (p != std::string::npos) tail = std::max(tail, p);
+    }
+    return contains_any(t.substr(tail), {"inprivate", "incognito", "private browsing"});
+}
+
 bool ActivityTracker::is_browser_internal_title(const std::string& cleaned_title) {
     const std::string t = to_lower_ascii(trim_copy(cleaned_title));
     if (t.empty()) return true;
@@ -127,7 +151,7 @@ bool ActivityTracker::is_browser_internal_title(const std::string& cleaned_title
         return true;
     }
     static const char* kInternal[] = {
-        "new tab", "new private tab", "add-ons manager", "extensions", "settings", "preferences",
+        "new tab", "new private tab", "new incognito tab", "new inprivate tab", "add-ons manager", "extensions", "settings", "preferences",
         "downloads", "history", "library", "bookmarks", "bookmarks manager", "passwords",
         "password manager", "advanced preferences", "firefox view", "start page", "speed dial"};
     for (const char* n : kInternal) {
@@ -137,68 +161,46 @@ bool ActivityTracker::is_browser_internal_title(const std::string& cleaned_title
 }
 
 std::string ActivityTracker::infer_domain_from_title(const std::string& app_exe, const std::string& window_title) {
-    if (!is_browser_exe(app_exe) || window_title.empty()) return {};
-    const std::string t = to_lower_ascii(window_title);
+    if (!is_browser_exe(app_exe)) return {};
+    const std::string t = to_lower_ascii(clean_browser_title(window_title));
+    if (t.empty()) return {};
 
-    // Direct domain inside title (e.g., "docs.rs", "github.com")
-    static const std::pair<const char*, const char*> kKnownSites[] = {
-        {"youtube", "youtube.com"},
-        {"github", "github.com"},
-        {"gitlab", "gitlab.com"},
-        {"stackoverflow", "stackoverflow.com"},
-        {"stack overflow", "stackoverflow.com"},
-        {"reddit", "reddit.com"},
-        {"twitter", "x.com"},
-        {" / x", "x.com"},
-        {"x.com", "x.com"},
-        {"tiktok", "tiktok.com"},
-        {"instagram", "instagram.com"},
-        {"twitch", "twitch.tv"},
-        {"netflix", "netflix.com"},
-        {"crunchyroll", "crunchyroll.com"},
-        {"discord", "discord.com"},
-        {"gmail", "mail.google.com"},
-        {"google docs", "docs.google.com"},
-        {"google sheets", "sheets.google.com"},
-        {"google drive", "drive.google.com"},
-        {"google calendar", "calendar.google.com"},
-        {"notion", "notion.so"},
-        {"wikipedia", "wikipedia.org"},
-        {"arxiv", "arxiv.org"},
-        {"mit ocw", "ocw.mit.edu"},
-        {"leetcode", "leetcode.com"},
-        {"figma", "figma.com"},
-        {"hacker news", "news.ycombinator.com"},
-        {"chatgpt", "chatgpt.com"},
-        {"claude", "claude.ai"},
-        {"gemini", "gemini.google.com"},
-        {"spotify", "open.spotify.com"},
-        {"amazon", "amazon.com"},
-        {"linkedin", "linkedin.com"},
-        {"whatsapp", "web.whatsapp.com"},
-        {"telegram", "web.telegram.org"}
-    };
-    for (const auto& [needle, dom] : kKnownSites) {
-        if (t.find(needle) != std::string::npos) return dom;
-    }
-
-    // Check for explicit token containing a dot (like "sqlite.org" or "develop.kde.org")
-    std::istringstream iss(t);
-    std::string tok;
-    while (iss >> tok) {
-        while (!tok.empty() && !std::isalnum(static_cast<unsigned char>(tok.front()))) tok.erase(tok.begin());
-        while (!tok.empty() && !std::isalnum(static_cast<unsigned char>(tok.back()))) tok.pop_back();
-        const size_t dot = tok.find('.');
-        if (dot != std::string::npos && dot > 0 && dot + 2 < tok.size()) {
-            const std::string tld = tok.substr(tok.rfind('.') + 1);
-            if (tld == "com" || tld == "org" || tld == "net" || tld == "io" ||
-                tld == "dev" || tld == "edu" || tld == "gov" || tld == "ai" ||
-                tld == "tv" || tld == "gg" || tld == "rs" || tld == "app") {
-                return strip_www(tok);
-            }
+    // Sites sign their titles at the end ("Lecture 1 - YouTube"). A name anywhere else is what the page is about.
+    size_t cut = 0;
+    bool slash = false;
+    for (const char* sep : {" \xE2\x80\x94 ", " \xE2\x80\x93 ", " - ", " | ", " / ", " \xC2\xB7 ", " \xE2\x80\xA2 "}) {
+        const size_t p = t.rfind(sep);
+        if (p == std::string::npos) continue;
+        const size_t after = p + std::char_traits<char>::length(sep);
+        if (after > cut) {
+            cut = after;
+            slash = std::string_view(sep) == " / ";
         }
     }
-    return {};
+    const std::string name = trim_copy(t.substr(cut));
+
+    static const std::unordered_map<std::string, const char*> kSites = {
+        {"youtube", "youtube.com"}, {"youtube music", "music.youtube.com"}, {"github", "github.com"},
+        {"gitlab", "gitlab.com"}, {"stack overflow", "stackoverflow.com"}, {"reddit", "reddit.com"},
+        {"the heart of the internet", "reddit.com"}, {"twitter", "x.com"}, {"tiktok", "tiktok.com"},
+        {"make your day", "tiktok.com"}, {"instagram", "instagram.com"},
+        {"instagram photos and videos", "instagram.com"}, {"facebook", "facebook.com"}, {"threads", "threads.net"},
+        {"twitch", "twitch.tv"}, {"netflix", "netflix.com"}, {"crunchyroll", "crunchyroll.com"},
+        {"discord", "discord.com"}, {"gmail", "mail.google.com"}, {"google docs", "docs.google.com"},
+        {"google sheets", "sheets.google.com"}, {"google drive", "drive.google.com"},
+        {"google calendar", "calendar.google.com"}, {"google maps", "maps.google.com"},
+        {"outlook", "outlook.live.com"}, {"openstreetmap", "openstreetmap.org"}, {"paypal", "paypal.com"},
+        {"notion", "notion.so"}, {"wikipedia", "wikipedia.org"}, {"mit opencourseware", "ocw.mit.edu"},
+        {"leetcode", "leetcode.com"}, {"figma", "figma.com"}, {"hacker news", "news.ycombinator.com"},
+        {"chatgpt", "chatgpt.com"}, {"claude", "claude.ai"}, {"gemini", "gemini.google.com"},
+        {"google gemini", "gemini.google.com"}, {"spotify", "open.spotify.com"}, {"amazon", "amazon.com"},
+        {"linkedin", "linkedin.com"}, {"whatsapp", "web.whatsapp.com"}, {"telegram web", "web.telegram.org"}};
+    if (const auto it = kSites.find(name); it != kSites.end()) return it->second;
+    if (slash && name == "x") return "x.com"; // "Home / X"
+
+    // An address standing for the title ("sqlite.org", or "reddit.com/r/cpp" while a page loads)
+    const std::string host = name.substr(0, name.find('/'));
+    return rule_match::looks_like_domain(host) ? strip_www(host) : std::string();
 }
 
 const CategoryRule* ActivityTracker::find_rule(const std::vector<CategoryRule>& rules,
@@ -229,10 +231,7 @@ ClassifiedActivity ActivityTracker::classify(const std::string& app_exe,
         return {r->category.empty() ? "Work" : r->category, r->bucket};
     }
     // Lucent and the OS shell are not a category anyone chooses, so they are not a rule
-    const std::string e = to_lower_ascii(app_exe);
-    if (e == "com.lucent.app" ||
-        contains_any(e, {"lucent.exe", "explorer.exe", "searchhost.exe", "shellexperiencehost.exe",
-                         "startmenuexperiencehost.exe", "taskmgr.exe", "lockapp.exe", "systemsettings.exe"})) {
+    if (app_exe == "com.lucent.app" || is_shell_exe(app_exe)) {
         return {"System", LifeBucket::Work};
     }
     return {"Uncategorized", LifeBucket::Rest};
@@ -249,18 +248,7 @@ std::optional<ActivityEvent> ActivityTracker::on_sample(const ActivitySample& sa
     std::string url = sample.is_afk ? "" : sample.url;
 
     if (!sample.is_afk) {
-        if (is_sensitive_window(exe, title, url)) {
-            title = "Private window";
-            dom.clear();
-            url.clear();
-        } else {
-            if (dom.empty() && !url.empty()) {
-                dom = extract_domain_from_url(url);
-            }
-            if (dom.empty()) {
-                dom = infer_domain_from_title(exe, title);
-            }
-        }
+        if (dom.empty() && !url.empty()) dom = extract_domain_from_url(url);
         if (exe.empty()) exe = "Windows";
     }
 
@@ -839,10 +827,11 @@ ProgressSummary ActivityTracker::compute_progress(int64_t now_epoch_s,
     out.consistency_pct = (out.qualified_days * 100 + rolling_win / 2) / rolling_win;
     out.goal_met = (target_pct > 0 && out.qualified_days >= out.consistency_target_days);
 
-    // 14-day chronological Chosen Life Momentum chart (oldest -> today)
-    out.daily_14d.reserve(14);
-    for (int i = 13; i >= 0; --i) {
-        out.daily_14d.push_back(build_day_point(i));
+    // Chosen Life Momentum chart (oldest -> today): the selected range, with a week around Today
+    const int chart_days = (is_all_time || clamped_range > 7) ? 30 : 7;
+    out.daily.reserve(static_cast<size_t>(chart_days));
+    for (int i = chart_days - 1; i >= 0; --i) {
+        out.daily.push_back(build_day_point(i));
     }
 
     return out;

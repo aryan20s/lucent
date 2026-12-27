@@ -29,6 +29,7 @@ LifeBucket bucket_of(int index) noexcept;
 // names a fixed list cannot know ("gimp-2.10.exe").
 std::vector<CategoryRule> default_rules(const std::vector<std::string>& seen_apps = {});
 
+
 // The name shown for a rule saved without one: the first thing it matches ("Discord", "ocw.mit.edu").
 std::string default_name(const MatchRules& rules);
 

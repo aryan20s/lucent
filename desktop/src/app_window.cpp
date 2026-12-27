@@ -58,17 +58,8 @@ AppWindow::AppWindow(bool use_memory_db) : memory_db_(use_memory_db), sched_(db_
     qpc_freq_ = std::max<int64_t>(1, static_cast<int64_t>(P::den / P::num));
     last_qpc_ = qpc_now();
 
-    const std::string db_path = use_memory_db ? std::string(":memory:") : PlatformWin::default_db_path();
-    db_.open(db_path, /*seed_if_empty=*/false);
-    if (db_.add_default_category_rules()) db_.reclassify_activity_events(db_.list_category_rules());
-    settings_ = db_.load_settings();
-    sched_.set_reset_hour(settings_.daily_reset_hour);
-    const std::string day_b = sched_.day_bucket(now_epoch());
-    telemetry_ = db_.load_telemetry(day_b);
-    guard_cache_.load_from_store(db_);
-    refresh_gemini_key_status();
-    sched_.sync_from_store(now_epoch());
-    reload_cache();
+    audio_muter_.on_change([this](const std::vector<std::string>& exes) { db_.save_muted_apps(exes); });
+    open_database(use_memory_db ? std::string(":memory:") : PlatformWin::default_db_path());
 
     comp_pad_ = settings_.default_pad;
     comp_pad_.seed = PadSynth::random_seed();
@@ -78,9 +69,31 @@ AppWindow::AppWindow(bool use_memory_db) : memory_db_(use_memory_db), sched_(db_
     key_rects_.reserve(30);
 }
 
+std::wstring AppWindow::database_problem() const {
+    return L"The data file could not be opened, so nothing would be saved.\n\n" + to_wide(db_path_) + L"\n" + to_wide(db_.last_error()) +
+           L"\n\nClose any program that is using the file, then select Retry.";
+}
+
+bool AppWindow::open_database(const std::string& path) {
+    db_path_ = path;
+    if (!db_.open(path, /*seed_if_empty=*/false)) return false;
+    if (db_.add_default_category_rules()) db_.reclassify_activity_events(db_.list_category_rules());
+    settings_ = db_.load_settings();
+    sched_.set_reset_hour(settings_.daily_reset_hour);
+    const std::string day_b = sched_.day_bucket(now_epoch());
+    if (end_off_duty_if_over(settings_, day_b)) db_.save_settings(settings_);
+    telemetry_ = db_.load_telemetry(day_b);
+    guard_cache_.load_from_store(db_);
+    refresh_gemini_key_status();
+    audio_muter_.restore(db_.list_muted_apps());
+    sched_.restore_session(now_epoch());
+    reload_cache();
+    return true;
+}
+
 AppWindow::~AppWindow() {
     try {
-        if (ai_alive_) ai_alive_->store(false);
+        ai_->close();
         audio_muter_.unmute_all();
         flush_dirty_state(/*finalize_open_intervals=*/true);
         activity_watcher_.stop();
@@ -146,7 +159,25 @@ void AppWindow::refresh_activity_summary() {
         buckets = SqliteStore::compute_recent_day_buckets(now_epoch(), days, settings_.daily_reset_hour);
     }
     store_current_activity();
-    activity_summary_ = db_.activity_summary(buckets, PlatformWin::to_utf8(in_activity_filter_));
+    const std::string filter = PlatformWin::to_utf8(in_activity_filter_);
+    activity_summary_ = db_.activity_summary(buckets, filter);
+    block_records_ = db_.list_block_records(buckets);
+    if (const std::string q = text::to_lower_ascii(text::trim_ascii(filter)); !q.empty()) {
+        std::erase_if(block_records_, [&](const BlockRecord& r) {
+            return text::to_lower_ascii(r.target + "\n" + r.app + "\n" + r.title).find(q) == std::string::npos;
+        });
+    }
+}
+
+void AppWindow::record_block(const std::string& key, BlockRecord rec) {
+    // Like the rest of activity, nothing is kept while tracking is off
+    const int64_t now_s = now_epoch();
+    if (!settings_.activity_tracking_enabled || !block_log_.is_new(key, now_s)) return;
+    rec.epoch_s = now_s;
+    rec.day_bucket = sched_.day_bucket(now_s);
+    if (sched_.session().active) rec.context = sched_.session().title;
+    db_.add_block_record(rec);
+    if (!in_tray_ && page_ == NavPage::Stats && stats_mode_ == 1) refresh_activity_summary();
 }
 
 // Statistics read stored time only, so the window in use is stored before they are worked out.
@@ -217,6 +248,7 @@ void AppWindow::persist_telemetry() {
 void AppWindow::flush_dirty_state(bool finalize_open_intervals) {
     if (!db_.is_open()) return;
     const int64_t now_s = now_epoch();
+    sched_.save_session(now_s, /*force=*/sched_.session().running);
 
     if (finalize_open_intervals) {
         auto fin_act = activity_tracker_.finalize_current(now_s);
@@ -440,7 +472,7 @@ void AppWindow::show_tray_menu() {
     HMENU menu = CreatePopupMenu();
     if (!menu) return;
     AppendMenuW(menu, MF_STRING, kCmdTrayOpen, L"Open Lucent");
-    AppendMenuW(menu, MF_STRING, kCmdTrayQuick,
+    AppendMenuW(menu, MF_STRING | (session_is_locked(sched_.session()) ? MF_GRAYED : 0), kCmdTrayQuick,
                 sched_.session().active ? (sched_.session().running ? L"Pause Active Block" : L"Resume Active Block")
                                         : L"Start 25-Minute Focus");
     AppendMenuW(menu, MF_STRING | (settings_.sightline_enabled ? MF_CHECKED : 0), kCmdTraySight, L"Show Corner Sightline");
@@ -457,8 +489,7 @@ void AppWindow::show_tray_menu() {
         restore_from_tray();
     } else if (cmd == kCmdTrayQuick) {
         if (sched_.session().active) {
-            if (sched_.session().running) sched_.pause();
-            else sched_.resume();
+            toggle_pause();
         } else {
             sched_.start_ad_hoc("Focus Session", "Work on one small step", "", LifeBucket::Work,
                                 Strictness::L1_Gentle, 25, settings_.default_pad, false, now_epoch());
@@ -469,11 +500,56 @@ void AppWindow::show_tray_menu() {
         settings_.sightline_enabled = !settings_.sightline_enabled;
         persist_settings();
     } else if (cmd == kCmdTrayQuit) {
-        quitting_ = true;
-        DestroyWindow(hwnd_);
+        request_quit();
     }
 }
 
+void AppWindow::after_block(bool held, std::function<void()> then) {
+    if (!held) {
+        then();
+        return;
+    }
+    restore_from_tray();
+    open_modal(ModalKind::EmergencyExit);
+    exit_tab_ = 1;
+    focused_field_ = TextFieldId::ExitReason;
+    after_exit_ = std::move(then);
+}
+
+void AppWindow::when_unlocked(std::function<void()> then) {
+    after_block(session_is_locked(sched_.session()), std::move(then));
+}
+
+void AppWindow::start_session(std::function<bool()> start, const std::string& launch, bool show_today) {
+    after_block(session_is_strict(sched_.session()), [this, start = std::move(start), launch, show_today]() {
+        if (!start()) return;
+        if (!launch.empty() && !qa_mode_) PlatformWin::launch_target(launch);
+        reload_cache();
+        if (show_today) switch_page(NavPage::Today);
+    });
+}
+
+void AppWindow::start_task_session(const std::string& task_id, bool tiny, const std::string& launch, bool show_today) {
+    if (sched_.is_session_task(task_id)) return;
+    start_session([this, task_id, tiny]() {
+        settings_.off_duty = false;
+        return sched_.start_task(task_id, tiny, now_epoch());
+    }, launch, show_today);
+}
+
+void AppWindow::toggle_pause() {
+    if (!sched_.session().running) sched_.resume();
+    else if (!sched_.pause()) show_toast(L"A Lockdown block cannot be paused.");
+    refresh_sightline();
+    request_redraw();
+}
+
+void AppWindow::request_quit() {
+    when_unlocked([this]() {
+        quitting_ = true;
+        PostMessageW(hwnd_, WM_CLOSE, 0, 0);
+    });
+}
 
 // ============================================================================
 // WINDOW CREATION, HIGH-FPS ADAPTIVE LOOP & GPU BENCHMARK
@@ -535,9 +611,10 @@ bool AppWindow::create(HINSTANCE hInstance, int nCmdShow) {
 
     // Start zero-hook, zero-cursor-lag Raw Input telemetry with calibrated physical CPI!
     win_tel_.set_mouse_cpi(settings_.mouse_cpi);
-    if (telemetry_enabled_) {
+    if (settings_.input_stats_enabled) {
         win_tel_.start(hInstance);
     }
+    if (!qa_mode_) audio_muter_.unmute_all(); // left muted by a copy that was killed
     if (settings_.activity_tracking_enabled && !qa_mode_) {
         activity_watcher_.start(hwnd_, kMsgActivityChg, kMsgBrowserAct, /*start_browser_listener=*/true);
     }
@@ -580,6 +657,8 @@ bool AppWindow::create(HINSTANCE hInstance, int nCmdShow) {
             const size_t n_miss = missed.stale_carryover_titles.size();
             show_toast(std::to_wstring(n_miss) + (n_miss == 1 ? L" earlier block moved to carryover" : L" earlier blocks moved to carryover"));
         }
+        // Lucent closed on a block whose time was up: ask again
+        if (sched_.session().active && sched_.session().soft_ended) open_modal(ModalKind::SoftBlockEnd);
     }
     return true;
 }
@@ -721,6 +800,8 @@ void AppWindow::open_modal(ModalKind m, bool keep_edit_state) {
     cal_drag_ = CalDrag{};
     mm_.open = false;
     comp_hint_key_.valid = false;
+    after_exit_ = nullptr;
+    adjust_task_id_.clear();
     modal_ = m;
     modal_anim_ = animations_enabled() ? 0.0f : 1.0f;
     tune_open_modal_ = false;
@@ -900,6 +981,7 @@ void AppWindow::close_modal() {
     suggest_ = AppSuggest{};
     rule_windows_.clear();
     rule_apps_.clear();
+    after_exit_ = nullptr;
     modal_ = ModalKind::None;
     modal_anim_ = 0.0f;
     modal_scroll_y_ = 0.0f;
@@ -917,19 +999,21 @@ void AppWindow::close_modal() {
 void AppWindow::on_one_second_tick() {
     const int64_t now_s = now_epoch();
 
+    // A new day starts the daily limits over, whether or not input statistics are on
+    if (const std::string today_b = sched_.day_bucket(now_s); telemetry_.day_bucket != today_b) {
+        telemetry_.day_bucket = today_b;
+        telemetry_.mouse_meters_today = 0.0;
+        telemetry_.keystrokes_today = 0;
+        telemetry_.clicks_today = 0;
+        telemetry_.focus_seconds_today = 0;
+        telemetry_dirty_ = true;
+        refresh_service_usage_cache();
+    }
+    if (end_off_duty_if_over(settings_, telemetry_.day_bucket)) persist_settings();
+
     // 1. Drain zero-hook Raw Input telemetry (RAM-only atomics; zero SQLite writes here!)
-    if (telemetry_enabled_) {
+    if (settings_.input_stats_enabled) {
         win_tel_.refresh_cached_state();
-        const std::string today_b = sched_.day_bucket(now_s);
-        if (telemetry_.day_bucket != today_b) {
-            telemetry_.day_bucket = today_b;
-            telemetry_.mouse_meters_today = 0.0;
-            telemetry_.keystrokes_today = 0;
-            telemetry_.clicks_today = 0;
-            telemetry_.focus_seconds_today = 0;
-            telemetry_dirty_ = true;
-            refresh_service_usage_cache();
-        }
         auto d = win_tel_.drain();
         if (d.mouse_meters > 0.0) {
             telemetry_.mouse_meters_today += d.mouse_meters;
@@ -1004,6 +1088,7 @@ void AppWindow::on_one_second_tick() {
     if (!res.fired_reminders.empty()) {
         dispatch_reminders(res.fired_reminders);
     }
+    sched_.save_session(now_s); // writes only when a block started, ended or changed
 
     // 5. Event-Anchored Habit Trigger: Returning from >15m idle
     const uint32_t idle = PlatformWin::idle_seconds();
@@ -1028,35 +1113,35 @@ void AppWindow::on_one_second_tick() {
     }
 }
 
+void AppWindow::dispatch_guard_check(const GuardTarget& tgt) {
+    const ActiveSession& s = sched_.session();
+    dispatch_async_gemini_check(GuardEngine::session_context_cluster(s),
+                                !s.definition_of_done.empty() ? s.definition_of_done : s.tiny_action, tgt);
+}
+
 void AppWindow::sample_activity_and_guard(bool from_win_event) {
     const int64_t now_s = now_epoch();
     const std::string day_b = sched_.day_bucket(now_s);
 
-    // If user is currently interacting with our own Guard Shield overlay, leave it undisturbed!
-    const HWND cur_fg = GetForegroundWindow();
-    if (guard_overlay_.is_visible() && cur_fg && cur_fg == guard_overlay_.hwnd()) {
-        // Keep retrying an offline block's Tier 3 check so the shield lifts once Gemini is reachable
-        if (offline_shield_active_ && settings_.guard_enforcement_enabled && gemini_key_available_) {
-            const std::string dod = !sched_.session().definition_of_done.empty()
-                ? sched_.session().definition_of_done
-                : sched_.session().tiny_action;
-            dispatch_async_gemini_check(GuardEngine::session_context_cluster(sched_.session()), dod,
-                                        offline_shield_target_);
-        }
-        return;
-    }
+    const HWND front = GetForegroundWindow();
+    const bool on_shield = front && guard_overlay_.is_visible() && front == guard_overlay_.hwnd();
+    const bool on_reminder = front && reminder_win_.is_visible() && front == reminder_win_.hwnd();
 
     // Offline blocks belong to the running focus block only
-    if (!sched_.session().active && !offline_blocked_.empty()) {
+    if (!sched_.session().active) {
         offline_blocked_.clear();
+        guard_cache_.forget_uncertain();
     }
 
-    live_snap_ = activity_watcher_.capture_snapshot(now_s, settings_.afk_threshold_sec);
-    live_fg_.exe_name = live_snap_.app_exe;
-    live_fg_.window_title = live_snap_.window_title;
+    // Time in front of a block card is recorded for nothing
+    if (!on_shield) {
+        live_snap_ = activity_watcher_.capture_snapshot(now_s, settings_.afk_threshold_sec);
+        live_fg_.exe_name = live_snap_.app_exe;
+        live_fg_.window_title = live_snap_.window_title;
+    }
 
     // A. Phase 4 ActivityWatch-grade coalesced event tracking (0 SQLite writes while in same window)
-    if (settings_.activity_tracking_enabled) {
+    if (settings_.activity_tracking_enabled && !on_shield) {
         ActivitySample sample{};
         sample.now_epoch_s = now_s;
         sample.day_bucket = day_b;
@@ -1078,15 +1163,35 @@ void AppWindow::sample_activity_and_guard(bool from_win_event) {
     }
 
     // B. Phase 5 Automatic Service Quota accounting & live Guard enforcement
-    GuardTarget tgt{};
-    tgt.app_exe = live_snap_.app_exe;
-    tgt.window_title = live_snap_.window_title;
-    tgt.domain = live_snap_.domain;
-    tgt.url = live_snap_.url;
+    // With our own card or a reminder in front, the window under it is judged: a cover lifts as soon as
+    // its reason is gone, and a reminder does not open what is behind it. That window's time is not counted.
+    const bool under_ours = on_shield || on_reminder;
+    LiveWindowSnapshot snap = live_snap_;
+    if (under_ours) {
+        const HWND under = guard_overlay_.is_visible() ? guard_overlay_.blocked_hwnd() : last_app_hwnd_;
+        if (!under || !IsWindow(under) || !IsWindowVisible(under) || IsIconic(under)) {
+            if (guard_overlay_.is_visible()) guard_overlay_.dismiss(); // closed or minimized meanwhile
+            under_ours_idle(now_s, day_b);
+            return;
+        }
+        snap = activity_watcher_.capture_snapshot(now_s, settings_.afk_threshold_sec, under);
+        if (snap.is_afk) { // a cover stays while nobody is there
+            under_ours_idle(now_s, day_b);
+            return;
+        }
+    } else {
+        last_app_hwnd_ = front;
+    }
 
-    const auto matched_svc = live_snap_.is_afk ? std::nullopt : GuardEngine::find_matching_service(category_rules_, tgt);
+    GuardTarget tgt{};
+    tgt.app_exe = snap.app_exe;
+    tgt.window_title = snap.window_title;
+    tgt.domain = snap.domain;
+    tgt.url = snap.url;
+
+    const auto matched_svc = snap.is_afk ? std::nullopt : GuardEngine::find_matching_service(category_rules_, tgt);
     const CategoryRule* svc = matched_svc ? &matched_svc->service : nullptr;
-    if (!live_snap_.is_afk && !tgt.app_exe.empty() && text::to_lower_ascii(tgt.app_exe) != "lucent.exe") last_target_ = tgt;
+    if (!snap.is_afk && !tgt.app_exe.empty() && text::to_lower_ascii(tgt.app_exe) != "lucent.exe") last_target_ = tgt;
     if (!in_tray_ && page_ == NavPage::Stats && stats_mode_ == 2) refresh_last_window();
 
     // Build effective used-seconds map (cached DB seconds + unflushed live RAM delta)
@@ -1096,7 +1201,7 @@ void AppWindow::sample_activity_and_guard(bool from_win_event) {
     }
 
     const bool util_open = (utility_unlock_until_epoch_ > now_s);
-    const GuardDecision dec = live_snap_.is_afk
+    const GuardDecision dec = snap.is_afk
         ? GuardDecision{}
         : GuardEngine::evaluate(tgt, sched_.session(), category_rules_, eff_used, guard_cache_, util_open,
                                 &offline_blocked_);
@@ -1104,123 +1209,138 @@ void AppWindow::sample_activity_and_guard(bool from_win_event) {
     const bool exempt_span = dec.source == "task-whitelist";
     // Usage check-in: at each mark the service's timer pauses until the check-in is answered
     int checkin_mark = 0;
-    if (settings_.guard_enforcement_enabled && svc && !exempt_span &&
-        dec.verdict == GuardVerdict::Allow && dec.source == "quota") {
+    if (settings_.guard_enforcement_enabled && svc && !exempt_span && GuardEngine::allowed_within_limit(dec)) {
         checkin_mark = checkins_.due(*svc, dec.quota_used_sec, day_b);
     }
     set_pending_checkin(checkin_mark > 0 ? svc->id : std::string(), checkin_mark);
 
     auto finished_span = guard_engine_.tick_usage_span(
-        now_s, day_b, db_.device_id(), checkin_mark > 0 ? std::nullopt : matched_svc, live_snap_.app_exe,
-        live_snap_.is_afk, exempt_span);
+        now_s, day_b, db_.device_id(), (checkin_mark > 0 || under_ours) ? std::nullopt : matched_svc, snap.app_exe,
+        snap.is_afk, exempt_span);
     if (finished_span.has_value()) {
         db_.add_usage_span(*finished_span);
         refresh_service_usage_cache();
     }
 
-    // Trigger optional async Gemini Decision-2 check for ambiguous targets during Focused/Lockdown blocks
-    if (settings_.guard_enforcement_enabled && dec.needs_ai_check && gemini_key_available_ && !live_snap_.is_afk) {
-        const std::string ctx = GuardEngine::session_context_cluster(sched_.session());
-        const std::string dod = !sched_.session().definition_of_done.empty()
-            ? sched_.session().definition_of_done
-            : sched_.session().tiny_action;
-        dispatch_async_gemini_check(ctx, dod, tgt);
+    // A browser whose extension reports to Lucent shows blocks and check-ins in its own tabs, so its
+    // window is never covered, even while a page is still loading or not reported yet. What the extension
+    // cannot show is covered here: private windows it may not run in, and rules that name the browser's own .exe.
+    const bool in_tabs = snap.ext_browser;
+    const bool by_app_rule = in_tabs && (dec.source == "quota" || dec.source == "tier0-drift" || checkin_mark > 0) &&
+                             GuardEngine::decided_by_app_rule(category_rules_, tgt);
+    const bool shown_in_tab = in_tabs && !by_app_rule;
+
+    // Trigger optional async Gemini Decision-2 check for ambiguous targets during Focused/Lockdown blocks.
+    // The extension asks for its own tabs (process_browser_actions): a window title may be of another page.
+    if (settings_.guard_enforcement_enabled && dec.needs_ai_check && gemini_key_available_ && !snap.is_afk && !in_tabs) {
+        dispatch_guard_check(tgt);
     }
 
-    // Browser tab-level delegation: when the Lucent browser extension is active, it shows blocks and
-    // check-ins ONLY in the tab, so other tabs stay usable. Only when the extension is reporting the
-    // very tab in the focused window; on pages it can't see (non-http, stale), the native shield
-    // covers the window instead.
-    const bool browser_handled_by_ext =
-        ActivityTracker::is_browser_exe(live_snap_.app_exe) &&
-        live_snap_.browser_ext_active &&
-        activity_watcher_.browser_extension_seen_recently(now_s);
+    const auto unmute = [&]() {
+        if (!snap.app_exe.empty() && audio_muter_.is_muted_by_us(snap.app_exe)) audio_muter_.unmute_app(snap.app_exe);
+    };
+    // The card goes over its window but under an unanswered reminder, which keeps the keyboard
+    const auto show_card = [&](const GuardShieldEvent& ev) {
+        if (guard_overlay_.is_visible()) guard_overlay_.dismiss(/*immediate=*/true);
+        guard_overlay_.show_shield(ev);
+        reminder_win_.bring_to_front();
+    };
+    const bool can_cover = snap.fg_hwnd && snap.fg_hwnd != hwnd_;
+    const bool enforce = settings_.guard_enforcement_enabled && !snap.is_afk;
 
     if (checkin_mark > 0) {
-        if (browser_handled_by_ext) {
+        if (shown_in_tab) {
             if (guard_overlay_.is_visible()) guard_overlay_.dismiss();
-        } else if (guard_overlay_.showing_checkin()) {
+        } else if (guard_overlay_.showing_checkin() && guard_overlay_.blocked_hwnd() == snap.fg_hwnd) {
             // Back on the paused app: the check-in stays in front until it is answered
-            guard_overlay_.bring_to_front();
-        } else if (live_snap_.fg_hwnd && live_snap_.fg_hwnd != hwnd_ && !reminder_win_.is_visible()) {
-            if (guard_overlay_.is_visible()) guard_overlay_.dismiss(/*immediate=*/true);
+            if (!under_ours) {
+                guard_overlay_.bring_to_front();
+                reminder_win_.bring_to_front();
+            }
+        } else if (can_cover) {
             GuardShieldEvent cev{};
-            cev.blocked_hwnd = live_snap_.fg_hwnd;
-            cev.app_exe = live_snap_.app_exe;
-            cev.domain = live_snap_.domain;
-            cev.url = live_snap_.url;
-            cev.window_title = live_snap_.window_title;
+            cev.blocked_hwnd = snap.fg_hwnd;
+            cev.app_exe = snap.app_exe;
+            cev.domain = snap.domain;
+            cev.url = snap.url;
+            cev.window_title = snap.window_title;
             cev.target_label = svc->name;
             cev.prompt = GuardEngine::checkin_prompt(*svc, dec.quota_used_sec);
             cev.service_id = svc->id;
             cev.checkin_mark = checkin_mark;
-            guard_overlay_.show_shield(cev);
+            show_card(cev);
         }
-    } else if (!settings_.guard_enforcement_enabled || live_snap_.is_afk || dec.verdict != GuardVerdict::Block) {
-        // Switched to an allowed window (or AFK / Guard disabled): dismiss any active blur overlay cleanly.
+    } else if (!enforce || dec.verdict != GuardVerdict::Block || shown_in_tab) {
+        // An allowed window, a tab that shows its own block, AFK, or Guard off: no card here.
         // An unanswered check-in comes back when its app does.
         if (guard_overlay_.is_visible()) {
             guard_overlay_.dismiss();
+            if (on_shield) SetForegroundWindow(snap.fg_hwnd);
         }
-        offline_shield_active_ = false;
         last_shielded_hwnd_ = nullptr;
-        if (!live_snap_.is_afk && !live_snap_.app_exe.empty() && audio_muter_.is_muted_by_us(live_snap_.app_exe)) {
-            audio_muter_.unmute_app(live_snap_.app_exe);
-        }
-    } else if (!reminder_win_.is_visible()) {
-        // A check-in left over another window gives way to the block
-        if (guard_overlay_.showing_checkin()) guard_overlay_.dismiss(/*immediate=*/true);
-        if (browser_handled_by_ext) {
-            if (guard_overlay_.is_visible()) guard_overlay_.dismiss();
-        } else if (live_snap_.fg_hwnd && live_snap_.fg_hwnd != hwnd_ && !guard_overlay_.is_visible()) {
-            const std::string shield_key = live_snap_.app_exe + "|" + live_snap_.domain + "|" + dec.source;
-            const bool cooldown_ok = (live_snap_.fg_hwnd != last_shielded_hwnd_) ||
-                                     (shield_key != last_shield_key_) ||
-                                     (now_s - last_shield_epoch_s_ >= 10);
-            if (cooldown_ok) {
-                last_shielded_hwnd_ = live_snap_.fg_hwnd;
-                last_shield_key_ = shield_key;
+        if (!snap.is_afk) unmute();
+    } else if (can_cover) {
+        // Without the extension a browser's site is only guessed, so the card may name it but limits don't
+        const std::string site = GuardEngine::enrich_target(tgt).domain;
+        const std::string label = !dec.matched_service_name.empty() ? dec.matched_service_name
+                                : (!site.empty() ? site : snap.app_exe);
+        record_block(dec.cache_target + "|" + dec.source,
+                     BlockRecord{0, "", 0, snap.app_exe, label, snap.window_title, dec.source, dec.reason, ""});
+        const bool covered = guard_overlay_.is_visible() && !guard_overlay_.showing_checkin() &&
+                             guard_overlay_.blocked_hwnd() == snap.fg_hwnd;
+        const std::string shield_key = snap.app_exe + "|" + snap.domain + "|" + dec.source;
+        const bool cooldown_ok = (snap.fg_hwnd != last_shielded_hwnd_) ||
+                                 (shield_key != last_shield_key_) ||
+                                 (now_s - last_shield_epoch_s_ >= 10);
+        if (covered || cooldown_ok) {
+            if (!covered) {
+                last_shielded_hwnd_ = snap.fg_hwnd;
                 last_shield_epoch_s_ = now_s;
 
                 // Mute the blocked app's Windows Core Audio sessions
                 DWORD blocked_pid = 0;
-                GetWindowThreadProcessId(live_snap_.fg_hwnd, &blocked_pid);
-                const int newly_muted = audio_muter_.mute_app(blocked_pid, live_snap_.app_exe);
-                const bool muted_now = (newly_muted > 0) || audio_muter_.is_muted_by_us(live_snap_.app_exe);
-
-                // Show 8x downscaled + 4px Gaussian (~32px) blurred overlay directly over the blocked window
-                // with the Guard Shield dialog floating above it!
-                GuardShieldEvent sev{};
-                sev.blocked_hwnd = live_snap_.fg_hwnd;
-                sev.app_exe = live_snap_.app_exe;
-                sev.domain = live_snap_.domain;
-                sev.url = live_snap_.url;
-                sev.window_title = live_snap_.window_title;
-                sev.task_id = sched_.session().task_id;
-                sev.target_label = !dec.matched_service_name.empty()
-                    ? dec.matched_service_name
-                    : (!live_snap_.domain.empty() ? live_snap_.domain : live_snap_.app_exe);
-                sev.prompt = GuardEngine::block_prompt(dec, sev.target_label, sched_.session(),
-                                                       svc ? svc->checkin_every_sec : 0,
-                                                       muted_now ? "Sound is muted." : "");
-                sev.context_cluster = GuardEngine::session_context_cluster(sched_.session());
-                // Same enriched key evaluate() reads, so an approved appeal's pin actually lifts the block
-                sev.cache_target = !dec.cache_target.empty()
-                    ? dec.cache_target
-                    : GuardEngine::build_cache_target(GuardEngine::enrich_target(tgt));
-                sev.allow_once_enabled = false;
-                sev.appeal_enabled = true;
-                sev.audio_muted = muted_now;
-                offline_shield_active_ = (dec.source == "offline");
-                offline_shield_key_ = DecisionCache::normalize_key(sev.context_cluster, sev.cache_target);
-                offline_shield_target_ = tgt;
-                guard_overlay_.show_shield(sev);
+                GetWindowThreadProcessId(snap.fg_hwnd, &blocked_pid);
+                audio_muter_.mute_app(blocked_pid, snap.app_exe);
             }
+            last_shield_key_ = shield_key;
+            const bool muted_now = audio_muter_.is_muted_by_us(snap.app_exe);
+
+            // Show 8x downscaled + 4px Gaussian (~32px) blurred overlay directly over the blocked window
+            // with the Guard Shield dialog floating above it!
+            GuardShieldEvent sev{};
+            sev.blocked_hwnd = snap.fg_hwnd;
+            sev.app_exe = snap.app_exe;
+            sev.domain = site;
+            sev.url = snap.url;
+            sev.window_title = snap.window_title;
+            sev.task_id = sched_.session().task_id;
+            sev.target_label = label;
+            sev.prompt = GuardEngine::block_prompt(dec, sev.target_label, sched_.session(),
+                                                   svc ? svc->checkin_every_sec : 0,
+                                                   muted_now ? "Sound is muted." : "");
+            sev.context_cluster = GuardEngine::session_context_cluster(sched_.session());
+            // Same enriched key evaluate() reads, so an approved appeal's pin actually lifts the block
+            sev.cache_target = !dec.cache_target.empty()
+                ? dec.cache_target
+                : GuardEngine::build_cache_target(GuardEngine::enrich_target(tgt));
+            sev.allow_once_enabled = false;
+            sev.appeal_enabled = true;
+            sev.audio_muted = muted_now;
+            if (covered) guard_overlay_.update_shield(sev);
+            else show_card(sev);
         }
     }
 
     if (from_win_event && !in_tray_ && page_ == NavPage::Stats && stats_mode_ <= 2) {
         request_redraw();
+    }
+}
+
+// Our own card or a reminder is in front with nothing to judge under it: no limit's time runs.
+void AppWindow::under_ours_idle(int64_t now_s, const std::string& day_b) {
+    if (auto span = guard_engine_.tick_usage_span(now_s, day_b, db_.device_id(), std::nullopt, "", true, false)) {
+        db_.add_usage_span(*span);
+        refresh_service_usage_cache();
     }
 }
 
@@ -1235,7 +1355,14 @@ void AppWindow::sync_browser_guard_policy() {
     pol.used_sec_by_service = service_used_sec_;
     for (auto& [id, used] : pol.used_sec_by_service) used += guard_engine_.open_span_extra_seconds(id, day_b);
     pol.category_rules = category_rules_;
-    pol.cache_entries = guard_cache_.list_entries(256);
+    // Shared, not copied: the verdicts change far less often than once a second
+    if (!browser_cache_ || browser_cache_rev_ != guard_cache_.revision()) {
+        auto copy = std::make_shared<DecisionCache>();
+        for (const auto& e : guard_cache_.list_entries(guard_cache_.size())) copy->put(e, nullptr);
+        browser_cache_ = std::move(copy);
+        browser_cache_rev_ = guard_cache_.revision();
+    }
+    pol.cache = browser_cache_;
     pol.offline_blocked = offline_blocked_;
     pol.checkin_service_id = checkin_service_id_;
     pol.checkin_mark = checkin_mark_;
@@ -1269,21 +1396,23 @@ void AppWindow::process_browser_actions() {
             ev.cache_target = a.cache_target;
             ev.task_id = a.task_id.empty() ? sched_.session().task_id : a.task_id;
             open_guard_appeal_modal(ev);
-        } else if (a.action == "allow_once" && !a.cache_target.empty()) {
-            GuardEntry pin{};
-            pin.context_cluster = a.context.empty() ? "general" : a.context;
-            pin.target = a.cache_target;
-            pin.verdict = GuardVerdict::Allow;
-            pin.confidence = 1.0f;
-            pin.source = "cache";
-            pin.category = "on_task_override";
-            pin.pinned = true;
-            guard_cache_.put(pin, &db_);
-            sync_browser_guard_policy();
-            show_toast(L"Allowed tab for this focus block");
+            PlatformWin::bring_forward(hwnd_); // clicked in the browser, which still has the focus
+        } else if (a.action == "blocked") {
+            record_block(a.cache_target + "|" + a.source,
+                         BlockRecord{0, "", 0, "browser", a.target_label, a.window_title, a.source, a.reason, ""});
+        } else if (a.action == "ai_check") {
+            // The tab as the extension reported it, so the verdict is saved under the key it looks up
+            if (!settings_.guard_enforcement_enabled || !session_guards(sched_.session())) continue;
+            GuardTarget tgt{};
+            tgt.app_exe = "browser";
+            tgt.window_title = a.window_title;
+            tgt.domain = a.domain;
+            tgt.url = a.url;
+            dispatch_guard_check(tgt);
         } else if (a.action == "emergency_exit") {
             restore_from_tray();
             open_modal(ModalKind::EmergencyExit);
+            PlatformWin::bring_forward(hwnd_);
         } else if (a.action == "checkin_keep" || a.action == "checkin_close") {
             answer_checkin(a.service_id, a.checkin_mark);
         }
@@ -1299,15 +1428,7 @@ void AppWindow::handle_guard_shield_action(const GuardShieldEvent& ev, GuardShie
     } else if (act == GuardShieldAction::Appeal) {
         open_guard_appeal_modal(ev);
     } else if (act == GuardShieldAction::AllowOnce) {
-        GuardEntry pin{};
-        pin.context_cluster = ev.context_cluster;
-        pin.target = ev.cache_target;
-        pin.verdict = GuardVerdict::Allow;
-        pin.confidence = 1.0f;
-        pin.source = "cache";
-        pin.category = "on_task_override";
-        pin.pinned = true;
-        guard_cache_.put(pin, &db_);
+        guard_cache_.pin_allow(ev.context_cluster, ev.cache_target, "cache", 1.0f, &db_);
         audio_muter_.unmute_app(ev.app_exe);
         sync_browser_guard_policy();
         if (ev.blocked_hwnd && IsWindow(ev.blocked_hwnd)) {
@@ -1357,6 +1478,18 @@ void AppWindow::open_guard_appeal_modal(const GuardShieldEvent& ev) {
     open_modal(ModalKind::GuardAppeal);
 }
 
+void AppWindow::AiInbox::deliver(HWND target, const std::function<void(AiInbox&)>& put) {
+    std::lock_guard<std::mutex> lock(mu);
+    if (closed) return;
+    put(*this);
+    PostMessageW(target, kMsgGeminiResult, 0, 0);
+}
+
+void AppWindow::AiInbox::close() {
+    std::lock_guard<std::mutex> lock(mu);
+    closed = true;
+}
+
 void AppWindow::submit_guard_appeal() {
     if (appeal_pending_) return;
     const std::string reason = PlatformWin::to_utf8(in_appeal_reason_);
@@ -1389,9 +1522,8 @@ void AppWindow::submit_guard_appeal() {
     const std::string rebuttal = "Target: " + target_desc + ". User reason: " + reason;
 
     HWND target_hwnd = hwnd_;
-    auto alive = ai_alive_;
 
-    std::thread([this, alive, target_hwnd, ev, ctx, dod, rebuttal]() {
+    std::thread([inbox = ai_, target_hwnd, ev, ctx, dod, rebuttal]() {
         const std::string h_req = GeminiClient::build_hydrogen_appeal_request(ctx, dod, rebuttal, 0.50f);
         auto h_resp = GeminiWinHttp::post_json(GeminiClient::hydrogen_endpoint(), h_req);
         PendingAppealResult out{};
@@ -1402,12 +1534,7 @@ void AppWindow::submit_guard_appeal() {
             out.passed = vr.passed;
             out.reasoning = vr.reasoning;
         }
-        if (!alive->load()) return;
-        {
-            std::lock_guard<std::mutex> lock(ai_mu_);
-            ai_appeals_.push_back(std::move(out));
-        }
-        PostMessageW(target_hwnd, kMsgGeminiResult, 0, 0);
+        inbox->deliver(target_hwnd, [&](AiInbox& in) { in.appeals.push_back(std::move(out)); });
     }).detach();
 }
 
@@ -1422,11 +1549,11 @@ void AppWindow::dispatch_async_gemini_check(const std::string& ctx, const std::s
     const int64_t now_s = now_epoch();
 
     {
-        std::lock_guard<std::mutex> lock(ai_mu_);
-        if (auto it = ai_inflight_.find(norm); it != ai_inflight_.end() && (now_s - it->second) < 30) {
+        std::lock_guard<std::mutex> lock(ai_->mu);
+        if (auto it = ai_->inflight.find(norm); it != ai_->inflight.end() && (now_s - it->second) < 30) {
             return;
         }
-        ai_inflight_[norm] = now_s;
+        ai_->inflight[norm] = now_s;
     }
 
     // Describe the page as the user sees it (cleaned title, no browser name), not the raw window
@@ -1434,27 +1561,22 @@ void AppWindow::dispatch_async_gemini_check(const std::string& ctx, const std::s
     const std::string title = etgt.window_title;
     const std::string active_task_id = sched_.session().task_id;
     HWND target_hwnd = hwnd_;
-    auto alive = ai_alive_;
 
-    std::thread([this, alive, target_hwnd, ctx, dod, tgt, active_task_id, url_or_app, title, target_key, norm]() {
+    std::thread([inbox = ai_, target_hwnd, ctx, dod, tgt, active_task_id, url_or_app, title, target_key, norm]() {
         const std::string req_json = GeminiClient::build_guard_decision_request(ctx, dod, url_or_app, title);
         auto resp = GeminiWinHttp::post_json(GeminiClient::decisions_endpoint(), req_json);
         if (resp.has_value() && GeminiClient::is_valid_decision_response(*resp)) {
             // Uncertain results (< 0.70) block by default; Tier 4 runs only if the user appeals
             const GuardEntry ge = GuardEngine::resolve_tier3_entry(
                 GeminiClient::parse_guard_decision_response(ctx, target_key, *resp));
-            if (!alive->load()) return;
-            std::lock_guard<std::mutex> lock(ai_mu_);
-            ai_inflight_.erase(norm);
-            ai_completed_.push_back(PendingGeminiResult{ge, tgt, active_task_id, norm});
-            PostMessageW(target_hwnd, kMsgGeminiResult, 0, 0);
+            inbox->deliver(target_hwnd, [&](AiInbox& in) {
+                in.inflight.erase(norm);
+                in.completed.push_back(PendingGeminiResult{ge, tgt, active_task_id, norm});
+            });
         } else {
             // Any failure (no network, timeout, HTTP error, bad key) blocks the target in memory.
             // The in-flight timestamp stays, so the next retry waits out the 30 s throttle.
-            if (!alive->load()) return;
-            std::lock_guard<std::mutex> lock(ai_mu_);
-            ai_failed_.push_back(PendingGeminiFailure{norm});
-            PostMessageW(target_hwnd, kMsgGeminiResult, 0, 0);
+            inbox->deliver(target_hwnd, [&](AiInbox& in) { in.failed.push_back(PendingGeminiFailure{norm}); });
         }
     }).detach();
 }
@@ -1465,19 +1587,14 @@ void AppWindow::dispatch_async_hydrogen_exit_reflection(int64_t exit_row_id,
                                                         const std::vector<EmergencyExitRecord>& prior_exits) {
     if (qa_mode_ || !gemini_key_available_ || !hwnd_ || exit_row_id <= 0 || prior_exits.empty()) return;
     HWND target_hwnd = hwnd_;
-    auto alive = ai_alive_;
 
-    std::thread([this, alive, target_hwnd, exit_row_id, task_title, justification, prior_exits]() {
+    std::thread([inbox = ai_, target_hwnd, exit_row_id, task_title, justification, prior_exits]() {
         const std::string req_json = GeminiClient::build_hydrogen_exit_request(task_title, justification, prior_exits);
         auto resp = GeminiWinHttp::post_json(GeminiClient::hydrogen_endpoint(), req_json);
-        if (!resp.has_value() || !alive->load()) return;
+        if (!resp.has_value()) return;
         const std::string reflection = GeminiClient::parse_hydrogen_text(*resp);
-        if (reflection.empty() || !alive->load()) return;
-        {
-            std::lock_guard<std::mutex> lock(ai_mu_);
-            ai_exit_reflections_.push_back(PendingExitReflection{exit_row_id, reflection});
-        }
-        PostMessageW(target_hwnd, kMsgGeminiResult, 0, 0);
+        if (reflection.empty()) return;
+        inbox->deliver(target_hwnd, [&](AiInbox& in) { in.exit_reflections.push_back(PendingExitReflection{exit_row_id, reflection}); });
     }).detach();
 }
 
@@ -1487,11 +1604,11 @@ void AppWindow::process_completed_gemini_results() {
     std::deque<PendingAppealResult> appeals;
     std::deque<PendingGeminiFailure> failures;
     {
-        std::lock_guard<std::mutex> lock(ai_mu_);
-        batch.swap(ai_completed_);
-        reflections.swap(ai_exit_reflections_);
-        appeals.swap(ai_appeals_);
-        failures.swap(ai_failed_);
+        std::lock_guard<std::mutex> lock(ai_->mu);
+        batch.swap(ai_->completed);
+        reflections.swap(ai_->exit_reflections);
+        appeals.swap(ai_->appeals);
+        failures.swap(ai_->failed);
     }
     if (!failures.empty()) {
         // Tier 3 unreachable: block these targets in memory only (never written to the DecisionCache)
@@ -1507,19 +1624,11 @@ void AppWindow::process_completed_gemini_results() {
             guard_cache_.put(item.entry, &db_);
             // Gemini reachable again: the real verdict replaces any offline block
             offline_blocked_.erase(item.norm_key);
-            if (offline_shield_active_ && item.norm_key == offline_shield_key_) {
-                offline_shield_active_ = false;
-                if (item.entry.verdict == GuardVerdict::Allow && guard_overlay_.is_visible()) {
-                    guard_overlay_.dismiss();
-                    last_shielded_hwnd_ = nullptr;
-                    if (!item.target.app_exe.empty()) {
-                        audio_muter_.unmute_app(item.target.app_exe);
-                    }
-                }
-            }
         }
         sync_browser_guard_policy();
     }
+    // Act on the new verdicts now: cover the window, or lift the cover it is under
+    if (!qa_mode_ && (!batch.empty() || !failures.empty())) sample_activity_and_guard(/*from_win_event=*/false);
     if (!appeals.empty()) {
         for (const auto& res : appeals) {
             appeal_pending_ = false;
@@ -1551,17 +1660,7 @@ void AppWindow::process_completed_gemini_results() {
             }
 
             // Always persist exact target/page in SQLite DecisionCache (for websites, ONLY this exact URL/page/title!)
-            if (!ev.cache_target.empty()) {
-                GuardEntry pin{};
-                pin.context_cluster = ev.context_cluster.empty() ? "general" : ev.context_cluster;
-                pin.target = ev.cache_target;
-                pin.verdict = GuardVerdict::Allow;
-                pin.confidence = 0.94f;
-                pin.source = "hydrogen";
-                pin.category = "on_task_override";
-                pin.pinned = true;
-                guard_cache_.put(pin, &db_);
-            }
+            guard_cache_.pin_allow(ev.context_cluster, ev.cache_target, "hydrogen", 0.94f, &db_);
 
             if (!ev.app_exe.empty() && ev.app_exe != "browser") {
                 audio_muter_.unmute_app(ev.app_exe);
@@ -1707,6 +1806,10 @@ bool AppWindow::step_animations(float dt) {
 void AppWindow::dispatch_reminders(const std::vector<ReminderEvent>& evs) {
     if (evs.empty()) return;
     for (const auto& ev : evs) {
+        // A habit due again while it still waits to be answered is asked once
+        const auto same = [&](const ReminderEvent& r) { return ev.is_habit && r.is_habit && r.source_id == ev.source_id; };
+        if (reminder_win_.is_visible() && same(reminder_win_.current())) continue;
+        std::erase_if(pending_reminders_, same);
         pending_reminders_.push_back(ev);
     }
     if (!reminder_win_.is_visible()) {
@@ -1731,19 +1834,19 @@ void AppWindow::handle_reminder_action(const ReminderEvent& ev, ReminderAction a
     if (act == ReminderAction::StartAndLaunch || act == ReminderAction::Just5Min) {
         const bool tiny = (act == ReminderAction::Just5Min);
         if (!ev.is_habit && !ev.source_id.empty() && db_.get_task(ev.source_id).has_value()) {
-            sched_.start_task(ev.source_id, tiny, now_s);
+            start_task_session(ev.source_id, tiny, ev.launch_target);
         } else {
-            sched_.start_ad_hoc(ev.title, ev.tiny_action, ev.launch_target, ev.bucket,
-                                ev.strictness, ev.duration_minutes, ev.pad, tiny, now_s,
-                                ev.is_habit ? "habit" : "ad_hoc",
-                                ev.is_habit ? ev.trigger_reason : "");
+            start_session([this, ev, tiny]() {
+                settings_.off_duty = false;
+                return sched_.start_ad_hoc(ev.title, ev.tiny_action, ev.launch_target, ev.bucket,
+                                           ev.strictness, ev.duration_minutes, ev.pad, tiny, now_epoch(),
+                                           ev.is_habit ? "habit" : "ad_hoc",
+                                           ev.is_habit ? ev.trigger_reason : "");
+            }, ev.launch_target);
         }
-        settings_.off_duty = false;
-        if (!ev.launch_target.empty() && !qa_mode_) PlatformWin::launch_target(ev.launch_target);
-        reload_cache();
     } else if (act == ReminderAction::Reschedule15m) {
         if (!ev.is_habit && !ev.source_id.empty()) {
-            db_.increment_task_snooze(ev.source_id);
+            db_.increment_task_snooze(ev.source_id, sched_.day_bucket(now_s));
             auto t = db_.get_task(ev.source_id);
             if (t.has_value()) {
                 const int64_t at = now_s + 15 * 60;
@@ -1762,12 +1865,15 @@ void AppWindow::handle_reminder_action(const ReminderEvent& ev, ReminderAction a
                     t->scheduled_epoch_s = 0;
                 }
                 db_.upsert_task(*t);
-                if (t->snooze_count >= 2) {
+                if (t->snooze_count == 2 && !session_is_locked(sched_.session())) {
                     restore_from_tray();
                     open_modal(ModalKind::BarrierTriage);
+                    adjust_task_id_ = t->id;
                 }
             }
             reload_cache();
+        } else if (ev.is_habit) {
+            db_.delay_habit(ev.source_id, now_s + 15 * 60); // tick() brings it back
         }
     }
     show_next_queued_reminder();
@@ -1809,6 +1915,10 @@ LRESULT AppWindow::handle_message(UINT msg, WPARAM wp, LPARAM lp) {
         // Close to tray (zero background rendering!) when enabled, unless explicitly quitting
         if (!quitting_ && !qa_mode_ && settings_.close_to_tray) {
             hide_to_tray();
+            return 0;
+        }
+        if (!quitting_ && !qa_mode_ && session_is_locked(sched_.session())) {
+            request_quit();
             return 0;
         }
         quitting_ = true;
@@ -1878,12 +1988,7 @@ LRESULT AppWindow::handle_message(UINT msg, WPARAM wp, LPARAM lp) {
                 : 0;
             suspend_tick_ms_ = 0;
             const int64_t now_s = now_epoch();
-            const std::string today_b = sched_.day_bucket(now_s);
-            if (telemetry_.day_bucket != today_b) {
-                // Crossed 04:00 AM reset while sleeping/hibernated -> reset Off-Duty cleanly
-                settings_.off_duty = false;
-                persist_settings();
-            }
+            if (end_off_duty_if_over(settings_, sched_.day_bucket(now_s))) persist_settings();
             const auto pres = sched_.handle_power_resume(sleep_sec, now_s);
             if (!pres.missed.fire_now.empty()) {
                 dispatch_reminders(pres.missed.fire_now);

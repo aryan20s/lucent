@@ -444,9 +444,19 @@ VerificationResult GeminiClient::parse_verification_response(const std::string& 
         r.effort_score = pass ? 4 : 2;
         r.points_awarded = pass ? 95 : 25;
         r.unlock_minutes_awarded = pass ? 15 : 0;
-        r.reasoning = !text.empty()
-            ? text
-            : (pass ? "Approved on appeal." : "Evidence still insufficient.");
+        // The verdict is for us; the reason after it is for the user
+        std::string reason = text;
+        if (const size_t v = reason.find("VERDICT:"); v != std::string::npos) {
+            size_t end = v + 8;
+            while (end < reason.size() && !std::isalpha(static_cast<unsigned char>(reason[end]))) ++end;
+            while (end < reason.size() && std::isalpha(static_cast<unsigned char>(reason[end]))) ++end;
+            reason.erase(v, end - v);
+        }
+        const size_t first = reason.find_first_not_of(" \t\r\n*_.:-");
+        reason.erase(0, std::min(first, reason.size()));
+        r.reasoning = !reason.empty()
+            ? reason
+            : (pass ? "Approved on appeal." : "Appeal declined.");
     } else {
         r.model = decisions_model();
         std::string answers_scope = json_body;
