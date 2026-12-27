@@ -1,5 +1,7 @@
 const HEARTBEAT_URL = "http://127.0.0.1:56100/api/v1/browser-heartbeat";
 const ACTION_URL = "http://127.0.0.1:56100/api/v1/browser-action";
+// Lucent answers only requests that carry this header or an extension origin: web pages can send neither.
+const HEADERS = { "Content-Type": "application/json", "X-Lucent-Extension": "1" };
 const api = typeof browser !== "undefined" ? browser : chrome;
 
 const SITE_ORIGINS = ["*://*/*"];
@@ -16,6 +18,16 @@ async function hasSiteAccess() {
     return await api.permissions.contains({ origins: SITE_ORIGINS });
   } catch {
     return true;
+  }
+}
+
+// Browsers keep extensions out of private windows until the user allows it. Lucent needs to know: private
+// windows this extension cannot see are judged by their title instead.
+async function hasPrivateAccess() {
+  try {
+    return Boolean(await api.extension.isAllowedIncognitoAccess());
+  } catch {
+    return false;
   }
 }
 
@@ -40,7 +52,10 @@ async function deliverGuardState(tabId, state) {
     // Tab may have been open before extension loaded; inject content.js then retry once.
     try {
       if (api.scripting && api.scripting.executeScript) {
-        await api.scripting.executeScript({ target: { tabId }, files: ["content.js"] });
+        // Media first: content.js tells it to stop. A frame that refuses scripts must not stop the rest.
+        const target = { tabId, allFrames: true };
+        await api.scripting.executeScript({ target, files: ["media.js"], world: "MAIN" }).catch(() => {});
+        await api.scripting.executeScript({ target, files: ["content.js"] });
         await api.tabs.sendMessage(tabId, { type: "LUCENT_GUARD_STATE", ...state });
       }
     } catch {
@@ -77,15 +92,15 @@ async function applyTabVerdict(tab, verdict) {
 }
 
 async function evaluateTab(tab, isActive) {
-  if (!tab || tab.id == null || tab.incognito || !isInspectableUrl(tab.url)) return;
+  if (!tab || tab.id == null || !isInspectableUrl(tab.url)) return;
   try {
     const resp = await fetch(HEARTBEAT_URL, {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
+      headers: HEADERS,
       body: JSON.stringify({
         url: tab.url,
         title: tab.title || "",
-        incognito: Boolean(tab.incognito),
+        privateAccess: await hasPrivateAccess(),
         active: Boolean(isActive)
       })
     });
@@ -98,7 +113,10 @@ async function evaluateTab(tab, isActive) {
   }
 }
 
+let lastReport = 0;
+
 async function reportActiveTab() {
+  lastReport = Date.now();
   try {
     const tabs = await api.tabs.query({ active: true, lastFocusedWindow: true });
     if (!tabs || tabs.length === 0) return;
@@ -132,12 +150,15 @@ api.runtime.onMessage.addListener((msg, sender) => {
   if (!msg || !msg.type) return;
   const tab = sender && sender.tab ? sender.tab : null;
 
-  if (msg.type === "LUCENT_CLOSE_TAB" && tab && tab.id != null) {
+  if (msg.type === "LUCENT_TICK") {
+    // Two visible windows both tick: one report covers them
+    if (Date.now() - lastReport >= 4000) void reportActiveTab();
+  } else if (msg.type === "LUCENT_CLOSE_TAB" && tab && tab.id != null) {
     api.tabs.remove(tab.id).catch(() => {});
   } else if (msg.type === "LUCENT_APPEAL") {
     fetch(ACTION_URL, {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
+      headers: HEADERS,
       body: JSON.stringify({
         action: "appeal",
         context: msg.context || "general",
@@ -149,25 +170,11 @@ api.runtime.onMessage.addListener((msg, sender) => {
         taskId: msg.taskId || ""
       })
     }).catch(() => {});
-  } else if (msg.type === "LUCENT_ALLOW_ONCE") {
-    fetch(ACTION_URL, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        action: "allow_once",
-        context: msg.context || "general",
-        cacheTarget: msg.cacheTarget || ""
-      })
-    })
-      .then(() => {
-        if (tab) return applyTabVerdict(tab, { blocked: false });
-      })
-      .catch(() => {});
   } else if (msg.type === "LUCENT_CHECKIN") {
     const close = msg.choice === "close";
     fetch(ACTION_URL, {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
+      headers: HEADERS,
       body: JSON.stringify({
         action: close ? "checkin_close" : "checkin_keep",
         serviceId: msg.serviceId || "",
@@ -181,7 +188,7 @@ api.runtime.onMessage.addListener((msg, sender) => {
   } else if (msg.type === "LUCENT_EMERGENCY_EXIT") {
     fetch(ACTION_URL, {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
+      headers: HEADERS,
       body: JSON.stringify({ action: "emergency_exit" })
     }).catch(() => {});
   }
@@ -195,7 +202,9 @@ api.permissions.onAdded.addListener(() => {
   void reportActiveTab();
 });
 
-api.alarms.create("lucent-heartbeat", { periodInMinutes: 0.08 });
+// Packed Chrome builds run an alarm at most every 30 s, so it only covers tabs without content.js;
+// a visible page sends LUCENT_TICK every 5 s itself.
+api.alarms.create("lucent-heartbeat", { periodInMinutes: 0.5 });
 api.alarms.onAlarm.addListener((alarm) => {
   if (alarm.name === "lucent-heartbeat") {
     void reportActiveTab();

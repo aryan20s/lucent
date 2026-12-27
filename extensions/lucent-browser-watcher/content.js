@@ -2,19 +2,42 @@
   const api = typeof browser !== "undefined" ? browser : chrome;
   const HOST_ID = "lucent-guard-shield-root";
   const SVG_NS = "http://www.w3.org/2000/svg";
+  const MEDIA_EVENT = "lucent-guard-media"; // to media.js, in the page's own world
+  const inFrame = window !== window.top; // an embedded player: its media stops, the card is the page's
   let isBlocked = false;
   let currentKey = "";
   // Check-ins answered here, so a heartbeat already in flight can't bring one back
   const answeredCheckins = new Set();
 
-  function pauseAllMedia() {
-    document.querySelectorAll("video, audio").forEach((el) => {
-      try {
+  // Extensions may look into closed shadow roots, where some sites keep their player
+  function shadowOf(el) {
+    try {
+      if (el.openOrClosedShadowRoot !== undefined) return el.openOrClosedShadowRoot;
+      return api.dom ? api.dom.openOrClosedShadowRoot(el) : el.shadowRoot;
+    } catch {
+      return el.shadowRoot;
+    }
+  }
+
+  function pauseIn(root) {
+    root.querySelectorAll("*").forEach((el) => {
+      if (el instanceof HTMLMediaElement) {
         if (!el.paused) el.pause();
-      } catch {
-        // Ignore cross-origin media errors.
+      } else {
+        const shadow = shadowOf(el);
+        if (shadow) pauseIn(shadow);
       }
     });
+  }
+
+  function pauseAllMedia() {
+    pauseIn(document);
+    document.dispatchEvent(new CustomEvent(MEDIA_EVENT, { detail: "blocked" }));
+  }
+
+  function releaseMedia() {
+    isBlocked = false;
+    document.dispatchEvent(new CustomEvent(MEDIA_EVENT, { detail: "allowed" }));
   }
 
   function onMediaPlay(e) {
@@ -32,7 +55,7 @@
   document.addEventListener("play", onMediaPlay, true);
 
   function removeCard() {
-    isBlocked = false;
+    if (isBlocked) releaseMedia();
     currentKey = "";
     const existing = document.getElementById(HOST_ID);
     if (existing) existing.remove();
@@ -157,6 +180,7 @@
     const checkin = Boolean(state.checkin);
     const key = JSON.stringify([checkin, state.title, state.meta, state.message, state.meterUsedSec,
       state.meterLimitSec, state.meterStepSec, state.appealEnabled, state.mark]);
+    if (checkin && isBlocked) releaseMedia();
     isBlocked = !checkin;
     if (!checkin) pauseAllMedia(); // a check-in pauses only Lucent's timer: the tab keeps playing
 
@@ -256,8 +280,30 @@
     }
   }
 
+  // Keeps limits and Lucent's activity current while the page is in view (see the alarm in background.js)
+  if (!inFrame && !window.__lucentTick) {
+    window.__lucentTick = setInterval(() => {
+      if (document.visibilityState !== "visible") return;
+      try {
+        const sent = api.runtime.sendMessage({ type: "LUCENT_TICK" });
+        if (sent && sent.catch) sent.catch(() => {});
+      } catch {
+        clearInterval(window.__lucentTick); // the extension was reloaded or removed
+      }
+    }, 5000);
+  }
+
   api.runtime.onMessage.addListener((msg) => {
     if (!msg || msg.type !== "LUCENT_GUARD_STATE") return;
+    if (inFrame) {
+      if (msg.blocked) {
+        isBlocked = true;
+        pauseAllMedia();
+      } else if (isBlocked) {
+        releaseMedia();
+      }
+      return;
+    }
     if (msg.blocked) {
       renderCard(msg);
     } else if (msg.checkin && !answeredCheckins.has(`${msg.serviceId}:${msg.mark}`)) {

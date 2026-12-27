@@ -1,8 +1,8 @@
 {
   "manifest_version": 3,
   "name": "Lucent Browser Watcher & Guard",
-  "version": "0.3.0",
-  "description": "Reports active non-private tab activity to Lucent on 127.0.0.1:56100, applies per-tab 32px blur + tab mute when a site is blocked, and shows usage check-ins in the tab.",
+  "version": "0.6.0",
+  "description": "Reports active tab activity to Lucent on 127.0.0.1:56100, blurs, mutes and pauses the tab when a site is blocked, and shows usage check-ins in the tab.",
   "permissions": ["tabs", "alarms", "scripting"],
   "host_permissions": ["http://127.0.0.1:56100/*", "*://*/*"],
   "background": {
@@ -12,8 +12,18 @@
   "content_scripts": [
     {
       "matches": ["*://*/*"],
+      "js": ["media.js"],
+      "run_at": "document_start",
+      "all_frames": true,
+      "match_about_blank": true,
+      "world": "MAIN"
+    },
+    {
+      "matches": ["*://*/*"],
       "js": ["content.js"],
-      "run_at": "document_start"
+      "run_at": "document_start",
+      "all_frames": true,
+      "match_about_blank": true
     }
   ],
   "browser_specific_settings": {
