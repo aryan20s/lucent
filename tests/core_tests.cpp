@@ -2581,6 +2581,23 @@ int main() {
         CHECK(worked(mon + 4, "habit") && worked(mon + 4, "block", LifeBucket::Fun) && off(mon + 4).left == 0 && !off(mon + 4).worked_today);
         CHECK(worked(mon + 5) && off(mon + 5).left == 1 && off(mon + 5).work_days_to_next == 2);
         CHECK(pdb.set_day_off(day_key(mon + 2), false) && off(mon + 5).left == 2);
+        // Taken after work (Quit Until Tomorrow): it costs a day, and the work still counts
+        CHECK(worked(mon + 6) && off(mon + 6).left == 2 && off(mon + 6).work_days_to_next == 1);
+        CHECK(pdb.set_day_off(day_key(mon + 6), true) && pdb.set_day_off(day_key(mon + 6), true));
+        CHECK(off(mon + 6).left == 1 && off(mon + 6).today && off(mon + 6).work_days_to_next == 1);
+        CHECK(pdb.set_day_off(day_key(mon + 6), false) && off(mon + 6).left == 2 && !off(mon + 6).today);
+
+        // Quitting for an hour: twice a day
+        CHECK(prefs.reopen_when_closed && hour_quits_left(prefs, "2026-12-28") == 2);
+        count_hour_quit(prefs, "2026-12-28");
+        CHECK(hour_quits_left(prefs, "2026-12-28") == 1);
+        count_hour_quit(prefs, "2026-12-28");
+        prefs.reopen_when_closed = false;
+        CHECK(pdb.save_settings(prefs));
+        prefs = pdb.load_settings();
+        CHECK(!prefs.reopen_when_closed && prefs.task_to_min == 120 && hour_quits_left(prefs, "2026-12-28") == 0 && hour_quits_left(prefs, "2026-12-29") == 2);
+        count_hour_quit(prefs, "2026-12-29");
+        CHECK(hour_quits_left(prefs, "2026-12-29") == 1);
 
         TimeCheck c;
         int64_t now = at(mon, 9);

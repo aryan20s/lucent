@@ -4,6 +4,7 @@
 #include "lucent/sqlite_store.hpp"
 #include "lucent/types.hpp"
 
+#include <algorithm>
 #include <cstdint>
 #include <optional>
 #include <string>
@@ -62,6 +63,16 @@ inline bool session_guards(const ActiveSession& s) noexcept {
 // belongs to it.
 inline bool session_guards_drift(const ActiveSession& s) noexcept {
     return !session_guards(s) && session_is_strict(s) && s.running;
+}
+
+// Quitting for an hour works twice a day.
+inline constexpr int kHourQuitsPerDay = 2;
+inline int hour_quits_left(const AppSettings& s, const std::string& today_bucket) {
+    return s.quit_day == today_bucket ? std::max(0, kHourQuitsPerDay - s.quit_hours) : kHourQuitsPerDay;
+}
+inline void count_hour_quit(AppSettings& s, const std::string& today_bucket) {
+    s.quit_hours = s.quit_day == today_bucket ? s.quit_hours + 1 : 1;
+    s.quit_day = today_bucket;
 }
 
 // Off-Duty lasts until the daily reset. True when it was over: the caller saves the settings.

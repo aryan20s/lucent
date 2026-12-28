@@ -273,6 +273,9 @@ struct AppSettings {
     bool time_checks = true;          // ask what is next after a while without a block
     int task_from_min = 9 * 60;       // hours Plan Today picks times in; an end before the start is the next day
     int task_to_min = 22 * 60;
+    bool reopen_when_closed = true;   // quitting only lasts a while, and a killed app comes back (Windows)
+    std::string quit_day;             // logical day bucket quit_hours counts
+    int quit_hours = 0;               // times it was quit for an hour that day
     int deep_work_cap_minutes = 240;
     // Non-punitive rolling consistency goals (replaces fragile consecutive streaks)
     int consistency_window_days = 20; // 14 | 20 | 30 rolling days

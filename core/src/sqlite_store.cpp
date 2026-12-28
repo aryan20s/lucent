@@ -414,7 +414,7 @@ bool SqliteStore::init_schema_locked() {
 
         CREATE TABLE IF NOT EXISTS off_days (
             day TEXT NOT NULL,
-            kind TEXT NOT NULL DEFAULT 'off', -- 'start': the day counting began
+            kind TEXT NOT NULL DEFAULT 'off', -- 'late': taken after work that day; 'start': the day counting began
             PRIMARY KEY (day, kind)
         );
 
@@ -509,6 +509,9 @@ bool SqliteStore::init_schema_locked() {
     exec_sql_locked("ALTER TABLE app_settings ADD COLUMN time_checks INTEGER NOT NULL DEFAULT 1;");
     exec_sql_locked("ALTER TABLE app_settings ADD COLUMN task_from_min INTEGER NOT NULL DEFAULT 540;");
     exec_sql_locked("ALTER TABLE app_settings ADD COLUMN task_to_min INTEGER NOT NULL DEFAULT 1320;");
+    exec_sql_locked("ALTER TABLE app_settings ADD COLUMN reopen_when_closed INTEGER NOT NULL DEFAULT 1;");
+    exec_sql_locked("ALTER TABLE app_settings ADD COLUMN quit_day TEXT NOT NULL DEFAULT '';");
+    exec_sql_locked("ALTER TABLE app_settings ADD COLUMN quit_hours INTEGER NOT NULL DEFAULT 0;");
     // Park & Close used to silence blocks with a status nothing cleared; it moves their start now
     exec_sql_locked("UPDATE tasks SET status='scheduled' WHERE status='parked_tomorrow';");
     exec_sql_locked("ALTER TABLE category_rules ADD COLUMN name TEXT NOT NULL DEFAULT '';");
@@ -1225,8 +1228,8 @@ DaysOff SqliteStore::days_off(const std::string& today_bucket) {
         "WITH worked AS (SELECT DISTINCT day_bucket AS day FROM session_logs WHERE bucket=0 AND source_kind!='habit') "
         "SELECT (SELECT COUNT(*) FROM worked WHERE day >= (SELECT day FROM off_days WHERE kind='start') "
         "        AND day NOT IN (SELECT day FROM off_days WHERE kind='off')), "
-        "       (SELECT COUNT(*) FROM off_days WHERE kind='off'), "
-        "       EXISTS (SELECT 1 FROM off_days WHERE kind='off' AND day=?1), "
+        "       (SELECT COUNT(DISTINCT day) FROM off_days WHERE kind!='start'), "
+        "       EXISTS (SELECT 1 FROM off_days WHERE kind!='start' AND day=?1), "
         "       EXISTS (SELECT 1 FROM worked WHERE day=?1);";
     if (sqlite3_prepare_v2(db_, sql, -1, &st, nullptr) != SQLITE_OK) return d;
     bind_text(st, 1, today_bucket);
@@ -1245,7 +1248,10 @@ bool SqliteStore::set_day_off(const std::string& day_bucket, bool off) {
     std::lock_guard<std::mutex> lock(mu_);
     if (!db_ || day_bucket.empty()) return false;
     sqlite3_stmt* st = nullptr;
-    const char* sql = off ? "INSERT OR IGNORE INTO off_days (day, kind) VALUES (?, 'off');" : "DELETE FROM off_days WHERE day=? AND kind='off';";
+    // Work done before taking the rest of the day off still makes it a working day
+    const char* sql = off ? "INSERT INTO off_days (day, kind) SELECT ?1, CASE WHEN EXISTS (SELECT 1 FROM session_logs WHERE day_bucket=?1 AND bucket=0 "
+                            "AND source_kind!='habit') THEN 'late' ELSE 'off' END WHERE NOT EXISTS (SELECT 1 FROM off_days WHERE day=?1 AND kind!='start');"
+                          : "DELETE FROM off_days WHERE day=?1 AND kind!='start';";
     if (sqlite3_prepare_v2(db_, sql, -1, &st, nullptr) != SQLITE_OK) return false;
     bind_text(st, 1, day_bucket);
     const bool ok = sqlite3_step(st) == SQLITE_DONE;
@@ -2172,7 +2178,7 @@ AppSettings SqliteStore::load_settings() const {
         "close_to_tray, win_x, win_y, win_w, win_h, win_maximized, "
         "activity_tracking_enabled, guard_enforcement_enabled, afk_threshold_sec, "
         "consistency_window_days, consistency_target_pct, daily_baseline_minutes, "
-        "off_duty_day, input_stats_enabled, morning_plan, plan_day, time_checks, task_from_min, task_to_min "
+        "off_duty_day, input_stats_enabled, morning_plan, plan_day, time_checks, task_from_min, task_to_min, reopen_when_closed, quit_day, quit_hours "
         "FROM app_settings WHERE id=1;";
     sqlite3_stmt* st = nullptr;
     if (sqlite3_prepare_v2(db_, sql, -1, &st, nullptr) != SQLITE_OK) return s;
@@ -2214,6 +2220,9 @@ AppSettings SqliteStore::load_settings() const {
         s.time_checks = sqlite3_column_int(st, 35) != 0;
         const int from = sqlite3_column_int(st, 36), to = sqlite3_column_int(st, 37);
         if (from >= 0 && from < 1440 && to >= 0 && to < 1440 && from != to) { s.task_from_min = from; s.task_to_min = to; }
+        s.reopen_when_closed = sqlite3_column_int(st, 38) != 0;
+        s.quit_day = col_text(st, 39);
+        s.quit_hours = std::max(0, sqlite3_column_int(st, 40));
     }
     sqlite3_finalize(st);
     return s;
@@ -2234,8 +2243,8 @@ bool SqliteStore::save_settings(const AppSettings& s) {
         "close_to_tray, win_x, win_y, win_w, win_h, win_maximized, "
         "activity_tracking_enabled, guard_enforcement_enabled, afk_threshold_sec, "
         "consistency_window_days, consistency_target_pct, daily_baseline_minutes, "
-        "off_duty_day, input_stats_enabled, morning_plan, plan_day, time_checks, task_from_min, task_to_min"
-        ") VALUES (1,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?);";
+        "off_duty_day, input_stats_enabled, morning_plan, plan_day, time_checks, task_from_min, task_to_min, reopen_when_closed, quit_day, quit_hours"
+        ") VALUES (1,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?);";
     sqlite3_stmt* st = nullptr;
     if (sqlite3_prepare_v2(db_, sql, -1, &st, nullptr) != SQLITE_OK) return false;
     sqlite3_bind_int(st, 1, s.testing_mode ? 1 : 0);
@@ -2276,6 +2285,9 @@ bool SqliteStore::save_settings(const AppSettings& s) {
     sqlite3_bind_int(st, 36, s.time_checks ? 1 : 0);
     sqlite3_bind_int(st, 37, s.task_from_min);
     sqlite3_bind_int(st, 38, s.task_to_min);
+    sqlite3_bind_int(st, 39, s.reopen_when_closed ? 1 : 0);
+    bind_text(st, 40, s.quit_day);
+    sqlite3_bind_int(st, 41, s.quit_hours);
 
     const bool ok = sqlite3_step(st) == SQLITE_DONE;
     sqlite3_finalize(st);
