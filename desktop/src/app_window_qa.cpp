@@ -824,9 +824,25 @@ bool AppWindow::run_visual_qa(const std::wstring& out_dir) {
         settings_.off_duty = true;
         reload_cache();
         settle_and_snap(L"20c_today_day_off");
+        open_modal(ModalKind::QuitLucent);
+        settle_and_snap(L"19h_modal_quit_day_off");
+        close_modal();
         db_.set_day_off(sched_.day_bucket(now_epoch()), false);
         settings_.off_duty = false;
         reload_cache();
+        open_modal(ModalKind::QuitLucent);
+        settle_and_snap(L"19h2_modal_quit");
+        {
+            const AppSettings before = settings_;
+            const DaysOff balance = days_off_;
+            count_hour_quit(settings_, sched_.day_bucket(now_epoch()));
+            count_hour_quit(settings_, sched_.day_bucket(now_epoch()));
+            days_off_.left = 0;
+            settle_and_snap(L"19h3_modal_quit_none_left");
+            settings_ = before;
+            days_off_ = balance;
+        }
+        close_modal();
         days_off_.worked_today = false;
         open_modal(ModalKind::ShutdownRitual);
         settle_and_snap(L"19e2_modal_park_costs_day");

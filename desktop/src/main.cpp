@@ -1,4 +1,5 @@
 #include "app_window.hpp"
+#include "reopen_win.hpp"
 
 #include <windows.h>
 
@@ -10,11 +11,12 @@ namespace {
 // Held for the life of the process, so two copies never write to the same database.
 class SingleInstance {
 public:
-    SingleInstance() : mutex_(CreateMutexW(nullptr, FALSE, L"Local\\Lucent.SingleInstance")) {
+    // `quiet`: brought back on its own, so a copy that already runs is left as it is.
+    explicit SingleInstance(bool quiet) : mutex_(CreateMutexW(nullptr, FALSE, L"Local\\Lucent.SingleInstance")) {
         // Access denied means a copy with higher rights owns it; any other failure must not block startup.
         if (!mutex_) {
             primary_ = GetLastError() != ERROR_ACCESS_DENIED;
-            if (!primary_) lucent::win::AppWindow::activate_running_instance();
+            if (!primary_ && !quiet) lucent::win::AppWindow::activate_running_instance();
             return;
         }
         // The other copy may still be starting (no window yet) or shutting down (mutex about to be freed).
@@ -26,7 +28,7 @@ public:
                 primary_ = true;
                 return;
             }
-            if (lucent::win::AppWindow::activate_running_instance()) return;
+            if (!quiet && lucent::win::AppWindow::activate_running_instance()) return;
         }
     }
     ~SingleInstance() {
@@ -47,6 +49,7 @@ private:
 } // namespace
 
 int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE /*hPrevInstance*/, PWSTR pCmdLine, int nCmdShow) {
+    if (const auto code = lucent::win::reopen::run_helper(pCmdLine ? pCmdLine : L"")) return *code;
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
 
     std::wstring cmd = pCmdLine ? std::wstring(pCmdLine) : std::wstring();
@@ -73,19 +76,22 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE /*hPrevInstance*/, PWSTR pCmd
 
     // Declared before the app, so the mutex is released only after the database is closed.
     std::optional<SingleInstance> instance;
-    if (qa_dir.empty() && !instance.emplace().primary()) return 0;
+    const bool to_tray = cmd.find(lucent::win::reopen::kTrayFlag) != std::wstring::npos;
+    if (qa_dir.empty() && !instance.emplace(to_tray).primary()) return 0;
+    if (qa_dir.empty()) lucent::win::reopen::announce_opened();
 
     lucent::win::AppWindow app(/*use_memory_db=*/!qa_dir.empty());
     while (!app.database_open()) { // running on would lose everything the user does
         if (MessageBoxW(nullptr, app.database_problem().c_str(), L"Lucent", MB_RETRYCANCEL | MB_ICONERROR | MB_SETFOREGROUND) != IDRETRY) return 1;
         app.retry_database();
     }
-    if (!app.create(hInstance, qa_dir.empty() ? nCmdShow : SW_SHOWNORMAL)) {
+    if (!app.create(hInstance, qa_dir.empty() ? (to_tray ? SW_HIDE : nCmdShow) : SW_SHOWNORMAL)) {
         return 1;
     }
 
     if (!qa_dir.empty()) {
         return app.run_visual_qa(qa_dir) ? 0 : 2;
     }
+    app.keep_open(lucent::win::reopen::quick_restarts(cmd));
     return app.run();
 }

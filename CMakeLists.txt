@@ -13,6 +13,7 @@ if(WIN32)
         desktop/src/audio_win.cpp
         desktop/src/audio_mute_win.cpp
         desktop/src/platform_win.cpp
+        desktop/src/reopen_win.cpp
         desktop/src/telemetry_win.cpp
         desktop/src/activity_watcher_win.cpp
         desktop/src/gemini_winhttp.cpp

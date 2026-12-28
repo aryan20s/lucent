@@ -29,6 +29,7 @@ namespace {
 
 constexpr const wchar_t* kMainWindowClass = L"LucentV2MainWindow";
 constexpr LRESULT kActivateAccepted = 0x4C55;
+constexpr int64_t kQuitHourSec = 3600;
 
 UINT activate_message() {
     static const UINT msg = RegisterWindowMessageW(L"Lucent.ActivateRunningInstance");
@@ -467,7 +468,7 @@ void AppWindow::hide_to_tray() {
 void AppWindow::restore_from_tray() {
     in_tray_ = false;
     if (IsIconic(hwnd_)) ShowWindow(hwnd_, SW_RESTORE);
-    ShowWindow(hwnd_, SW_SHOW);
+    ShowWindow(hwnd_, std::exchange(maximize_on_show_, false) ? SW_SHOWMAXIMIZED : SW_SHOW);
     SetForegroundWindow(hwnd_);
     last_qpc_ = qpc_now();
     request_redraw();
@@ -550,10 +551,49 @@ void AppWindow::toggle_pause() {
 }
 
 void AppWindow::request_quit() {
-    when_unlocked([this]() {
-        quitting_ = true;
-        PostMessageW(hwnd_, WM_CLOSE, 0, 0);
+    after_block(session_is_strict(sched_.session()), [this]() {
+        if (!settings_.reopen_when_closed) {
+            quit_now();
+            return;
+        }
+        close_plan();
+        restore_from_tray();
+        open_modal(ModalKind::QuitLucent);
     });
+}
+
+void AppWindow::quit_now() {
+    quitting_ = true;
+    PostMessageW(hwnd_, WM_CLOSE, 0, 0);
+}
+
+int64_t AppWindow::next_reset_s() const {
+    return local_epoch_at(logical_today(now_epoch()) + 1, settings_.daily_reset_hour * 60);
+}
+
+void AppWindow::quit_for(bool until_tomorrow) {
+    if (session_is_strict(sched_.session())) { // started from a card while the dialog was open
+        request_quit();
+        return;
+    }
+    const std::string today = sched_.day_bucket(now_epoch());
+    const bool allowed = until_tomorrow ? on_day_off() || days_off_.left > 0 : hour_quits_left(settings_, today) > 0;
+    if (!allowed) return;
+    if (!reopen::wait_until(until_tomorrow ? next_reset_s() : now_epoch() + kQuitHourSec)) {
+        show_toast(L"Lucent could not arrange to reopen, so it stays open");
+        return;
+    }
+    quit_now();
+    if (!until_tomorrow) {
+        count_hour_quit(settings_, today);
+        persist_settings();
+    } else if (!on_day_off()) {
+        take_day_off();
+    }
+}
+
+void AppWindow::keep_open(int quick_restarts) {
+    if (settings_.reopen_when_closed) watcher_.start(quick_restarts);
 }
 
 // ============================================================================
@@ -648,8 +688,14 @@ bool AppWindow::create(HINSTANCE hInstance, int nCmdShow) {
     SetTimer(hwnd_, kTimerSecId, 1000, nullptr);
 
     const int show_cmd = (nCmdShow == SW_SHOWNORMAL && settings_.win_maximized && !qa_mode_) ? SW_SHOWMAXIMIZED : nCmdShow;
-    ShowWindow(hwnd_, show_cmd);
-    UpdateWindow(hwnd_);
+    if (nCmdShow == SW_HIDE) { // brought back: stays in the tray until it is opened or has something to ask
+        in_tray_ = true;
+        maximize_on_show_ = settings_.win_maximized;
+        init_tray_icon();
+    } else {
+        ShowWindow(hwnd_, show_cmd);
+        UpdateWindow(hwnd_);
+    }
     update_window_title();
     request_redraw();
 
@@ -1819,7 +1865,7 @@ void AppWindow::dispatch_reminders(const std::vector<ReminderEvent>& evs) {
 }
 
 void AppWindow::show_next_queued_reminder() {
-    if (reminder_win_.is_visible() || plan_cover_) return; // Plan Today is answered first
+    if (reminder_win_.is_visible() || plan_cover_ || quitting_) return; // Plan Today is answered first
     while (!pending_reminders_.empty()) {
         ReminderEvent ev = pending_reminders_.front();
         pending_reminders_.pop_front();
@@ -1924,12 +1970,18 @@ LRESULT AppWindow::handle_message(UINT msg, WPARAM wp, LPARAM lp) {
             hide_to_tray();
             return 0;
         }
-        if (!quitting_ && !qa_mode_ && session_is_locked(sched_.session())) {
+        if (!quitting_ && !qa_mode_) {
             request_quit();
             return 0;
         }
         quitting_ = true;
         DestroyWindow(hwnd_);
+        return 0;
+    case WM_ENDSESSION:
+        if (wp) { // Windows ends every program now: nothing to reopen
+            watcher_.stop();
+            flush_dirty_state(/*finalize_open_intervals=*/true);
+        }
         return 0;
     case WM_EXITSIZEMOVE:
         save_window_geometry();

@@ -13,6 +13,7 @@
 #include "lucent/scheduler.hpp"
 #include "lucent/sqlite_store.hpp"
 #include "platform_win.hpp"
+#include "reopen_win.hpp"
 #include "reminder_overlay_win.hpp"
 #include "sightline_pill_win.hpp"
 #include "telemetry_win.hpp"
@@ -64,7 +65,8 @@ enum class ModalKind : int {
     ConfirmClearData = 10,
     EditCategoryRule = 12,
     ProgressGoals = 13,
-    GuardAppeal = 14
+    GuardAppeal = 14,
+    QuitLucent = 15
 };
 
 enum class SliderId : int {
@@ -156,6 +158,7 @@ public:
 
     bool create(HINSTANCE hInstance, int nCmdShow);
     int run();
+    void keep_open(int quick_restarts); // comes back if it is killed, when Settings allows
 
     // Automated visual QA capture
     bool run_visual_qa(const std::wstring& out_dir);
@@ -209,6 +212,9 @@ private:
     void start_session(std::function<bool()> start, const std::string& launch, bool show_today = false);
     void toggle_pause();
     void request_quit();
+    void quit_now();
+    void quit_for(bool until_tomorrow); // Lucent reopens in the tray after an hour or at the daily reset
+    int64_t next_reset_s() const;
     // The usage check-in waiting for an answer ("" / 0: none); the browser extension shows it in-tab.
     void set_pending_checkin(const std::string& service_id, int mark);
     void answer_checkin(const std::string& service_id, int mark);
@@ -580,6 +586,7 @@ private:
     void draw_modal_barrier_triage(const DialogFrame& f);
     void draw_modal_shutdown(const DialogFrame& f);
     void draw_modal_emergency_exit(const DialogFrame& f);
+    void draw_modal_quit(const DialogFrame& f);
     void draw_modal_calibrate_mouse(const DialogFrame& f);
     void draw_modal_confirm_clear(const DialogFrame& f);
     void draw_modal_edit_category_rule(const DialogFrame& f);
@@ -676,6 +683,8 @@ private:
     bool qa_capture_ok_ = false;
     bool in_tray_ = false;
     bool quitting_ = false;
+    bool maximize_on_show_ = false; // started in the tray, maximized before
+    reopen::Watcher watcher_;
     bool tray_added_ = false;
     HICON tray_icon_ = nullptr;
 

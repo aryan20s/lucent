@@ -167,6 +167,8 @@ float AppWindow::modal_height(bool compact, float err_h) {
     case ModalKind::BarrierTriage:
         // No footer: 22 bottom margin, matching the sides
         return 18.0f + kDlgTitleStep + 22.0f + 8.0f + kFieldH * 3.0f + 8.0f * 2.0f + 22.0f;
+    case ModalKind::QuitLucent:
+        return dialog_h(30.0f + kFieldH * 2.0f + kMediumSpacing, compact);
     case ModalKind::PauseBlock:
         return dialog_h(kLabelStep + kFieldH + (pause_stops_ ? 0.0f : kFormGap + kLabelStep + kChoiceH), compact) + err_h;
     default:                          return 250.0f;
@@ -225,6 +227,7 @@ void AppWindow::draw_modal(float w, float h) {
     case ModalKind::BarrierTriage:    draw_modal_barrier_triage(f); break;
     case ModalKind::ShutdownRitual:   draw_modal_shutdown(f); break;
     case ModalKind::EmergencyExit:    draw_modal_emergency_exit(f); break;
+    case ModalKind::QuitLucent:       draw_modal_quit(f); break;
     case ModalKind::CalibrateMouse:   draw_modal_calibrate_mouse(f); break;
     case ModalKind::ConfirmClearData: draw_modal_confirm_clear(f); break;
     case ModalKind::EditCategoryRule: draw_modal_edit_category_rule(f); break;
@@ -1318,6 +1321,42 @@ void AppWindow::draw_modal_emergency_exit(const DialogFrame& f) {
     draw_dialog_footer(f, {
         {L"End Active Block", "ex_gof", 3, [this]() { submit_active_modal(); }, 142.0f, can_exit},
         cancel_action("ex_c"),
+    });
+}
+
+void AppWindow::draw_modal_quit(const DialogFrame& f) {
+    const float ml = f.ml, mr = f.mr;
+    float cy = f.top;
+    draw_dialog_title(f, cy, L"Quit Lucent", "ql_x");
+    cy += kDlgTitleStep;
+    draw_text(L"Reminders, limits and blocking stop until Lucent reopens.", D2D1::RectF(ml, cy, mr, cy + 22.0f), fmt_small_.Get(), kTextSecondary); cy += 30.0f;
+
+    const auto reopens = [](int64_t at) {
+        const std::time_t t = static_cast<std::time_t>(at);
+        std::tm tm{};
+        localtime_s(&tm, &t);
+        return std::format(L"Reopens at {:02}:{:02}. ", tm.tm_hour, tm.tm_min);
+    };
+    const auto row = [&](const wchar_t* label, const char* id, const std::wstring& note, bool allowed, bool until_tomorrow) {
+        draw_button(D2D1::RectF(ml, cy, ml + 128.0f, cy + kFieldH), label, id, 0, [this, until_tomorrow]() { quit_for(until_tomorrow); }, allowed);
+        draw_text(note, D2D1::RectF(ml + 142.0f, cy, mr, cy + kFieldH), fmt_small_.Get(), kTextMuted);
+        cy += kFieldH + kMediumSpacing;
+    };
+    const int64_t now_s = now_epoch();
+    const int hours = hour_quits_left(settings_, sched_.day_bucket(now_s));
+    row(L"For 1 Hour", "ql_1h", hours > 0 ? reopens(now_s + 3600) + std::to_wstring(hours) + L" of " + std::to_wstring(kHourQuitsPerDay) + L" left today" : L"Used twice today", hours > 0, false);
+    const int left = days_off_.left;
+    row(L"Until Tomorrow", "ql_day",
+        on_day_off() ? reopens(next_reset_s()) + L"Today is a day off already"
+        : left > 0 ? reopens(next_reset_s()) + L"Takes 1 of " + std::to_wstring(left) + (left == 1 ? L" day off" : L" days off")
+        : L"No days off left. " + next_day_off_text(), on_day_off() || left > 0, true);
+
+    draw_dialog_footer(f, {
+        {L"Hide to Tray", "ql_tray", 1, [this]() {
+            close_modal();
+            hide_to_tray();
+        }, 128.0f},
+        cancel_action("ql_cn"),
     });
 }
 

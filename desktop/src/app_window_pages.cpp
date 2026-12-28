@@ -1314,7 +1314,7 @@ float AppWindow::draw_page_settings(D2D1_RECT_F view, float y) {
     constexpr float kSetRowH = 48.0f, kSetRowGap = 6.0f;
     const float rh = kSetRowH;
     const float rstep = kSetRowH + kSetRowGap;
-    const D2D1_RECT_F card = D2D1::RectF(view.left, y, view.right, y + rstep * 11.0f - kSetRowGap);
+    const D2D1_RECT_F card = D2D1::RectF(view.left, y, view.right, y + rstep * 12.0f - kSetRowGap);
     const float l = card.left, r = card.right;
     float ry = card.top;
 
@@ -1353,6 +1353,15 @@ float AppWindow::draw_page_settings(D2D1_RECT_F view, float y) {
         if (settings_.close_to_tray) init_tray_icon();
         else remove_tray_icon();
         persist_settings();
+    }); ry += rstep;
+    draw_toggle_row(D2D1::RectF(l, ry, r, ry + rh), L"Reopen Lucent after it is closed", L"", settings_.reopen_when_closed, "st_reopen", [this]() {
+        const bool turn_on = !settings_.reopen_when_closed;
+        after_block(!turn_on && session_is_strict(sched_.session()), [this, turn_on]() {
+            settings_.reopen_when_closed = turn_on;
+            if (!turn_on) watcher_.stop();
+            else if (!qa_mode_) watcher_.start(0);
+            persist_settings();
+        });
     }); ry += rstep;
     draw_toggle_row(D2D1::RectF(l, ry, r, ry + rh), L"Track active apps and websites", L"", settings_.activity_tracking_enabled, "st_act", [this]() {
         set_activity_tracking(!settings_.activity_tracking_enabled);
