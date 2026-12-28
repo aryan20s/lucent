@@ -67,6 +67,26 @@ const std::vector<Default>& defaults() {
     return kDefaults;
 }
 
+// The phone's apps for the same rules
+const std::vector<std::string>& default_packages(std::string_view id) {
+    static const std::unordered_map<std::string_view, std::vector<std::string>> kPackages = {
+            {"def_01_short_video", {"com.zhiliaoapp.musically", "com.ss.android.ugc.trill", "com.zhiliaoapp.musically.go"}},
+            {"def_02_social", {"com.twitter.android", "com.twitter.android.lite", "com.instagram.android", "com.instagram.lite", "com.instagram.barcelona", "com.reddit.frontpage", "com.ninegag.android.app"}},
+            {"def_03_coding", {"com.termux", "com.foxdebug.acode"}},
+            {"def_04_dev_sites", {"com.github.android"}},
+            {"def_05_research", {"com.ichi2.anki", "org.wikipedia", "org.zotero.android"}},
+            {"def_06_documents", {"com.google.android.apps.docs", "com.google.android.apps.docs.editors.docs", "com.google.android.apps.docs.editors.sheets", "com.google.android.apps.docs.editors.slides", "com.google.android.keep", "notion.id", "md.obsidian", "com.microsoft.office.word", "com.microsoft.office.excel", "com.microsoft.office.powerpoint", "com.microsoft.office.onenote", "com.microsoft.office.officehubrow", "com.adobe.reader"}},
+            {"def_07_art", {"com.adsk.sketchbook", "org.krita", "jp.ne.ibis.ibispaintx.app"}},
+            {"def_08_music", {"com.bandlab.bandlab", "com.kinemaster.kinemasterfree"}},
+            {"def_09_games", {"com.valvesoftware.android.steam.community", "com.valvesoftware.steamlink", "com.mojang.minecraftpe", "com.roblox.client", "com.supercell.clashofclans", "com.supercell.clashroyale", "com.supercell.brawlstars"}},
+            {"def_10_streaming", {"com.google.android.youtube", "com.google.android.apps.youtube.music", "tv.twitch.android.app", "com.netflix.mediaclient", "com.crunchyroll.crunchyroid", "com.spotify.music", "com.disney.disneyplus", "com.amazon.avod.thirdpartyclient", "org.videolan.vlc"}},
+            {"def_11_messaging", {"com.discord", "com.Slack", "com.whatsapp", "com.whatsapp.w4b", "org.telegram.messenger", "org.thoughtcrime.securesms", "com.microsoft.teams", "com.google.android.apps.messaging", "com.samsung.android.messaging", "com.google.android.gm", "com.microsoft.office.outlook", "us.zoom.videomeetings"}},
+    };
+    static const std::vector<std::string> kNone;
+    const auto it = kPackages.find(id);
+    return it != kPackages.end() ? it->second : kNone;
+}
+
 void push_unique(std::vector<std::string>& v, const std::string& s) {
     if (std::find(v.begin(), v.end(), s) == v.end()) v.push_back(s);
 }
@@ -97,7 +117,7 @@ LifeBucket bucket_of(int index) noexcept {
     return index == 1 ? LifeBucket::Hobby : (index == 2 || index == 3) ? LifeBucket::Fun : LifeBucket::Work;
 }
 
-std::vector<CategoryRule> default_rules(const std::vector<std::string>& seen_apps) {
+std::vector<CategoryRule> default_rules(const std::vector<std::string>& seen_apps, bool android) {
     std::vector<CategoryRule> out;
     out.reserve(defaults().size());
     for (const Default& d : defaults()) {
@@ -121,6 +141,10 @@ std::vector<CategoryRule> default_rules(const std::vector<std::string>& seen_app
         r.category = d.category;
         r.bucket = bucket_of(d.bucket);
         r.priority = kDefaultPriority;
+        if (android) {
+            for (const std::string& p : default_packages(d.id)) rule_match::add_app(r.rules, p);
+            apps.clear();
+        }
         for (const std::string& a : apps) r.rules.exe += (r.rules.exe.empty() ? "" : ", ") + a;
         r.rules.url = rule_match::sites_pattern(d.sites);
         out.push_back(std::move(r));

@@ -1776,7 +1776,12 @@ bool SqliteStore::add_default_category_rules() {
         seen = files_.seen_apps();
     }
     bool ok = true;
-    for (const CategoryRule& r : categories::default_rules(seen)) ok = upsert_category_rule(r) && ok;
+#ifdef __ANDROID__
+    constexpr bool kAndroid = true;
+#else
+    constexpr bool kAndroid = false;
+#endif
+    for (const CategoryRule& r : categories::default_rules(seen, kAndroid)) ok = upsert_category_rule(r) && ok;
     if (!ok) return false; // tried again at the next start
     std::lock_guard<std::mutex> lock(mu_);
     return exec_sql_locked("PRAGMA user_version=1;");

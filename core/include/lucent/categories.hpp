@@ -26,8 +26,8 @@ LifeBucket bucket_of(int index) noexcept;
 
 // The editable rules a new database starts with. They are the oldest rules, so any rule added later wins.
 // `seen_apps` (real app names from history) gives an app its recorded case, and adds the versioned
-// names a fixed list cannot know ("gimp-2.10.exe").
-std::vector<CategoryRule> default_rules(const std::vector<std::string>& seen_apps = {});
+// names a fixed list cannot know ("gimp-2.10.exe"). `android` names the phone's apps instead.
+std::vector<CategoryRule> default_rules(const std::vector<std::string>& seen_apps = {}, bool android = false);
 
 
 // The name shown for a rule saved without one: the first thing it matches ("Discord", "ocw.mit.edu").

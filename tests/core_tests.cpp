@@ -1813,6 +1813,17 @@ int main() {
         CHECK(cat("netflix.com") == "Fun");
         CHECK(cat("m.youtube.com") == "Fun");
         CHECK(cat("en.wikipedia.org") == "Work");
+
+        // On the phone the same rules name its apps, by exact package
+        const auto phone = categories::default_rules({}, /*android=*/true);
+        CHECK(phone.size() == defaults.size());
+        for (const auto& r : phone) CHECK(r.rules.exe.empty() && rule_match::problem(r.rules).message.empty());
+        const auto app = [&](const std::string& pkg, const std::string& url = "") {
+            return ActivityTracker::classify(pkg, "App", "", url, false, phone).category;
+        };
+        for (const char* p : {"com.zhiliaoapp.musically", "com.instagram.android", "com.reddit.frontpage", "com.twitter.android"}) CHECK(app(p) == "Mindless Drift");
+        CHECK(app("com.google.android.youtube") == "Fun" && app("com.google.android.youtube", "https://www.youtube.com/shorts") == "Mindless Drift");
+        CHECK(app("com.ichi2.anki") == "Work" && app("com.whatsapp") == "Communication" && app("com.example.whatsapp") == "Uncategorized");
     }
 
     // Patterns in plain words, for every list; one with no plain form is shown as written
