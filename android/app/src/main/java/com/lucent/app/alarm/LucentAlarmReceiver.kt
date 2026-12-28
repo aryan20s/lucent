@@ -4,9 +4,8 @@ import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
 import com.lucent.app.LucentCore
-import com.lucent.app.MainActivity
-import com.lucent.app.PadAudioPlayer
 import com.lucent.app.ReminderData
+import com.lucent.app.service.LucentGuardService
 import org.json.JSONObject
 
 /**
@@ -23,22 +22,13 @@ class LucentAlarmReceiver : BroadcastReceiver() {
             Intent.ACTION_TIME_CHANGED,
             Intent.ACTION_TIMEZONE_CHANGED,
             Intent.ACTION_MY_PACKAGE_REPLACED -> {
-                catchUp(context, restarted = action == Intent.ACTION_BOOT_COMPLETED || action == Intent.ACTION_MY_PACKAGE_REPLACED)
-                rearm(context)
+                collect(context)
+                if (action == Intent.ACTION_BOOT_COMPLETED || action == Intent.ACTION_MY_PACKAGE_REPLACED) {
+                    Reminders.dispatch(context, ExactAlarmScheduler.restoreHabitSnoozes(context))
+                }
             }
 
-            ExactAlarmScheduler.ACTION_FIRE_REMINDER, ExactAlarmScheduler.ACTION_BLOCK_END -> {
-                // The core decides what is due (and claims it, so the open app never shows it twice)
-                val due = JSONObject(LucentCore.nCollectDue())
-                Reminders.dispatch(context, ReminderData.list(due.optJSONArray("reminders")?.toString()))
-                val s = LucentCore.session()
-                // With the app in front its own once-a-second tick shows Block Complete
-                if (s.active && s.softEnded && !MainActivity.inFront) {
-                    PadAudioPlayer.play(s.pad)
-                    ExactAlarmScheduler.showBlockEnd(context, s.title)
-                }
-                rearm(context)
-            }
+            ExactAlarmScheduler.ACTION_FIRE_REMINDER, ExactAlarmScheduler.ACTION_BLOCK_END, ExactAlarmScheduler.ACTION_PROMPT -> collect(context)
 
             ExactAlarmScheduler.ACTION_HABIT_SNOOZE -> {
                 ReminderData.parse(intent.getStringExtra(ReminderActivity.EXTRA_JSON))?.let {
@@ -47,27 +37,17 @@ class LucentAlarmReceiver : BroadcastReceiver() {
                 }
             }
         }
+        ExactAlarmScheduler.syncAll(context)
     }
 
     /**
-     * What came due while nothing was listening (the phone was off, or its clock moved): recent
-     * misses ring now, older ones are reported as carryover, as when the app opens.
+     * What came due, also while nothing was listening (the phone was off, or its clock moved): recent
+     * misses ring now, older ones share one card. The core claims each, so nothing shows twice.
      */
-    private fun catchUp(ctx: Context, restarted: Boolean) {
+    private fun collect(ctx: Context) {
         val due = JSONObject(LucentCore.nCollectDue())
         Reminders.dispatch(ctx, ReminderData.list(due.optJSONArray("reminders")?.toString()))
-        val carry = due.optInt("carryover")
-        if (carry > 0) ExactAlarmScheduler.showCarryover(ctx, carry)
-        if (!restarted) return
-        Reminders.dispatch(ctx, ExactAlarmScheduler.restoreHabitSnoozes(ctx))
-        // A block that ran out while the phone was off still needs its Extend or Complete
-        val s = LucentCore.session()
-        if (s.active && s.softEnded && !MainActivity.inFront) ExactAlarmScheduler.showBlockEnd(ctx, s.title)
-    }
-
-    private fun rearm(ctx: Context) {
-        ExactAlarmScheduler.scheduleNext(ctx)
-        ExactAlarmScheduler.scheduleBlockEnd(ctx)
-        ExactAlarmScheduler.updateSightlineNotification(ctx)
+        // Without the app guard nobody can tell when the phone is used, so what waits is told as a notification
+        Prompts.offer(ctx, present = !LucentGuardService.isEnabled(ctx) || Prompts.canOpen(ctx))
     }
 }

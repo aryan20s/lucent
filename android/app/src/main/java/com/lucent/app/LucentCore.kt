@@ -156,15 +156,34 @@ data class ShelfItem(
     val energy: String,
     val progress: String,
     val launchTarget: String,
-    val tinyAction: String
+    val tinyAction: String,
+    val due: String,
+    val dueLabel: String
 ) {
     companion object {
         fun from(o: JSONObject) = ShelfItem(
             o.optString("id"), o.optInt("shelf"), o.optInt("bucket"), o.optString("title"), o.optInt("est", 25),
-            o.optString("energy"), o.optString("progress"), o.optString("launch"), o.optString("tiny")
+            o.optString("energy"), o.optString("progress"), o.optString("launch"), o.optString("tiny"),
+            o.optString("due"), o.optString("due_label")
         )
     }
 }
+
+/** Something to do that has no time today: an unfinished block of an earlier day, or a Work shelf item. */
+data class PlanItem(
+    val id: String, val isTask: Boolean, val title: String, val step: String, val launch: String,
+    val minutes: Int, val due: String, val note: String, val bucket: Int
+) {
+    companion object {
+        fun from(o: JSONObject) = PlanItem(o.optString("id"), o.optBoolean("task"), o.optString("title"), o.optString("step"),
+            o.optString("launch"), o.optInt("minutes", 25), o.optString("due"), o.optString("note"), o.optInt("bucket"))
+
+        fun list(a: JSONArray?): List<PlanItem> = if (a == null) emptyList() else (0 until a.length()).map { from(a.getJSONObject(it)) }
+    }
+}
+
+/** What to do now: a block of today ([timed]) or something waiting. [when]: "missed at 14:00", "due today". */
+data class NextUp(val item: PlanItem, val timed: Boolean, val whenText: String)
 
 /** What a limit, a whitelist or a category matches, and what it leaves out, by kind. One matcher in the core reads it. */
 data class MatchRules(
@@ -304,8 +323,16 @@ data class Settings(
     val resetHour: Int = 4,
     val goalWindow: Int = 20,
     val goalTarget: Int = 75,
-    val goalBaseline: Int = 15
-)
+    val goalBaseline: Int = 15,
+    val morningPlan: Boolean = true,
+    val timeChecks: Boolean = true,
+    val taskFrom: Int = 9 * 60,
+    val taskTo: Int = 22 * 60,
+    val closedUntil: Long = 0
+) {
+    /** Lucent is paused as a whole: nothing reminds, asks or blocks. */
+    val closed: Boolean get() = closedUntil > System.currentTimeMillis() / 1000
+}
 
 object LucentCore {
     init {
@@ -369,7 +396,8 @@ object LucentCore {
     @JvmStatic external fun nStartTask(id: String, tiny: Boolean): Boolean
     @JvmStatic external fun nStartAdHoc(json: String): Boolean
     @JvmStatic external fun nTogglePause()
-    @JvmStatic external fun nPause()
+    @JvmStatic external fun nPauseFor(minutes: Int, note: String): Boolean
+    @JvmStatic external fun nStopFor(note: String)
     @JvmStatic external fun nExtend(mins: Int)
     @JvmStatic external fun nShrink(secs: Int)
     @JvmStatic external fun nComplete(): String
@@ -380,6 +408,24 @@ object LucentCore {
     @JvmStatic external fun nUtilityUnlock()
     @JvmStatic external fun nEmergencyExit(reason: String): String
     @JvmStatic external fun nSaveExitReflection(id: Long, body: String): String
+
+    // Plan Today, To Do and the prompts
+    @JvmStatic external fun nOffer(json: String): String
+    @JvmStatic external fun nAct(json: String): String
+    @JvmStatic external fun nNextWake(): Long
+    @JvmStatic external fun nTodo(): String
+    @JvmStatic external fun nTodoAdd(text: String, step: String): String
+    @JvmStatic external fun nQuickEntry(text: String): String
+    @JvmStatic external fun nSetStep(id: String, step: String): Boolean
+    @JvmStatic external fun nPlanView(picks: String): String
+    @JvmStatic external fun nPlanCommit(picks: String, start: Boolean): String
+    @JvmStatic external fun nPlanLater()
+    @JvmStatic external fun nNextAt(minute: Int): Long
+    @JvmStatic external fun nDayOff(): Boolean
+    @JvmStatic external fun nDaysOff(): String
+    @JvmStatic external fun nResumeFocus()
+    @JvmStatic external fun nClose(untilTomorrow: Boolean): Boolean
+    @JvmStatic external fun nReopen()
 
     // Reminders
     @JvmStatic external fun nNextAlarm(): String
@@ -403,6 +449,7 @@ object LucentCore {
     // Statistics
     @JvmStatic external fun nProgress(rangeDays: Int): String
     @JvmStatic external fun nActivity(rangeDays: Int, filter: String): String
+    @JvmStatic external fun nBlocked(rangeDays: Int): String
     @JvmStatic external fun nDigest(rangeDays: Int): String
     @JvmStatic external fun nQaActivity(app: String, title: String, url: String, startEpochSec: Long, seconds: Int)
 
@@ -451,7 +498,12 @@ object LucentCore {
             resetHour = o.optInt("reset_hour", 4),
             goalWindow = o.optInt("goal_window", 20),
             goalTarget = o.optInt("goal_target", 75),
-            goalBaseline = o.optInt("goal_baseline", 15)
+            goalBaseline = o.optInt("goal_baseline", 15),
+            morningPlan = o.optBoolean("morning_plan", true),
+            timeChecks = o.optBoolean("time_checks", true),
+            taskFrom = o.optInt("task_from", 9 * 60),
+            taskTo = o.optInt("task_to", 22 * 60),
+            closedUntil = o.optLong("closed_until")
         )
         val p = PadTuning.from(o.optJSONObject("pad"))
         tuning.seed = p.seed
@@ -539,6 +591,14 @@ object LucentCore {
 
     fun suggestion(preferFun: Boolean, index: Int): ShelfItem? =
         nSuggestion(preferFun, index).takeIf { it.isNotBlank() }?.let { ShelfItem.from(JSONObject(it)) }
+
+    /** What waits to be done, and what is next. */
+    fun todo(): Pair<List<PlanItem>, NextUp?> {
+        val o = JSONObject(nTodo())
+        val n = o.optJSONObject("next")
+        return PlanItem.list(o.optJSONArray("items")) to
+            n?.let { NextUp(PlanItem.from(it.getJSONObject("item")), it.optBoolean("timed"), it.optString("when")) }
+    }
 
     fun nextAlarm(): ReminderData? = ReminderData.parse(nNextAlarm())
 

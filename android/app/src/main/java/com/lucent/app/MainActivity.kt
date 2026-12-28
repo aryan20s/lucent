@@ -20,10 +20,13 @@ import android.widget.ScrollView
 import android.widget.TextView
 import com.lucent.app.alarm.ExactAlarmScheduler
 import com.lucent.app.alarm.IntentLauncher
+import com.lucent.app.alarm.PlanActivity
+import com.lucent.app.alarm.Prompts
 import com.lucent.app.alarm.Reminders
 import com.lucent.app.ui.Btn
 import com.lucent.app.ui.ButtonSize
 import com.lucent.app.ui.Dialogs
+import com.lucent.app.ui.LucentDialog
 import com.lucent.app.ui.Page
 import com.lucent.app.ui.QaSeed
 import com.lucent.app.ui.SchedulePage
@@ -31,6 +34,7 @@ import com.lucent.app.ui.SettingsPage
 import com.lucent.app.ui.ShelvesPage
 import com.lucent.app.ui.StatsPage
 import com.lucent.app.ui.TextType
+import com.lucent.app.service.LucentGuardService
 import com.lucent.app.ui.TodayPage
 import com.lucent.app.ui.Ui
 import com.lucent.app.ui.col
@@ -58,8 +62,8 @@ class MainActivity : Activity() {
     private val handler = Handler(Looper.getMainLooper())
     private var page: Page? = null
     private val scrollByTab = HashMap<Int, Int>()
-    private var softEndShown = false
-    private var offDutySeconds = 0
+    private var seconds = 0
+    private var wasClosed = false
     private var lastCue = "\u0000"
 
     private val secTicker = object : Runnable {
@@ -118,12 +122,10 @@ class MainActivity : Activity() {
         if (!LucentCore.dbInitialized) return
         inFront = true
         LucentCore.loadSettings()
-        // Catch up like the desktop at startup: recent misses fire, older ones become carryover
+        // Catch up like the desktop at startup: recent misses fire, older ones share one card
         if (!LucentCore.qaMode) {
             val due = JSONObject(LucentCore.nCollectDue())
             Reminders.dispatch(this, ReminderData.list(due.optJSONArray("reminders")?.toString()))
-            val carry = due.optInt("carryover")
-            if (carry > 0) toast(if (carry == 1) "1 earlier block moved to carryover" else "$carry earlier blocks moved to carryover")
         }
         syncSystem()
         refresh()
@@ -141,14 +143,18 @@ class MainActivity : Activity() {
     private fun onSecond() {
         val r = JSONObject(LucentCore.nTick())
         val s = LucentCore.session()
-        if (r.optBoolean("soft_ended")) PadAudioPlayer.play(s.pad)
-        showSoftEnd(s)
         Reminders.dispatch(this, ReminderData.list(r.optJSONArray("reminders")?.toString()))
         page?.tick(s)
-        if (LucentCore.settings.offDuty && ++offDutySeconds % 30 == 0) {
+        if (LucentCore.settings.offDuty && ++seconds % 30 == 0) {
             LucentCore.loadSettings() // the daily reset ends it
             if (!LucentCore.settings.offDuty) changed()
         }
+        if (wasClosed != LucentCore.settings.closed) {
+            wasClosed = LucentCore.settings.closed
+            changed()
+        }
+        // A dialog being filled in is not covered by a card, unless the block itself is over or paused
+        if (!LucentCore.qaMode && (LucentDialog.open == 0 || s.active)) Prompts.offer(this, present = LucentDialog.open == 0)
         val cue = if (LucentCore.settings.sightline) LucentCore.nSightline() else ""
         if (cue != lastCue) {
             lastCue = cue
@@ -158,11 +164,7 @@ class MainActivity : Activity() {
 
     /** Re-arms the next reminder, the block-end alarm and the sightline after any change. */
     fun syncSystem() {
-        if (LucentCore.qaMode) return
-        Reminders.dropStarted(this)
-        ExactAlarmScheduler.scheduleNext(this)
-        ExactAlarmScheduler.scheduleBlockEnd(this)
-        ExactAlarmScheduler.updateSightlineNotification(this)
+        ExactAlarmScheduler.syncAll(this)
     }
 
     /** Rebuilds the current page from the database, keeping its scroll position. */
@@ -219,17 +221,11 @@ class MainActivity : Activity() {
                 } })
             }
             "appeal" -> i.getStringExtra("appeal")?.let { Dialogs.appeal(this, JSONObject(it)) }
-            "softend" -> showSoftEnd(LucentCore.session())
+            "stop" -> if (LucentCore.session().active) Dialogs.pause(this, stop = true)
         }
     }
 
-    /** Block Complete, once per ended block, in place of its notification. */
-    private fun showSoftEnd(s: SessionState) {
-        if (!s.active || !s.softEnded || softEndShown) return
-        softEndShown = true
-        ExactAlarmScheduler.cancelBlockEnd(this)
-        Dialogs.softEnd(this, s) { softEndShown = false }
-    }
+    fun openPlan(pick: String = "") = startActivity(Intent(this, PlanActivity::class.java).putExtra(PlanActivity.EXTRA_PICK, pick))
 
     // ---- Files (Storage Access Framework) -----------------------------------------------------------
 
@@ -339,12 +335,14 @@ class MainActivity : Activity() {
         val menu = PopupMenu(this, anchor)
         menu.menu.add(0, 1, 0, "Park & Close…")
         menu.menu.add(0, 2, 1, "Emergency Exit…")
-        menu.menu.add(0, 3, 2, "Settings")
+        menu.menu.add(0, 4, 2, "Pause Lucent…")
+        menu.menu.add(0, 3, 3, "Settings")
         menu.setOnMenuItemClickListener {
             when (it.itemId) {
                 1 -> Dialogs.afterBlock(this, LucentCore.session().isLocked) { Dialogs.parkAndClose(this) }
                 2 -> Dialogs.emergencyExit(this)
                 3 -> selectTab(TAB_SETTINGS)
+                4 -> Dialogs.afterBlock(this, LucentCore.session().isStrict) { Dialogs.pauseLucent(this) }
             }
             true
         }

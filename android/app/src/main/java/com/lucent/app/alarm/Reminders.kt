@@ -14,6 +14,12 @@ import com.lucent.app.ReminderData
 object Reminders {
     private val waiting = ArrayDeque<ReminderData>()
     private var current: ReminderData? = null
+    private var shownAt = 0L
+    @Volatile var visible = false
+
+    /** A reminder is on screen, or was a moment ago. One left alone for longer does not hold back the rest. */
+    @Synchronized
+    fun asking() = current != null && System.currentTimeMillis() - shownAt < 10 * 60_000L
 
     @Synchronized
     fun dispatch(ctx: Context, list: List<ReminderData>) {
@@ -34,6 +40,7 @@ object Reminders {
         val newer = current?.takeIf { it.id != id }
         if (newer != null) {
             // An older screen was answered; the newer reminder still needs its notification
+            shownAt = System.currentTimeMillis()
             ExactAlarmScheduler.showReminder(ctx.applicationContext, newer)
             return
         }
@@ -62,6 +69,7 @@ object Reminders {
             val r = waiting.removeFirstOrNull() ?: return
             if (started(r)) continue
             current = r
+            shownAt = System.currentTimeMillis()
             ExactAlarmScheduler.showReminder(ctx.applicationContext, r)
             return
         }

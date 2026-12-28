@@ -337,6 +337,20 @@ class StatsPage(host: MainActivity) : Page(host) {
 
         ranked(content, "Top Apps", a.optJSONArray("apps"), "No app activity yet", "Switch between apps to record active time.", true)
         ranked(content, "Top Websites", a.optJSONArray("domains"), "No website activity yet", "Sites open in a supported browser appear here automatically.", false)
+        blocked(content)
+    }
+
+    /** What was blocked in this range, and why. */
+    private fun blocked(content: LinearLayout) {
+        val ctx = host
+        val a = JSONArray(LucentCore.nBlocked(days))
+        if (a.length() == 0) return
+        val card = Ui.card(ctx, "Blocked Apps & Websites", trailing = if (a.length() > 8) Ui.text(ctx, "Last 8", TextType.Small, R.color.text_muted) else null)
+        for (i in 0 until minOf(8, a.length())) {
+            val b = a.getJSONObject(i)
+            card.addView(Ui.row(ctx, b.optString("target"), b.optString("reason"), listOf(Ui.text(ctx, b.optString("time"), TextType.Small, R.color.text_muted))))
+        }
+        content.addView(card)
     }
 
     /** Ranked apps or sites; the category pill opens Categorize Activity for that item. */

@@ -62,6 +62,7 @@ class ShelvesPage(host: MainActivity) : Page(host) {
             head.addView(Ui.text(ctx, it.title, TextType.Title), Ui.lp(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
             if (it.progress.isNotEmpty()) head.addView(Ui.pill(ctx, it.progress, ctx.col(R.color.accent_cyan)))
             card.addView(head)
+            if (it.dueLabel.isNotEmpty()) card.addView(Ui.text(ctx, it.dueLabel, TextType.Small, R.color.accent_amber).apply { setPadding(0, ctx.px(4), 0, 0) })
             val meta = "${it.estMinutes} min" + if (it.tinyAction.isNotEmpty()) "    ${it.tinyAction}" else ""
             card.addView(Ui.text(ctx, meta, TextType.Small, R.color.text_muted).apply { setPadding(0, ctx.px(4), 0, ctx.px(10)) })
             val actions = mutableListOf<View>()

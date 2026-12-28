@@ -40,7 +40,7 @@ class ReminderActivity : Activity() {
 
     private val padLoop = object : Runnable {
         override fun run() {
-            reminder?.let { PadAudioPlayer.play(it.pad) }
+            if (!Prompts.inCall(this@ReminderActivity)) reminder?.let { PadAudioPlayer.play(it.pad) }
             handler.postDelayed(this, 8500L)
         }
     }
@@ -129,9 +129,7 @@ class ReminderActivity : Activity() {
             finishAndNext()
             return
         }
-        ExactAlarmScheduler.scheduleNext(this) // this block's start for today is used up
-        ExactAlarmScheduler.scheduleBlockEnd(this)
-        ExactAlarmScheduler.updateSightlineNotification(this)
+        ExactAlarmScheduler.syncAll(this) // this block's start for today is used up
         val open = {
             if (r.launchTarget.isNotEmpty()) IntentLauncher.launch(this, r.launchTarget)
             finishAndNext()
@@ -174,6 +172,16 @@ class ReminderActivity : Activity() {
     @Deprecated("Deprecated in Java")
     override fun onBackPressed() {
         // A reminder is answered with one of its actions, as on the desktop
+    }
+
+    override fun onResume() {
+        super.onResume()
+        Reminders.visible = true
+    }
+
+    override fun onPause() {
+        super.onPause()
+        Reminders.visible = false
     }
 
     override fun onDestroy() {

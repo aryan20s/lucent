@@ -11,14 +11,17 @@
 #include "lucent/gemini_client.hpp"
 #include "lucent/guard_engine.hpp"
 #include "lucent/pad_synth.hpp"
+#include "lucent/planner.hpp"
 #include "lucent/recurrence.hpp"
 #include "lucent/scheduler.hpp"
 #include "lucent/sqlite_store.hpp"
 #include "lucent/text_util.hpp"
 
 #include <algorithm>
+#include <cctype>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <ctime>
 #include <fstream>
 #include <functional>
@@ -29,6 +32,7 @@
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
+#include <utility>
 #include <vector>
 
 using namespace lucent;
@@ -64,13 +68,38 @@ LastForeground g_last_fg;
 // for nTick, nTakeDue or nCollectDue to hand it to the app.
 std::vector<ReminderEvent> g_due;
 
+
+// Plan Today and the prompts (lucent_plan.inl)
+std::unique_ptr<Planner> g_planner;
+TimeCheck g_time;
+int64_t g_time_last = 0;
+std::string g_time_place;
+bool g_time_away = true, g_time_due = false;
+int64_t g_pause_until = 0;  // a paused block asks to go on
+int64_t g_break_until = 0;
+int64_t g_closed_until = 0; // Lucent is paused as a whole: nothing reminds, asks or blocks
+int64_t g_plan_after = 0;   // "In 30 Minutes"
+int g_plan_later = 0;       // how often today
+std::string g_plan_later_day;
+int64_t g_due_checked = 0;
+bool g_ask_next = false;
+std::vector<ReminderEvent> g_missed; // for one card about everything missed
+
+int64_t now_epoch() noexcept { return static_cast<int64_t>(std::time(nullptr)); }
+
 std::vector<ReminderEvent> take_due_locked() {
+    const int64_t now = now_epoch();
+    if (g_closed_until > now) return {}; // they wait until Lucent is back
+    // What came due while it was paused, too long ago to ring for, goes on the card
+    std::erase_if(g_due, [&](const ReminderEvent& e) {
+        if (now - e.fire_epoch_s <= 3600) return false;
+        g_missed.push_back(e);
+        return true;
+    });
     std::vector<ReminderEvent> out = std::move(g_due);
     g_due.clear();
     return out;
 }
-
-int64_t now_epoch() noexcept { return static_cast<int64_t>(std::time(nullptr)); }
 
 // ---------------------------------------------------------------------------------------------
 // Strings: JNI's own UTF conversions use modified UTF-8, which mangles emoji. Go through bytes.
@@ -326,7 +355,7 @@ void write_session(JW& w, const ActiveSession& s) {
 void write_shelf(JW& w, const ShelfItem& s) {
     w.o().ks("id", s.id).kn("shelf", s.shelf).kn("bucket", static_cast<int>(s.bucket)).ks("title", s.title).kn("est", s.est_minutes)
         .ks("energy", s.energy_level).ks("progress", s.progress_cursor).ks("launch", s.launch_target)
-        .ks("tiny", s.tiny_action).c();
+        .ks("tiny", s.tiny_action).ks("due", s.due_day).ks("due_label", due_label(s.due_day, local_day_of(now_epoch()))).c();
 }
 
 // The session and the utility unlock survive the process being killed: Android stops apps in the
@@ -335,7 +364,9 @@ void write_shelf(JW& w, const ShelfItem& s) {
 void save_state_locked() {
     if (g_state_path.empty() || !g_sched) return;
     JW w;
-    w.o().kn("saved_at", g_last_tick > 0 ? g_last_tick : now_epoch()).kn("utility_until", g_utility_until);
+    w.o().kn("saved_at", g_last_tick > 0 ? g_last_tick : now_epoch()).kn("utility_until", g_utility_until)
+        .kn("pause_until", g_pause_until).kn("break_until", g_break_until).kn("closed_until", g_closed_until)
+        .kn("plan_after", g_plan_after).kn("plan_later", g_plan_later).ks("plan_later_day", g_plan_later_day).kb("ask_next", g_ask_next);
     w.k("session");
     write_session(w, g_sched->session());
     w.c();
@@ -358,6 +389,13 @@ bool restore_state_locked(int64_t now) {
     ss << f.rdbuf();
     const std::string j = ss.str();
     g_utility_until = jnum(j, "utility_until", 0);
+    g_pause_until = jnum(j, "pause_until", 0);
+    g_break_until = jnum(j, "break_until", 0);
+    g_closed_until = jnum(j, "closed_until", 0);
+    g_plan_after = jnum(j, "plan_after", 0);
+    g_plan_later = static_cast<int>(jnum(j, "plan_later", 0));
+    g_plan_later_day = jstr(j, "plan_later_day");
+    g_ask_next = jbool(j, "ask_next", false);
     const int64_t saved_at = jnum(j, "saved_at", now);
     const std::string so = jobj(j, "session");
     if (so.empty() || !jbool(so, "active", false)) return false;
@@ -567,6 +605,8 @@ void write_category_rule(JW& w, const CategoryRule& r) {
     w.c();
 }
 
+std::optional<ShelfItem> free_time_pick(int index); // lucent_plan.inl
+
 std::string timestamp_short() {
     const std::time_t tt = std::time(nullptr);
     std::tm tm_val{};
@@ -649,7 +689,9 @@ Java_com_lucent_app_LucentCore_nSettings(JNIEnv* env, jclass) {
     w.o().kb("sightline", s.sightline_enabled).kb("off_duty", s.off_duty).kb("tracking", s.activity_tracking_enabled)
         .kb("enforcement", s.guard_enforcement_enabled).kn("reset_hour", s.daily_reset_hour)
         .kn("goal_window", s.consistency_window_days).kn("goal_target", s.consistency_target_pct)
-        .kn("goal_baseline", s.daily_baseline_minutes).kb("fullscreen", s.fullscreen_breakthrough);
+        .kn("goal_baseline", s.daily_baseline_minutes).kb("fullscreen", s.fullscreen_breakthrough)
+        .kb("morning_plan", s.morning_plan).kb("time_checks", s.time_checks).kn("task_from", s.task_from_min).kn("task_to", s.task_to_min)
+        .kn("closed_until", g_closed_until);
     w.k("pad");
     write_pad(w, s.default_pad);
     w.c();
@@ -666,6 +708,12 @@ Java_com_lucent_app_LucentCore_nSaveSettings(JNIEnv* env, jclass, jstring jjson)
     s.activity_tracking_enabled = jbool(j, "tracking", s.activity_tracking_enabled);
     s.guard_enforcement_enabled = jbool(j, "enforcement", s.guard_enforcement_enabled);
     s.fullscreen_breakthrough = jbool(j, "fullscreen", s.fullscreen_breakthrough);
+    s.morning_plan = jbool(j, "morning_plan", s.morning_plan);
+    s.time_checks = jbool(j, "time_checks", s.time_checks);
+    const auto from = static_cast<int>(std::clamp<int64_t>(jnum(j, "task_from", s.task_from_min), 0, 24 * 60 - 1));
+    const auto to = static_cast<int>(std::clamp<int64_t>(jnum(j, "task_to", s.task_to_min), 0, 24 * 60 - 1));
+    if (from != to) { s.task_from_min = from; s.task_to_min = to; }
+    if (g_planner) g_planner->set_hours({s.task_from_min, s.task_to_min});
     s.consistency_window_days = static_cast<int>(std::clamp<int64_t>(jnum(j, "goal_window", s.consistency_window_days), 7, 30));
     s.consistency_target_pct = static_cast<int>(std::clamp<int64_t>(jnum(j, "goal_target", s.consistency_target_pct), 0, 100));
     s.daily_baseline_minutes = static_cast<int>(std::clamp<int64_t>(jnum(j, "goal_baseline", s.daily_baseline_minutes), 5, 120));
@@ -1153,7 +1201,12 @@ Java_com_lucent_app_LucentCore_nSaveShelf(JNIEnv* env, jclass, jstring jjson) {
     s.progress_cursor = jstr(j, "progress", s.progress_cursor);
     s.tiny_action = jstr(j, "tiny");
     s.launch_target = jstr(j, "launch", s.launch_target);
+    if (jhas(j, "due")) s.due_day = jstr(j, "due");
+    for (const auto& l : g_db.list_shelves()) if (l.id == shelf && l.bucket != LifeBucket::Work) s.due_day.clear();
     g_db.upsert_shelf_item(s);
+    // Whoever set the date knows
+    ensure_sched_locked();
+    Planner(g_db, *g_sched).mark_due({{s.id, false, {}, {}, {}, 0, s.due_day, {}}}, now_epoch());
     return to_j(env, s.id);
 }
 
@@ -1390,8 +1443,13 @@ Java_com_lucent_app_LucentCore_nClearAllData(JNIEnv*, jclass) {
     g_undo = nullptr;
     g_offline_blocked.clear();
     g_ai_inflight.clear();
+    g_block_log = BlockLog{};
     g_due.clear();
-    g_utility_until = 0;
+    g_utility_until = g_pause_until = g_break_until = g_closed_until = g_plan_after = 0;
+    g_plan_later = 0;
+    g_ask_next = false;
+    g_missed.clear();
+    g_time.reset();
     g_last_fg = LastForeground{};
     save_state_locked();
 }
@@ -1436,12 +1494,7 @@ Java_com_lucent_app_LucentCore_nStartTask(JNIEnv* env, jclass, jstring jid, jboo
     const int64_t now = now_epoch();
     wall_tick_locked(now);
     const bool ok = g_sched->start_task(from_j(env, jid), tiny == JNI_TRUE, now);
-    if (ok) {
-        auto s = g_db.load_settings();
-        s.off_duty = false;
-        g_db.save_settings(s);
-        save_state_locked();
-    }
+    if (ok) save_state_locked(); // a day off goes on
     return ok ? JNI_TRUE : JNI_FALSE;
 }
 
@@ -1452,7 +1505,7 @@ Java_com_lucent_app_LucentCore_nStartAdHoc(JNIEnv* env, jclass, jstring jjson) {
     const std::string j = from_j(env, jjson);
     const int64_t now = now_epoch();
     wall_tick_locked(now);
-    auto set = g_db.load_settings();
+    const auto set = g_db.load_settings();
     const PadConfig pad = jhas(j, "pad") ? read_pad(jobj(j, "pad"), set.default_pad) : set.default_pad;
     const bool ok = g_sched->start_ad_hoc(jstr(j, "title"), jstr(j, "tiny"), jstr(j, "launch"),
                           static_cast<LifeBucket>(std::clamp<int64_t>(jnum(j, "bucket", 0), 0, 3)),
@@ -1460,8 +1513,6 @@ Java_com_lucent_app_LucentCore_nStartAdHoc(JNIEnv* env, jclass, jstring jjson) {
                           static_cast<int>(std::clamp<int64_t>(jnum(j, "dur", 25), 1, 480)), pad,
                           jbool(j, "tiny5", false), now, jstr(j, "source", "ad_hoc"), jstr(j, "anchor"));
     if (!ok) return JNI_FALSE;
-    set.off_duty = false;
-    g_db.save_settings(set);
     save_state_locked();
     return JNI_TRUE;
 }
@@ -1473,6 +1524,7 @@ Java_com_lucent_app_LucentCore_nTogglePause(JNIEnv*, jclass) {
     wall_tick_locked(now_epoch());
     if (g_sched->session().running) g_sched->pause();
     else g_sched->resume();
+    g_pause_until = 0;
     save_state_locked();
 }
 
@@ -1516,6 +1568,8 @@ Java_com_lucent_app_LucentCore_nComplete(JNIEnv* env, jclass) {
     ensure_sched_locked();
     const int64_t now = now_epoch();
     wall_tick_locked(now);
+    g_ask_next = g_ask_next || (g_sched->session().active && !session_is_locked(g_sched->session()) && g_sched->session().source_kind != "habit");
+    g_pause_until = 0;
     const auto after = g_sched->complete_block(now);
     save_state_locked();
     return to_j(env, reminders_json(after));
@@ -1566,7 +1620,7 @@ JNIEXPORT jstring JNICALL
 Java_com_lucent_app_LucentCore_nSuggestion(JNIEnv* env, jclass, jboolean prefer_fun, jint index) {
     std::lock_guard<std::mutex> lock(g_mu);
     ensure_sched_locked();
-    const auto pick = g_sched->pick_free_time_suggestion(prefer_fun == JNI_TRUE, 60, index);
+    const auto pick = prefer_fun == JNI_TRUE || !g_sched->session().active ? free_time_pick(index) : std::nullopt;
     if (!pick) return to_j(env, "");
     JW w;
     write_shelf(w, *pick);
@@ -1633,24 +1687,28 @@ JNIEXPORT jstring JNICALL
 Java_com_lucent_app_LucentCore_nFireAnchor(JNIEnv* env, jclass, jint trigger, jboolean ignore_cooldown) {
     std::lock_guard<std::mutex> lock(g_mu);
     ensure_sched_locked();
+    if (g_closed_until > now_epoch()) return to_j(env, "[]");
     return to_j(env, reminders_json(g_sched->fire_anchor_event(
         static_cast<TriggerType>(trigger), now_epoch(), ignore_cooldown == JNI_TRUE)));
 }
 
 // Reminders due now plus recent ones missed while the phone slept (<= 60 min); older misses
-// are counted as carryover, the same catch-up the desktop runs at startup.
+// are kept for one card (nOffer), the same catch-up the desktop runs at startup.
 JNIEXPORT jstring JNICALL
 Java_com_lucent_app_LucentCore_nCollectDue(JNIEnv* env, jclass) {
     std::lock_guard<std::mutex> lock(g_mu);
     ensure_sched_locked();
     const int64_t now = now_epoch();
     auto r = wall_tick_locked(now);
-    const auto missed = g_sched->collect_missed_reminders(now, 3600);
     std::vector<ReminderEvent> fire = take_due_locked();
-    fire.insert(fire.end(), missed.fire_now.begin(), missed.fire_now.end());
+    if (g_closed_until <= now) {
+        const auto missed = g_sched->collect_missed_reminders(now, 3600);
+        auto& to = missed.stale.empty() ? fire : g_missed;
+        to.insert(to.end(), missed.stale.begin(), missed.stale.end());
+        to.insert(to.end(), missed.fire_now.begin(), missed.fire_now.end());
+    }
     JW w;
-    w.o().kb("soft_ended", r.soft_block_ended).k("reminders").raw(reminders_json(fire))
-        .kn("carryover", static_cast<int64_t>(missed.stale_carryover_titles.size())).c();
+    w.o().kb("soft_ended", r.soft_block_ended).k("reminders").raw(reminders_json(fire)).c();
     return to_j(env, w.str());
 }
 
@@ -2104,3 +2162,5 @@ Java_com_lucent_app_LucentCore_nQaActivity(JNIEnv* env, jclass, jstring japp, js
 }
 
 } // extern "C"
+
+#include "lucent_plan.inl"

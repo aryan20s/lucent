@@ -7,11 +7,14 @@ import android.widget.LinearLayout
 import android.widget.TextView
 import com.lucent.app.LucentCore
 import com.lucent.app.MainActivity
+import com.lucent.app.NextUp
+import com.lucent.app.PlanItem
 import com.lucent.app.R
 import com.lucent.app.SessionState
 import com.lucent.app.ShelfItem
 import com.lucent.app.alarm.IntentLauncher
 import com.lucent.app.alarm.Reminders
+import com.lucent.app.service.LucentGuardService
 import org.json.JSONObject
 import java.util.Locale
 
@@ -33,9 +36,12 @@ class TodayPage(host: MainActivity) : Page(host) {
         val s = LucentCore.session()
         shownRunning = s.running
         shownActive = s.active
-        content.addView(hero(s))
+        val (waiting, next) = LucentCore.todo()
+        guardNotice()?.let { content.addView(it) }
+        content.addView(hero(s, next))
         content.addView(todaysBlocks(s))
-        suggestionCard()?.let { content.addView(it) }
+        content.addView(todoCard(waiting))
+        if (!s.active) suggestionCard()?.let { content.addView(it) } // nothing else is offered during a block
         return scroll
     }
 
@@ -53,11 +59,29 @@ class TodayPage(host: MainActivity) : Page(host) {
     private fun fraction(s: SessionState): Float =
         if (s.totalSec > 0) 1f - s.remainingSec.toFloat() / s.totalSec.toFloat() else 0f
 
-    private fun hero(s: SessionState): View {
+    /** Without the app guard nothing is blocked and nobody asks what is next: said once, at the top. */
+    private fun guardNotice(): View? {
+        val ctx = host
+        if (LucentCore.qaMode || LucentGuardService.isEnabled(ctx)) return null
+        val card = Ui.card(ctx, "App guard is off")
+        card.addView(Ui.text(ctx, "Scheduled reminders work. Blocking, Plan Today at first use and time checks need it.", TextType.Small, R.color.text_secondary))
+        card.addView(Ui.gapTop(Ui.buttonRow(ctx, listOf(Ui.button(ctx, "Set Up…") { host.selectTab(MainActivity.TAB_SETTINGS) }), end = true), ctx, 10))
+        return card
+    }
+
+    private fun hero(s: SessionState, next: NextUp?): View {
         val ctx = host
         val card = Ui.card(ctx)
         val set = LucentCore.settings
-        if (s.active) {
+        if (set.closed) {
+            val at = java.text.SimpleDateFormat("HH:mm", Locale.US).format(java.util.Date(set.closedUntil * 1000))
+            card.addView(Ui.text(ctx, "Lucent Is Paused", TextType.H1))
+            card.addView(Ui.text(ctx, "No reminders, limits or blocking until $at.", TextType.Small, R.color.text_secondary).apply { setPadding(0, ctx.px(4), 0, ctx.px(12)) })
+            card.addView(Ui.buttonRow(ctx, listOf(Ui.button(ctx, "Resume Lucent", Btn.Primary, ButtonSize.Regular) {
+                LucentCore.nReopen()
+                host.changed()
+            }), end = true))
+        } else if (s.active) {
             val top = Ui.hbox(ctx).apply { gravity = Gravity.TOP }
             val left = Ui.vbox(ctx)
             var meta = LucentCore.bucketLabel(s.bucket)
@@ -85,7 +109,9 @@ class TodayPage(host: MainActivity) : Page(host) {
 
             // Lockdown is neither paused nor shortened; Emergency Exit is its one way out
             if (!s.isLocked) card.addView(Ui.buttonRow(ctx, listOf(
-                Ui.button(ctx, if (s.running) "Pause" else "Resume") { LucentCore.nTogglePause(); host.changed() },
+                Ui.button(ctx, if (s.running) "Pause" else "Resume") {
+                    if (s.running) Dialogs.pause(host, stop = false) else { LucentCore.nTogglePause(); host.changed() }
+                },
                 Ui.button(ctx, "Adjust…") { Dialogs.adjust(host) }
             )))
             val actions = mutableListOf<View>()
@@ -100,24 +126,53 @@ class TodayPage(host: MainActivity) : Page(host) {
             }
             card.addView(Ui.gapTop(Ui.buttonRow(ctx, actions, end = true), ctx, 10))
         } else if (set.offDuty) {
-            card.addView(Ui.text(ctx, "Off-Duty Mode", TextType.H1))
-            card.addView(Ui.text(ctx, "Only blocks and habits already scheduled remind until morning.", TextType.Small, R.color.text_secondary).apply { setPadding(0, ctx.px(4), 0, 0) })
+            val dayOff = JSONObject(LucentCore.nDaysOff()).optBoolean("off_today")
+            card.addView(Ui.text(ctx, if (dayOff) "Day Off" else "Off-Duty Mode", TextType.H1))
+            card.addView(Ui.text(ctx, if (dayOff) "Only scheduled blocks, habits and due dates remind today." else "Only blocks and habits already scheduled remind until morning.", TextType.Small, R.color.text_secondary).apply { setPadding(0, ctx.px(4), 0, 0) })
             card.addView(MeterView(ctx, 1f, ctx.col(R.color.accent_mint)), Ui.lp().apply { topMargin = ctx.px(14); bottomMargin = ctx.px(14) })
             card.addView(Ui.buttonRow(ctx, listOf(Ui.button(ctx, "Resume Focus", Btn.Neutral, ButtonSize.Regular) {
-                LucentCore.saveSettings(JSONObject().put("off_duty", false))
+                LucentCore.nResumeFocus() // a day off is given back
                 host.changed()
             }), end = true))
         } else {
-            val tasks = LucentCore.tasks()
-            card.addView(Ui.text(ctx, if (tasks.isEmpty()) "Ready to Focus" else "Free Time", TextType.H1))
-            val next = LucentCore.nNextLabel()
-            card.addView(Ui.text(ctx, next.ifEmpty { "Schedule a block to begin." }, TextType.Small, R.color.text_secondary)
+            card.addView(Ui.text(ctx, next?.item?.title ?: "Ready to Focus", TextType.H1))
+            card.addView(Ui.text(ctx, if (next != null) "Up next, ${next.whenText}" else "Nothing is waiting. Plan something small.", TextType.Small, R.color.text_secondary)
                 .apply { setPadding(0, ctx.px(4), 0, 0) })
             card.addView(MeterView(ctx, 0f, ctx.col(R.color.accent_cyan)), Ui.lp().apply { topMargin = ctx.px(14); bottomMargin = ctx.px(14) })
-            card.addView(Ui.buttonRow(ctx, listOf(
-                Ui.button(ctx, "New Block…", Btn.Primary, ButtonSize.Regular) { BlockComposer.open(host, null) }
+            card.addView(Ui.buttonRow(ctx, listOfNotNull(
+                Ui.button(ctx, "Plan Today…", if (next == null) Btn.Primary else Btn.Neutral, ButtonSize.Regular) { host.openPlan() },
+                next?.let { n -> Ui.button(ctx, "Start", Btn.Primary, ButtonSize.Regular) { startItem(n.item, n.timed, false) } }
             ), end = true))
         }
+        return card
+    }
+
+    private fun startItem(item: PlanItem, timed: Boolean, tiny: Boolean) {
+        Dialogs.afterBlock(host, LucentCore.session().isStrict) {
+            val r = JSONObject(LucentCore.nAct(JSONObject().put("act", "start").put("id", item.id).put("task", timed).put("timed", timed).put("tiny", tiny).toString()))
+            if (r.optString("open") == "plan") host.openPlan(r.optString("pick"))
+            else if (!r.optBoolean("ok")) host.toast("Could not start this. Try again.")
+            else if (r.optString("launch").isNotEmpty()) IntentLauncher.launch(host, r.optString("launch"))
+            host.changed()
+        }
+    }
+
+    private fun todoCard(items: List<PlanItem>): View {
+        val ctx = host
+        val card = Ui.card(ctx, "To Do")
+        card.addView(CaptureView(ctx) { host.changed() }.view)
+        for (it in items.take(TODO_ROWS)) {
+            val sub = it.note + if (it.step.isEmpty()) "" else "    " + it.step
+            card.addView(Ui.row(ctx, it.title, sub, listOf(
+                Ui.button(ctx, "5 min") { startItem(it, false, true) },
+                Ui.button(ctx, "Start") { startItem(it, false, false) },
+                Ui.button(ctx, "×", Btn.Flat, ButtonSize.Icon) {
+                    if (it.isTask) LucentCore.nDeleteTask(it.id) else LucentCore.nDeleteShelf(it.id)
+                    host.deleted("${it.title} deleted")
+                }.apply { contentDescription = "Delete ${it.title}" }
+            )))
+        }
+        if (items.size > TODO_ROWS) card.addView(Ui.text(ctx, "${items.size - TODO_ROWS} more in Plan Today", TextType.Small, R.color.text_muted))
         return card
     }
 
@@ -195,6 +250,7 @@ class TodayPage(host: MainActivity) : Page(host) {
     }
 
     companion object {
+        private const val TODO_ROWS = 4
         var suggestionIndex = 0
         var suggestionHidden = false
 

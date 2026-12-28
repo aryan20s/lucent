@@ -64,6 +64,26 @@
             android:turnScreenOn="true"
             android:theme="@style/Theme.Lucent" />
 
+        <!-- Plan Today over the whole screen, and the cards that ask something -->
+        <activity
+            android:name=".alarm.PlanActivity"
+            android:exported="false"
+            android:excludeFromRecents="true"
+            android:launchMode="singleTask"
+            android:taskAffinity="com.lucent.app.prompts"
+            android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboard|keyboardHidden"
+            android:windowSoftInputMode="adjustResize"
+            android:theme="@style/Theme.Lucent" />
+        <activity
+            android:name=".alarm.PromptActivity"
+            android:exported="false"
+            android:excludeFromRecents="true"
+            android:launchMode="singleTask"
+            android:taskAffinity="com.lucent.app.card"
+            android:finishOnTaskLaunch="false"
+            android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboard|keyboardHidden"
+            android:theme="@style/Theme.Lucent.Card" />
+
         <receiver
             android:name=".alarm.LucentAlarmReceiver"
             android:exported="false">
@@ -86,6 +106,16 @@
             <meta-data
                 android:name="android.accessibilityservice"
                 android:resource="@xml/accessibility_service_config" />
+        </service>
+        <!-- Off until the user allows it: the title of what an app is playing. Notifications are not read. -->
+        <service
+            android:name=".service.MediaTitles"
+            android:exported="true"
+            android:label="@string/app_name"
+            android:permission="android.permission.BIND_NOTIFICATION_LISTENER_SERVICE">
+            <intent-filter>
+                <action android:name="android.service.notification.NotificationListenerService" />
+            </intent-filter>
         </service>
     </application>
 </manifest>

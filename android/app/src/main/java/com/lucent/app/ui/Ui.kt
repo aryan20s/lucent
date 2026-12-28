@@ -586,6 +586,13 @@ class CappedScrollView(ctx: Context, private val maxFrac: Float) : ScrollView(ct
  * sit on the right (Cancel last) with an optional destructive action on the left.
  */
 class LucentDialog(val ctx: Context, title: String, titleTrailing: View? = null) {
+    companion object {
+        /** How many are on screen. */
+        var open = 0
+            private set
+    }
+
+    private var counted = false
     val dialog = Dialog(ctx)
     val body: LinearLayout = Ui.vbox(ctx)
     private val footer: LinearLayout = Ui.hbox(ctx)
@@ -619,7 +626,11 @@ class LucentDialog(val ctx: Context, title: String, titleTrailing: View? = null)
             @Suppress("DEPRECATION")
             setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE)
         }
-        dialog.setOnDismissListener { onDismiss?.invoke() }
+        dialog.setOnDismissListener {
+            if (counted) open--
+            counted = false
+            onDismiss?.invoke()
+        }
         dialog.setOnKeyListener { _, code, e ->
             code == KeyEvent.KEYCODE_BACK && e.action == KeyEvent.ACTION_DOWN && onBack?.invoke() == true
         }
@@ -656,6 +667,8 @@ class LucentDialog(val ctx: Context, title: String, titleTrailing: View? = null)
 
     fun show() {
         dialog.show()
+        if (!counted) open++
+        counted = true
         val dm = ctx.resources.displayMetrics
         val w = min(dm.widthPixels - ctx.px(24), ctx.px(560))
         dialog.window?.setLayout(w, ViewGroup.LayoutParams.WRAP_CONTENT)

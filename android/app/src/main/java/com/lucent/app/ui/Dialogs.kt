@@ -17,7 +17,6 @@ import com.lucent.app.MatchRules
 import com.lucent.app.PadAudioPlayer
 import com.lucent.app.PadTuning
 import com.lucent.app.R
-import com.lucent.app.SessionState
 import com.lucent.app.Shelf
 import com.lucent.app.ShelfItem
 import com.lucent.app.alarm.IntentLauncher
@@ -84,22 +83,62 @@ object Dialogs {
 
     // ---- Session --------------------------------------------------------------------------------
 
-    fun softEnd(host: MainActivity, s: SessionState, onClose: () -> Unit) {
-        val dlg = LucentDialog(host, "Block Complete")
-        dlg.dialog.setCancelable(false)
-        dlg.add(Ui.text(host, s.title.ifEmpty { "Focus Block" }, TextType.Title))
-        dlg.add(Ui.text(host, "Extend this block by 15 minutes, or finish it now.", TextType.Body, R.color.text_secondary)
-            .apply { setPadding(0, host.px(6), 0, 0) })
-        dlg.onDismiss = onClose
-        dlg.action("Extend 15 min") {
-            LucentCore.nExtend(15)
+    /** Pause Block, or Not Finished ([stop]): both keep where to pick it up again. */
+    fun pause(host: MainActivity, stop: Boolean) {
+        val s = LucentCore.session()
+        if (s.isLocked) {
+            host.toast("A Lockdown block cannot be paused.")
+            return
+        }
+        val dlg = LucentDialog(host, if (stop) "Not Finished" else "Pause Block")
+        val note = LabeledField(host, "Next step, to pick this up again", "Solve problem 4", s.tinyAction.takeIf { it != "Start for 5 minutes" } ?: "")
+        dlg.add(note.view)
+        var minutes = 10
+        if (!stop) {
+            val choices = intArrayOf(5, 10, 15, 30)
+            dlg.add(label(host, "Remind after"))
+            dlg.add(gap(Segmented(host, choices.map { "$it min" }, 1) { minutes = choices[it] }, host))
+        }
+        dlg.action(if (stop) "Stop for Now" else "Pause", Btn.Primary) {
+            if (note.value.isEmpty()) {
+                note.error("Write where to pick this up again.")
+                note.edit.requestFocus()
+                return@action
+            }
+            if (stop) LucentCore.nStopFor(note.value) else LucentCore.nPauseFor(minutes, note.value)
             dlg.dismiss()
             host.changed()
         }
-        dlg.action("Complete Block", Btn.Primary) {
-            dlg.dismiss()
-            TodayPage.completeBlock(host)
+        dlg.cancel()
+        dlg.show()
+    }
+
+    /** The phone's Quit: no reminders, prompts, limits or blocking for an hour or until tomorrow. */
+    fun pauseLucent(host: MainActivity) {
+        val d = JSONObject(LucentCore.nDaysOff())
+        val dlg = LucentDialog(host, "Pause Lucent")
+        dlg.add(gap(Ui.text(host, "Reminders, limits and blocking stop until Lucent is back.", TextType.Small, R.color.text_secondary), host, 14))
+        fun choice(label: String, note: String, allowed: Boolean, tomorrow: Boolean) {
+            dlg.add(Ui.button(host, label, Btn.Neutral, ButtonSize.Regular, allowed) {
+                if (!LucentCore.nClose(tomorrow)) return@button
+                dlg.dismiss()
+                LucentCore.loadSettings()
+                LucentGuardService.instance?.clearShield()
+                host.changed()
+            })
+            dlg.add(gap(Ui.text(host, note, TextType.Small, R.color.text_muted).apply { setPadding(host.px(2), host.px(4), 0, 0) }, host, 14))
         }
+        val hours = d.optInt("hours_left")
+        choice("For 1 Hour", if (hours > 0) "Back at ${d.optString("hour_at")}. $hours of ${d.optInt("hours_max")} left today" else "Used twice today", hours > 0, false)
+        val left = d.optInt("left")
+        val off = d.optBoolean("off_today")
+        val back = "Back at ${d.optString("tomorrow_at")}. "
+        choice("Until Tomorrow", when {
+            off -> back + "Today is a day off already"
+            left > 0 -> back + "Takes 1 of " + Ui.count(left, "day off", "days off")
+            else -> "No days off left. " + d.optString("next")
+        }, off || left > 0, true)
+        dlg.cancel()
         dlg.show()
     }
 
@@ -111,7 +150,7 @@ object Dialogs {
         }
         choice("Shrink to 10-Minute Step", Btn.Primary) { LucentCore.nShrink(600) }
         choice("Switch to 20-Minute Sprint", Btn.Neutral) { LucentCore.nShrink(1200) }
-        choice("Pause Block for Now", Btn.Neutral) { LucentCore.nPause() }
+        dlg.add(gap(Ui.button(host, "Pause Block…", Btn.Neutral, ButtonSize.Regular) { dlg.dismiss(); pause(host, stop = false) }, host, 8))
         dlg.cancel()
         dlg.show()
     }
@@ -119,7 +158,12 @@ object Dialogs {
     fun parkAndClose(host: MainActivity) {
         val dlg = LucentDialog(host, "Park & Close")
         val n = LucentCore.nParkCount()
-        val msg = if (n == 0) "Nothing to move. Repeating blocks still remind this evening."
+        val off = JSONObject(LucentCore.nDaysOff())
+        val costs = off.optBoolean("park_costs")
+        val left = off.optInt("left")
+        val msg = if (costs && left == 0) "No work yet today and no days off left. ${off.optString("next")}."
+        else if (costs) "No work yet today, so this takes 1 of " + Ui.count(left, "day off.", "days off.")
+        else if (n == 0) "Nothing to move. Repeating blocks still remind this evening."
         else Ui.count(n, "unfinished work block", "unfinished work blocks") + " will move to tomorrow."
         dlg.add(TextView(host).apply {
             text = msg
@@ -128,7 +172,13 @@ object Dialogs {
             background = Ui.wellBg(host)
             setPadding(host.px(14), host.px(14), host.px(14), host.px(14))
         })
-        dlg.action("Enter Off-Duty Mode", Btn.Primary) {
+        dlg.action(if (costs) "Take Day Off" else "Enter Off-Duty Mode", Btn.Primary, !costs || left > 0) {
+            if (costs) {
+                if (!LucentCore.nDayOff()) return@action
+                dlg.dismiss()
+                host.changed()
+                return@action
+            }
             LucentCore.nPark()
             LucentCore.loadSettings()
             dlg.dismiss()
@@ -399,9 +449,10 @@ object Dialogs {
         val dlg = LucentDialog(host, if (item != null) "Edit Shelf Item" else "Add Shelf Item")
         val lists = LucentCore.shelfLists()
         var shelf = item?.shelf ?: shelfForNew
+        var shelfChanged = {}
         val progress = LabeledField(host, "Progress", "Ep 1", item?.progress ?: if (shelf == LucentCore.WATCH_SHELF) "Ep 1" else "")
         dlg.add(label(host, "Shelf"))
-        dlg.add(gap(Ui.scrolling(Segmented(host, lists.map { it.name }, lists.indexOfFirst { it.id == shelf }) { shelf = lists[it].id }), host))
+        dlg.add(gap(Ui.scrolling(Segmented(host, lists.map { it.name }, lists.indexOfFirst { it.id == shelf }) { shelf = lists[it].id; shelfChanged() }), host))
         val title = LabeledField(host, "Title", "Title of show, game, hobby, or task", item?.title ?: "")
         val row = Ui.hbox(host).apply { gravity = android.view.Gravity.TOP }
         row.addView(title.view, Ui.lp(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply { bottomMargin = host.px(12) })
@@ -409,6 +460,34 @@ object Dialogs {
         dlg.add(row)
         val tiny = LabeledField(host, "First 5-minute step (optional for hobbies and fun)", "Open the document", item?.tinyAction?.takeIf { it != "Start for 5 minutes" } ?: "")
         dlg.add(tiny.view)
+        // A due date, for things on a Work shelf
+        var due = item?.due.orEmpty()
+        val today = Days.today()
+        val presets = listOf("", today, Days.add(today, 1))
+        val dueBox = Ui.vbox(host)
+        dueBox.addView(label(host, "Due"))
+        lateinit var dueSeg: Segmented
+        val picked = Ui.text(host, item?.dueLabel.orEmpty(), TextType.Small, R.color.accent_amber)
+        fun showPicked() { picked.visibility = if (due in presets) View.GONE else View.VISIBLE }
+        dueSeg = Segmented(host, listOf("None", "Today", "Tomorrow", "Pick…"), presets.indexOf(due).let { if (it < 0) 3 else it }) {
+            if (it < 3) { due = presets[it]; showPicked() }
+            else {
+                val (y, m, d) = Days.ymd(due.ifEmpty { today })
+                android.app.DatePickerDialog(host, { _, yy, mm, dd ->
+                    due = Days.of(yy, mm, dd)
+                    picked.text = LucentCore.nDayLabel(due)
+                    if (due in presets) dueSeg.select(presets.indexOf(due), false)
+                    showPicked()
+                }, y, m, d).apply { setOnCancelListener { dueSeg.select(presets.indexOf(due).let { i -> if (i < 0) 3 else i }, false) } }.show()
+            }
+        }
+        dueBox.addView(gap(dueSeg, host, 6))
+        dueBox.addView(gap(picked, host, 8))
+        showPicked()
+        fun workShelf() = lists.any { it.id == shelf && it.bucket == 0 }
+        shelfChanged = { dueBox.visibility = if (workShelf()) View.VISIBLE else View.GONE }
+        shelfChanged()
+        dlg.add(dueBox)
         val launch = LabeledField(host, "Link or app to open (optional)", "Web link or app package", item?.launchTarget ?: "",
             InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI)
         dlg.add(launch.view)
@@ -431,7 +510,7 @@ object Dialogs {
                 return@action
             }
             LucentCore.nSaveShelf(JSONObject().put("id", item?.id ?: "").put("shelf", shelf).put("title", title.value)
-                .put("progress", progress.value).put("tiny", tiny.value).put("launch", launch.value).toString())
+                .put("progress", progress.value).put("tiny", tiny.value).put("launch", launch.value).put("due", due).toString())
             dlg.dismiss()
             host.changed()
         }

@@ -7,4 +7,16 @@
         <item name="android:textColor">@color/text_primary</item>
         <item name="android:colorAccent">@color/accent_cyan</item>
     </style>
+
+    <!-- A card over the app in front, which stays visible behind it -->
+    <style name="Theme.Lucent.Card">
+        <item name="android:windowBackground">@android:color/transparent</item>
+        <item name="android:windowIsTranslucent">true</item>
+        <item name="android:windowIsFloating">false</item>
+        <item name="android:windowCloseOnTouchOutside">false</item>
+        <item name="android:backgroundDimEnabled">true</item>
+        <item name="android:backgroundDimAmount">0.5</item>
+        <item name="android:statusBarColor">@android:color/transparent</item>
+        <item name="android:navigationBarColor">@android:color/transparent</item>
+    </style>
 </resources>

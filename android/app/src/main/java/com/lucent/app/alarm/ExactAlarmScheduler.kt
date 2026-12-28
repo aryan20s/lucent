@@ -23,21 +23,21 @@ import org.json.JSONObject
 object ExactAlarmScheduler {
     const val CHANNEL_ALARM = "lucent_exact_alarms"
     const val CHANNEL_SIGHTLINE = "lucent_ambient_sightline"
-    const val CHANNEL_GUARD = "lucent_guard"
     const val ACTION_FIRE_REMINDER = "com.lucent.app.ACTION_FIRE_REMINDER"
     const val ACTION_BLOCK_END = "com.lucent.app.ACTION_BLOCK_END"
     const val ACTION_HABIT_SNOOZE = "com.lucent.app.ACTION_HABIT_SNOOZE"
+    const val ACTION_PROMPT = "com.lucent.app.ACTION_PROMPT"
 
     private const val REQ_NEXT_ALARM = 4001
     private const val REQ_HABIT_SNOOZE = 4002
     private const val REQ_SHOW_MAIN = 4003
     private const val REQ_BLOCK_END = 4004
     private const val REQ_REMINDER = 5101
-    private const val REQ_SOFT_END = 5102
+    private const val REQ_PROMPT = 5102
+    private const val REQ_WAKE = 4005
     const val NOTIF_ID_ALARM = 9001
     private const val NOTIF_ID_SIGHTLINE = 9002
-    const val NOTIF_ID_BLOCK_END = 9003
-    const val NOTIF_ID_GUARD = 9004
+    private const val NOTIF_ID_PROMPT = 9003
 
     fun ensureChannels(ctx: Context) {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return
@@ -52,11 +52,6 @@ object ExactAlarmScheduler {
             description = "One line: the running block or what comes next"
             setSound(null, null)
             enableVibration(false)
-            setShowBadge(false)
-        })
-        nm.createNotificationChannel(NotificationChannel(CHANNEL_GUARD, "Limits and check-ins", NotificationManager.IMPORTANCE_DEFAULT).apply {
-            description = "Limit check-ins and time-up notices"
-            setSound(null, null)
             setShowBadge(false)
         })
     }
@@ -92,7 +87,7 @@ object ExactAlarmScheduler {
         ensureChannels(ctx)
         val pi = broadcast(ctx, REQ_NEXT_ALARM, ACTION_FIRE_REMINDER)
         val next = LucentCore.nextAlarm()
-        if (next == null) {
+        if (next == null || LucentCore.settings.closed) { // while Lucent is paused the wake alarm brings it back
             (ctx.getSystemService(Context.ALARM_SERVICE) as AlarmManager).cancel(pi)
             return null
         }
@@ -114,6 +109,29 @@ object ExactAlarmScheduler {
         val at = System.currentTimeMillis() + s.remainingSec * 1000L
         if (canExact(am)) am.setExactAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, at, pi)
         else am.setAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, at, pi)
+    }
+
+    /** Arms the next moment something may have to be asked: a pause or break over, the day's plan, what is due. */
+    fun schedulePrompt(ctx: Context) {
+        LucentCore.ensureInit(ctx)
+        if (LucentCore.qaMode) return
+        val am = ctx.getSystemService(Context.ALARM_SERVICE) as AlarmManager
+        val pi = broadcast(ctx, REQ_WAKE, ACTION_PROMPT)
+        val at = LucentCore.nNextWake() * 1000L
+        if (at <= 0L) am.cancel(pi)
+        else if (canExact(am)) am.setExactAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, at, pi)
+        else am.setAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, at, pi)
+    }
+
+    /** Re-arms every alarm and the sightline after any change. */
+    fun syncAll(ctx: Context) {
+        if (LucentCore.qaMode) return
+        LucentCore.loadSettings()
+        Reminders.dropStarted(ctx)
+        scheduleNext(ctx)
+        scheduleBlockEnd(ctx)
+        schedulePrompt(ctx)
+        updateSightlineNotification(ctx)
     }
 
     /**
@@ -162,19 +180,6 @@ object ExactAlarmScheduler {
 
     private fun snoozePrefs(ctx: Context) = ctx.getSharedPreferences("habit_snoozes", Context.MODE_PRIVATE)
 
-    /** Blocks whose start went by too long ago to ring, found while the app was closed. */
-    fun showCarryover(ctx: Context, count: Int) {
-        ensureChannels(ctx)
-        val n = builder(ctx, CHANNEL_GUARD)
-            .setSmallIcon(android.R.drawable.ic_lock_idle_alarm)
-            .setContentTitle(if (count == 1) "1 earlier block was missed" else "$count earlier blocks were missed")
-            .setAutoCancel(true)
-            .setContentIntent(mainIntent(ctx, REQ_SHOW_MAIN))
-            .build()
-        val nm = ctx.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
-        runCatching { nm.notify(NOTIF_ID_GUARD, n) }
-    }
-
     /** Shows one reminder: a full-screen notification (over the lock screen) and the reminder screen. */
     fun showReminder(ctx: Context, r: ReminderData) {
         ensureChannels(ctx)
@@ -193,10 +198,13 @@ object ExactAlarmScheduler {
                 .setOngoing(true)
                 .setAutoCancel(false)
                 .setContentIntent(pi)
-            if (LucentCore.settings.fullscreen) b.setFullScreenIntent(pi, true)
+            // Over a call it is only a notification
+            val call = Prompts.inCall(ctx)
+            if (LucentCore.settings.fullscreen && !call) b.setFullScreenIntent(pi, true)
             val nm = ctx.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
             runCatching { nm.notify(NOTIF_ID_ALARM, b.build()) }
             // Android may not let the screen open over another app, so the chime plays from here too
+            if (call) return
             PadAudioPlayer.play(r.pad)
             // Opens directly when the app may start activities (app in front, or the screen is off)
             runCatching { ctx.startActivity(activity) }
@@ -205,30 +213,43 @@ object ExactAlarmScheduler {
         }
     }
 
-    /** The block reached zero while the app was closed: chime and offer Extend or Complete. */
-    fun showBlockEnd(ctx: Context, title: String) {
+    /** The notification behind a card: it stays until the card is answered. */
+    fun showPrompt(ctx: Context, c: JSONObject, open: Intent) {
+        if (LucentCore.qaMode) return
+        val text = listOf(c.optString("line"), c.optString("line2")).filter { it.isNotEmpty() }.joinToString("\n")
+        notifyPrompt(ctx, c.optString("badge") + ": " + c.optString("title"), text, open)
+    }
+
+    fun showPlan(ctx: Context, open: Intent) {
+        if (!LucentCore.qaMode) notifyPrompt(ctx, "Plan Today", "Choose up to three things for today.", open)
+    }
+
+    private fun notifyPrompt(ctx: Context, title: String, text: String, open: Intent) {
         ensureChannels(ctx)
+        val pi = PendingIntent.getActivity(ctx, REQ_PROMPT, open, PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
         val n = builder(ctx, CHANNEL_ALARM)
             .setSmallIcon(android.R.drawable.ic_lock_idle_alarm)
             .setCategory(Notification.CATEGORY_REMINDER)
-            .setContentTitle("Block Complete")
-            .setContentText(title.ifEmpty { "Focus Block" })
+            .setContentTitle(title)
+            .setContentText(text.lines().first())
+            .setStyle(Notification.BigTextStyle().bigText(text))
+            .setOnlyAlertOnce(true)
             .setAutoCancel(true)
-            .setContentIntent(mainIntent(ctx, REQ_SOFT_END, "softend"))
+            .setContentIntent(pi)
             .build()
         val nm = ctx.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
-        runCatching { nm.notify(NOTIF_ID_BLOCK_END, n) }
+        runCatching { nm.notify(NOTIF_ID_PROMPT, n) }
     }
 
-    fun cancelBlockEnd(ctx: Context) {
-        (ctx.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager).cancel(NOTIF_ID_BLOCK_END)
+    fun cancelPrompt(ctx: Context) {
+        (ctx.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager).cancel(NOTIF_ID_PROMPT)
     }
 
     /** One silent line: the running block or what comes next. */
     fun updateSightlineNotification(ctx: Context) {
         LucentCore.ensureInit(ctx)
         val nm = ctx.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
-        val cue = if (LucentCore.qaMode || !LucentCore.settings.sightline) "" else LucentCore.nSightline()
+        val cue = if (LucentCore.qaMode || !LucentCore.settings.sightline || LucentCore.settings.closed) "" else LucentCore.nSightline()
         if (cue.isBlank()) {
             nm.cancel(NOTIF_ID_SIGHTLINE)
             return
