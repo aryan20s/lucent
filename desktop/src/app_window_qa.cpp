@@ -744,7 +744,13 @@ bool AppWindow::run_visual_qa(const std::wstring& out_dir) {
         settle_and_snap(L"14b_modal_edit_limited_rule");
         on_mouse_wheel(-4000);
         modal_scroll_y_ = modal_scroll_target_;
+        comp_off_duty_ = true;
         settle_and_snap(L"14b0_modal_edit_limit_fields");
+        in_limit_mins_ = L"0";
+        focused_field_ = TextFieldId::None;
+        comp_off_duty_ = false;
+        settle_and_snap(L"14b0b_modal_edit_always_blocked");
+        in_limit_mins_ = std::to_wstring(limited.daily_limit_sec / 60);
         on_mouse_wheel(4000);
         modal_scroll_y_ = modal_scroll_target_;
         const auto field = [this](TextFieldId id) -> std::wstring& { return *rule_field_buffer(id); };
@@ -1041,7 +1047,65 @@ bool AppWindow::run_visual_qa(const std::wstring& out_dir) {
         sched_.session().tiny_mode = true;
         prompt_block_end(); snap_card(L"22h_prompt_five_minutes_up");
         sched_.session().tiny_mode = running.tiny_mode;
-        prompt_paused(); snap_card(L"22e_prompt_paused");
+        // The time of a pause is over: the card, and that it stays in front
+        sched_.session().running = false;
+        prompt_paused();
+        {
+            WNDCLASSW wc{};
+            wc.lpfnWndProc = DefWindowProcW;
+            wc.hInstance = GetModuleHandleW(nullptr);
+            wc.lpszClassName = L"LucentQaOther";
+            RegisterClassW(&wc);
+            const HWND other = CreateWindowExW(WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, wc.lpszClassName, L"", WS_POPUP, 60, 60, 300, 200, nullptr, nullptr, wc.hInstance, nullptr);
+            const HWND card = reminder_win_.hwnd();
+            const auto in_front = [&]() {
+                for (HWND w = GetWindow(card, GW_HWNDPREV); w; w = GetWindow(w, GW_HWNDPREV)) if (w == other || w == hwnd_) return false;
+                return true;
+            };
+            const auto comes_back = [&]() {
+                for (int i = 0; i < 80 && !in_front(); ++i) {
+                    MSG m{};
+                    while (PeekMessageW(&m, card, 0, 0, PM_REMOVE)) DispatchMessageW(&m);
+                    Sleep(20);
+                }
+                return in_front();
+            };
+            constexpr UINT kFlags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE;
+            SetWindowPos(other, HWND_TOPMOST, 0, 0, 0, 0, kFlags | SWP_SHOWWINDOW);
+            const bool was_covered = !in_front(), over_topmost = comes_back();
+            SetWindowPos(card, HWND_BOTTOM, 0, 0, 0, 0, kFlags); // as "Show desktop" leaves it
+            const bool was_behind = !in_front(), from_behind = comes_back();
+            DestroyWindow(other);
+            std::ofstream rep{std::filesystem::path(out_dir + L"\\qa_card_front_check.txt")};
+            rep << "card_covered_then_in_front=" << (was_covered && over_topmost ? "true" : "false") << "\n"
+                << "card_behind_then_in_front=" << (was_behind && from_behind ? "true" : "false") << "\n";
+        }
+        snap_card(L"22e_prompt_paused");
+        {   // Pausing from start to end: its time runs out, the card asks, Resume goes on, and the next pause has to wait
+            sched_.session() = running;
+            sched_.session().running = true;
+            pause_for(15);
+            const bool open = session_on_pause(sched_.session()) && !session_guards(sched_.session());
+            offer_prompts(now_epoch(), 0);
+            const bool quiet = !reminder_win_.is_visible();
+            sched_.session().paused_at -= 900;
+            sched_.session().pause_until = 0; // as the clock leaves it
+            offer_prompts(now_epoch(), 0);
+            const bool asks = reminder_win_.is_visible() && reminder_win_.card().kind == "paused" && session_guards(sched_.session());
+            reminder_win_.press(0);
+            const bool goes_on = sched_.session().running && !reminder_win_.is_visible();
+            pause_for(5);
+            const bool waits = sched_.session().running && pause_state(sched_.session(), now_epoch()).wait_sec > 890;
+            std::ofstream rep{std::filesystem::path(out_dir + L"\\qa_pause_check.txt")};
+            rep << "pause_opens_and_is_quiet=" << (open && quiet ? "true" : "false") << "\n"
+                << "pause_over_asks_and_blocks=" << (asks ? "true" : "false") << "\n"
+                << "resume_goes_on_next_pause_waits=" << (goes_on && waits ? "true" : "false") << "\n";
+            close_modal();
+            settle_and_snap(L"11i2_today_pause_waits");
+            reminder_win_.hide_reminder(/*immediate=*/true);
+            toast_until_ms_ = 0; toast_msg_.clear();
+        }
+        sched_.session() = running;
         time_check_.reset();
         for (const auto& id : {a, b, c}) db_.delete_shelf_item(id);
         db_.delete_task("qa_yday");
@@ -1050,6 +1114,21 @@ bool AppWindow::run_visual_qa(const std::wstring& out_dir) {
     shutdown_show_sugg_ = false;
     open_modal(ModalKind::ShutdownRitual);
     settle_and_snap(L"19e_modal_park_close");
+    if (!category_rules_.empty()) { // with something it allows, then Categories as it is afterwards
+        for (auto& r : category_rules_) r.allow_off_duty = r.name == "Discord" || r.name == "Reddit";
+        settle_and_snap(L"19e4_modal_park_allows");
+        close_modal();
+        settings_.off_duty = true;
+        page_ = NavPage::Stats;
+        stats_mode_ = 2;
+        category_limited_ = true;
+        refresh_category_view();
+        settle_and_snap(L"14e_stats_categories_off_duty");
+        category_limited_ = false;
+        settings_.off_duty = false;
+        category_rules_ = db_.list_category_rules();
+        refresh_category_view();
+    }
     open_modal(ModalKind::EmergencyExit);
     settle_and_snap(L"19f_modal_exit_utility");
     exit_tab_ = 1;
@@ -1151,6 +1230,12 @@ bool AppWindow::run_visual_qa(const std::wstring& out_dir) {
         open_guard_appeal_modal(aev);
         in_appeal_reason_ = L"Need study group voice channel for Problem 2";
         settle_and_snap(L"14d_modal_guard_appeal");
+        appeal_always_ = true;
+        settle_and_snap(L"14d2_modal_guard_appeal_always");
+        appeal_feedback_ = L"Allowed once, until this block ends. A voice call helps today, but physics does not need Discord every time.";
+        appeal_feedback_ok_ = appeal_done_ = true;
+        settle_and_snap(L"14d3_modal_guard_appeal_only_once");
+        appeal_done_ = false;
         close_modal();
     }
 

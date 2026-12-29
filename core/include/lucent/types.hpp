@@ -317,6 +317,7 @@ struct CategoryRule {
     std::string name;       // never empty once stored (see categories::default_name)
     int daily_limit_sec = -1;   // time a day before it is blocked; 0 blocks always, below 0 is no limit
     int checkin_every_sec = 0;  // with a limit: pause for a check-in every N seconds of use; 0 = off
+    bool allow_off_duty = false; // with a limit: none from Park & Close (or a day off) until the daily reset
 
     bool has_limit() const noexcept { return daily_limit_sec >= 0; }
 };
@@ -471,10 +472,12 @@ struct GuardEntry {
     std::string source = "cache"; // tier0-rule | cache | decision-2 | helium | offline
     std::string category = "study_research";
     bool pinned = false;
+    std::string once;           // a pin for a while: GuardEngine::once_scope() it was made in. Empty: for good
 };
 
 struct VerificationResult {
     bool passed = false;
+    bool always = false;        // an appeal passed for good, not once
     float dod_probability = 0.44f;
     int effort_score = 3;
     std::string model = "gemini-decision-2";

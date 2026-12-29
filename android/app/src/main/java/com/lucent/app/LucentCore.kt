@@ -228,14 +228,14 @@ data class RecentApp(val app: String, val seconds: Long) {
 /** [id] is empty for a rule that is not saved yet. [bucket]: 0 Work, 1 Hobby, 2 Fun, 3 Mindless Drift. [limitSec]: 0 blocks always, below 0 is no limit. */
 data class CategoryRuleItem(
     val id: String, val name: String, val rules: MatchRules, val matches: String, val exclusions: String,
-    val category: String, val bucket: Int, val limitSec: Int, val checkinSec: Int
+    val category: String, val bucket: Int, val limitSec: Int, val checkinSec: Int, val allowOffDuty: Boolean = false
 ) {
     val hasLimit: Boolean get() = limitSec >= 0
 
     companion object {
         fun from(o: JSONObject) = CategoryRuleItem(o.optString("id"), o.optString("name"), MatchRules.from(o.optJSONObject("rules")),
             o.optString("matches"), o.optString("exclusions"), o.optString("category"), o.optInt("bucket"),
-            o.optInt("limit_sec", -1), o.optInt("checkin_sec"))
+            o.optInt("limit_sec", -1), o.optInt("checkin_sec"), o.optBoolean("allow_off_duty"))
     }
 }
 
@@ -271,7 +271,10 @@ data class SessionState(
     val pad: PadTuning = PadTuning(),
     val checklist: List<Check> = emptyList(),
     val nextStep: Int = -1, // the one to do now
-    val canCancel: Boolean = false // Gentle at any time, a strict block in its first minute
+    val canCancel: Boolean = false, // Gentle at any time, a strict block in its first minute
+    val pauseLabel: String = "",   // "Pause (2 left)"
+    val pauseProblem: String = "", // why it cannot be paused now
+    val pausesLeft: Int = 0
 ) {
     data class Check(val text: String, val done: Boolean)
 
@@ -290,7 +293,8 @@ data class SessionState(
             o.optString("tiny_action"), o.optString("launch"), o.optInt("bucket"), o.optInt("strict", 1),
             o.optInt("remaining"), o.optInt("total"), o.optInt("elapsed"), PadTuning.from(o.optJSONObject("pad")),
             (o.optJSONArray("checklist") ?: JSONArray()).let { a -> (0 until a.length()).map { i -> a.getJSONObject(i).let { Check(it.optString("text"), it.optBoolean("done")) } } },
-            o.optInt("next", -1), o.optBoolean("can_cancel")
+            o.optInt("next", -1), o.optBoolean("can_cancel"),
+            o.optString("pause_label"), o.optString("pause_problem"), o.optInt("pauses_left")
         )
     }
 }
@@ -349,6 +353,7 @@ data class Settings(
 ) {
     /** Lucent is paused as a whole: nothing reminds, asks or blocks. */
     val closed: Boolean get() = closedUntil > System.currentTimeMillis() / 1000
+    val resetTime: String get() = String.format(java.util.Locale.US, "%02d:00", resetHour)
 }
 
 object LucentCore {
@@ -412,7 +417,7 @@ object LucentCore {
     @JvmStatic external fun nTick(): String
     @JvmStatic external fun nStartTask(id: String, tiny: Boolean): Boolean
     @JvmStatic external fun nStartAdHoc(json: String): Boolean
-    @JvmStatic external fun nTogglePause()
+    @JvmStatic external fun nResume()
     @JvmStatic external fun nToggleStep(index: Int)
     @JvmStatic external fun nAddStep(text: String)
     @JvmStatic external fun nSplitList(text: String): String

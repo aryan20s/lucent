@@ -40,7 +40,7 @@ void AppWindow::refresh_last_window() {
     auto used = service_used_sec_;
     const std::string today = sched_.day_bucket(now_epoch());
     for (auto& [id, sec] : used) sec += guard_engine_.open_span_extra_seconds(id, today);
-    last_rule_w_ = W(categories::coverage(category_rules_, t, used));
+    last_rule_w_ = W(categories::coverage(rules_in_force(), t, used));
 }
 
 std::wstring AppWindow::reset_time_label() const {
@@ -223,7 +223,9 @@ float AppWindow::draw_rules_table(D2D1_RECT_F view, float y) {
         draw_two_lines(l, mid, cat_l - kGapItem, t.name, {}, kTextSecondary, t.matches);
         draw_dot(cat_l, mid, category_color(rule.category, rule.bucket, false));
         draw_mid(t.category, cat_l + 20.0f, mid, limit_l - kGapTight, fmt_body_.Get(), kTextPrimary);
-        if (rule.has_limit()) {
+        if (settings_.off_duty && rule.allow_off_duty && rule.has_limit()) {
+            draw_mid(L"Off until " + reset_time_label(), limit_l, mid, limit_l + 112.0f, fmt_body_.Get(), kAccentCyan);
+        } else if (rule.has_limit()) {
             const auto it = service_used_sec_.find(rule.id);
             const int64_t used = (it != service_used_sec_.end() ? it->second : 0) + guard_engine_.open_span_extra_seconds(rule.id, today);
             const bool over = used >= rule.daily_limit_sec;

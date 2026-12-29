@@ -179,6 +179,16 @@ float AppWindow::form_choice(float l, float y, float r, std::wstring_view label,
     return y + kButtonH;
 }
 
+float AppWindow::form_check(float l, float y, float r, std::wstring_view label, std::wstring_view note, bool on, const char* id, std::function<void()> on_click) {
+    constexpr float kBox = 18.0f, kText = 28.0f;
+    const uint64_t hk = hash_cstr(id);
+    draw_check_box(l, y, on, rgba(255, 255, 255, 0.26f + 0.14f * hover_amount(hk)));
+    draw_mid(label, l + kText, y + kBox * 0.5f, r, fmt_body_.Get(), kTextPrimary);
+    const D2D1_RECT_F hr = clip_hit_rect(D2D1::RectF(l - 4.0f, y - 7.0f, std::min(r, l + kText + std::ceil(measure_text_w(label, fmt_body_.Get())) + 8.0f), y + kBox + 7.0f));
+    if (hr.right > hr.left) buttons_.push_back(HitButton{hr, hk, std::move(on_click), true});
+    return form_note(l + kText, y + (kBox + kCap14) * 0.5f, r, note);
+}
+
 float AppWindow::form_target(float l, float y, float r, TextFieldId id, std::wstring& value, std::wstring_view placeholder, const char* browse_id) {
     y = form_label(l, y, r, L"Link or file to open (optional)");
     const float bw = button_w(L"Browse…");
@@ -855,12 +865,15 @@ float AppWindow::draw_shelf_item_form(float l, float y, float r) {
 }
 
 AppWindow::DialogSpec AppWindow::dialog_pause() {
-    static constexpr int kPauses[4] = {5, 10, 15, 30};
+    static constexpr int kPauses[3] = {5, 10, 15};
     DialogSpec d{L"Pause Block", "pb_x"};
     d.body = [this](float l, float y, float r) {
         y = form_field(l, y, r, L"Next step, to pick this up again", TextFieldId::PauseNote, in_pause_note_, L"Solve problem 4");
         y = form_error(l, y, r, dialog_err_);
-        return form_choice(l, y + kGapCard, r, L"Remind after", {L"5 min", L"10 min", L"15 min", L"30 min"}, index_of(kPauses, pause_minutes_), "pb_m", [this](int i) { pause_minutes_ = kPauses[i]; });
+        y = form_choice(l, y + kGapCard, r, L"For", {L"5 min", L"10 min", L"15 min"}, index_of(kPauses, pause_minutes_), "pb_m", [this](int i) { pause_minutes_ = kPauses[i]; });
+        const int more = pause_state(sched_.session(), now_epoch()).left - 1;
+        return form_note(l, y, r, more <= 0 ? std::wstring(L"The last pause of this block.")
+                                            : std::to_wstring(more) + (more == 1 ? L" more pause" : L" more pauses") + L" after this one, once you have worked for as long as you paused.");
     };
     d.right = {{L"Pause", "pb_ok", kBtnPrimary, [this]() { submit_active_modal(); }}, cancel_button("pb_cn")};
     return d;
@@ -890,21 +903,20 @@ AppWindow::DialogSpec AppWindow::dialog_adjust() {
         return d;
     }
     const auto shrink_to = [this](int secs) {
-        sched_.session().remaining_seconds = secs;
-        sched_.session().total_seconds = secs;
-        sched_.session().running = true;
+        sched_.shorten_to(secs, now_epoch());
         close_modal();
         refresh_sightline();
     };
     d.body = [this, shrink_to](float l, float y, float r) {
         y = form_text(l, y, r, L"Time already spent still counts.");
+        const std::string why = pause_problem(sched_.session(), now_epoch());
         return form_options(l, y + kGapCard, r, {
             {L"10-minute step", L"Shrink what is left to 10 minutes", L"Shrink", "bt1", kBtnPrimary, [shrink_to]() { shrink_to(600); }},
             {L"20-minute sprint", L"Set what is left to 20 minutes", L"Switch", "bt3", kBtn, [shrink_to]() { shrink_to(1200); }},
-            {L"Pause", L"Note the next step and get a reminder", L"Pause…", "bt2", kBtn, [this]() {
+            {L"Pause", why.empty() ? std::wstring(L"Note the next step, for up to 15 minutes") : to_wide(why), L"Pause…", "bt2", kBtn, [this]() {
                 close_modal();
                 open_pause();
-            }}});
+            }, why.empty() && sched_.session().running}});
     };
     return d;
 }
@@ -940,10 +952,12 @@ AppWindow::DialogSpec AppWindow::dialog_shutdown() {
     const int n = park_count_, left = days_off_.left;
     DialogSpec d{L"Park & Close", "sd_x", /*brief=*/true};
     d.body = [this, costs, n, left](float l, float y, float r) {
-        return form_text(l, y, r, costs && left == 0 ? L"No work yet today and no days off left. " + next_day_off_text() + L"."
+        y = form_text(l, y, r, costs && left == 0 ? L"No work yet today and no days off left. " + next_day_off_text() + L"."
             : costs ? L"No work yet today, so this takes 1 of " + std::to_wstring(left) + (left == 1 ? L" day off." : L" days off.")
             : n == 0 ? std::wstring(L"Nothing to move. Repeating blocks still remind this evening.")
             : std::to_wstring(n) + (n == 1 ? L" unfinished work block" : L" unfinished work blocks") + L" will move to tomorrow.");
+        const std::string open = costs && left == 0 ? std::string() : categories::off_duty_names(category_rules_);
+        return open.empty() ? y : form_text(l, y + kGapItem, r, to_wide(open) + (open.find(" and ") == std::string::npos ? L" is" : L" are") + L" allowed until " + reset_time_label() + L".");
     };
     d.right = {{costs ? L"Take Day Off" : L"Enter Off-Duty Mode", "sd_go", kBtnPrimary, [this]() {
         const int64_t now_s = now_epoch();
@@ -1120,7 +1134,7 @@ float AppWindow::draw_rule_form(float l, float y, float r) {
         comp_limited_ = i > 0;
         if (i > 0) in_limit_mins_ = std::to_wstring(kLimitMinutes[i - 1]);
         if (focused_field_ == TextFieldId::LimitMins) focused_field_ = TextFieldId::None;
-        reveal_limit_ = i > 1;
+        reveal_limit_ = i > 0;
     });
     if (comp_limited_ && (limit_min != 0 || focused_field_ == TextFieldId::LimitMins)) {
         y += kGapItem;
@@ -1128,6 +1142,9 @@ float AppWindow::draw_rule_form(float l, float y, float r) {
         draw_mid(L"for everything this rule matches. Resets at " + reset_time_label() + L".", l + 72.0f + kGapItem, y + kButtonH * 0.5f, r, fmt_small_.Get(), kTextSecondary);
         y = form_choice(l, y + kButtonH + kGapCard, r, L"Check in every", {L"Off", L"5 min", L"10 min", L"15 min", L"30 min"}, index_of(kCheckinMinutes, comp_checkin_min_), "clc_",
                         [this](int i) { comp_checkin_min_ = kCheckinMinutes[i]; });
+    }
+    if (comp_limited_) {
+        y = form_check(l, y + kGapCard, r, L"Allow after Park & Close", L"Unblocked from then until " + reset_time_label() + L", or until you go back to work.", comp_off_duty_, "clo", [this]() { comp_off_duty_ = !comp_off_duty_; });
         if (reveal_limit_ && y + 16.0f > modal_body_clip_.bottom) {
             modal_scroll_target_ = modal_scroll_y_ + y + 16.0f - modal_body_clip_.bottom;
             animating_ = animations_enabled();
@@ -1168,14 +1185,20 @@ AppWindow::DialogSpec AppWindow::dialog_guard_appeal() {
         t.window_title = appeal_event_.window_title;
         const std::wstring app = to_wide(appeal_event_.app_exe);
         y = draw_cap(!appeal_event_.target_label.empty() ? to_wide(appeal_event_.target_label) : app, l, y, r, fmt_body_bold_.Get(), kTextPrimary) + kGapItem;
-        y = form_text(l, y, r, GuardEngine::is_web_target(t) ? std::wstring(L"Approving allows only this exact page for the task. New pages are checked again.")
-                               : !appeal_event_.task_id.empty() ? L"Approving adds " + app + L" to this task’s allowed apps."
-                               : std::wstring(L"Approving allows this app for the current focus session."));
-        y = form_field(l, y + kGapCard, r, L"Why is this needed for the current block?", TextFieldId::AppealReason, in_appeal_reason_, L"e.g. Watching MIT 8.01 lecture for Problem 2");
+        y = form_field(l, y + kGapPart - kGapItem, r, sched_.session().active ? L"Why is this needed for the current block?" : L"Why is this needed?", TextFieldId::AppealReason, in_appeal_reason_, L"e.g. Watching MIT 8.01 lecture for Problem 2");
+        const bool web = GuardEngine::is_web_target(t), block = sched_.session().active;
+        y = form_choice(l, y + kGapCard, r, L"Ask for", {L"Allow Once", L"Allow Always"}, appeal_always_ ? 1 : 0, "ga_a", [this](int i) { if (!appeal_pending_ && !appeal_done_) appeal_always_ = i == 1; });
+        const std::wstring what = web ? std::wstring(L"Only this page") : app;
+        y = form_note(l, y, r, !appeal_always_ ? what + (block ? L", until this block ends." : L", until " + reset_time_label() + L".")
+                               : what + (block ? L", whenever this task runs." : L", every day.") + L" It may be allowed only once.");
         if (!appeal_pending_ && appeal_feedback_.empty()) return y;
         return y + kGapPart + draw_message(l, y + kGapPart, r, appeal_pending_ ? std::wstring(L"Checking the appeal…") : appeal_feedback_, appeal_pending_ ? 0 : appeal_feedback_ok_ ? 3 : 2);
     };
     // Enabled whenever no check is running: a too-short reason is told inline on submit
+    if (appeal_done_) {
+        d.right = {{L"Done", "ga_ok", kBtnPrimary, [this]() { leave_appeal(); }}};
+        return d;
+    }
     d.right = {{appeal_pending_ ? L"Checking…" : L"Submit Appeal", "ga_go", kBtnPrimary, [this]() { submit_guard_appeal(); }, !appeal_pending_}, cancel_button("ga_cn")};
     return d;
 }

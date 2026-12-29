@@ -668,7 +668,6 @@ void AppWindow::finish_block(bool done) {
     const int64_t now_s = now_epoch();
     if (!sched_.session().active) return;
     ask_next_ = ask_next_ || sched_.session().source_kind != "habit";
-    pause_until_s_ = 0;
     std::vector<ReminderEvent> after;
     if (done) {
         after = sched_.complete_block(now_s);
@@ -685,24 +684,23 @@ void AppWindow::finish_block(bool done) {
 void AppWindow::cancel_block() {
     const int minutes = sched_.session().elapsed_seconds >= 180 ? sched_.session().elapsed_seconds / 60 : 0; // logged from 3 min on
     if (!sched_.cancel_active(now_epoch())) return;
-    pause_until_s_ = 0;
     reload_cache();
     show_toast(minutes > 0 ? L"Block cancelled. Its " + std::to_wstring(minutes) + L" min still count." : std::wstring(L"Block cancelled"));
 }
 
 void AppWindow::pause_for(int minutes) {
-    if (!sched_.pause()) {
-        show_toast(L"A Lockdown block cannot be paused.");
+    const int64_t now_s = now_epoch();
+    if (!sched_.pause_for(minutes, now_s)) {
+        if (const std::string why = pause_problem(sched_.session(), now_s); !why.empty()) show_toast(to_wide(why));
         return;
     }
-    pause_until_s_ = now_epoch() + minutes * 60;
     refresh_sightline();
     request_redraw();
 }
 
 void AppWindow::open_pause() {
-    if (session_is_locked(sched_.session())) {
-        show_toast(L"A Lockdown block cannot be paused.");
+    if (const std::string why = pause_problem(sched_.session(), now_epoch()); !why.empty()) {
+        show_toast(to_wide(why));
         return;
     }
     if (in_tray_) restore_from_tray();
@@ -763,9 +761,9 @@ void AppWindow::prompt_paused() {
     c.meta = to_wide(dur_text(std::max(1, s.remaining_seconds / 60)) + " left");
     c.title = to_wide(s.title);
     if (!s.tiny_action.empty()) c.line = L"Next step: " + to_wide(s.tiny_action);
+    if (session_guards(s)) c.line2 = L"Blocking is on again.";
     c.repeat_sec = 60;
-    show_prompt(std::move(c), {{L"Resume", [this]() { pause_until_s_ = 0; sched_.resume(); }},
-                               {L"5 More Minutes", [this]() { pause_until_s_ = now_epoch() + 300; }},
+    show_prompt(std::move(c), {{L"Resume", [this]() { sched_.resume(now_epoch()); }},
                                {L"Stop for Now", [this]() { finish_block(false); }}});
 }
 
@@ -899,6 +897,11 @@ void AppWindow::offer_prompts(int64_t now_s, uint32_t idle_s) {
     check_plan_window();
     const ActiveSession& s = sched_.session();
     if (s.active) break_until_s_ = 0;
+    // Resumed or ended in Lucent itself: the card has nothing left to ask
+    if (reminder_win_.is_visible() && reminder_win_.card().kind == "paused" && !(s.active && !s.running && !s.soft_ended)) {
+        reminder_win_.hide_reminder();
+        show_next_queued_reminder();
+    }
     const bool asking = reminder_win_.is_visible() || plan_open_;
     if (!asking) {
         const bool quiet = settings_.off_duty || !settings_.time_checks || s.active;
@@ -912,7 +915,7 @@ void AppWindow::offer_prompts(int64_t now_s, uint32_t idle_s) {
 
     if (s.active && s.soft_ended) return prompt_block_end();
     if (s.active) {
-        if (!s.running && now_s >= pause_until_s_) prompt_paused(); // also one paused by sleep or a restart
+        if (!s.running && !session_on_pause(s)) prompt_paused(); // also one stopped by sleep
         return;
     }
     const bool here = idle_s < kPresentSec;

@@ -194,6 +194,22 @@ void categorize_limit(CategoryRule& limit, const std::vector<CategoryRule>& rule
     limit.bucket = bucket_of(3);
 }
 
+std::vector<CategoryRule> in_force(std::vector<CategoryRule> rules, bool off_duty) {
+    if (off_duty) {
+        for (auto& r : rules) if (r.allow_off_duty) r.daily_limit_sec = -1;
+    }
+    return rules;
+}
+
+std::string off_duty_names(const std::vector<CategoryRule>& rules) {
+    std::vector<std::string> names;
+    for (const auto& r : rules) if (r.allow_off_duty && r.has_limit()) names.push_back(r.name);
+    if (names.empty()) return {};
+    if (names.size() == 1) return names[0];
+    if (names.size() == 2) return names[0] + " and " + names[1];
+    return names[0] + ", " + names[1] + " and " + (names.size() == 3 ? names[2] : std::to_string(names.size() - 2) + " more");
+}
+
 std::string coverage(const std::vector<CategoryRule>& rules, const GuardTarget& target,
                      const std::unordered_map<std::string, int64_t>& used) {
     if (const auto hit = GuardEngine::find_matching_service(rules, target)) {

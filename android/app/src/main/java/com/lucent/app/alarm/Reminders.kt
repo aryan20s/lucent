@@ -15,6 +15,7 @@ object Reminders {
     private val waiting = ArrayDeque<ReminderData>()
     private var current: ReminderData? = null
     private var shownAt = 0L
+    private var openedAt = 0L
     @Volatile var visible = false
 
     /** A reminder is on screen, or was a moment ago. One left alone for longer does not hold back the rest. */
@@ -46,6 +47,16 @@ object Reminders {
         }
         current = null
         showNext(ctx)
+    }
+
+    /** An unanswered reminder that was left for another app comes back in front of it. */
+    @Synchronized
+    fun comeBack(ctx: Context) {
+        val r = current ?: return
+        val now = System.currentTimeMillis()
+        if (visible || started(r) || now - shownAt < 3000 || now - openedAt < 1500) return // it may still be opening
+        openedAt = now
+        runCatching { ctx.applicationContext.startActivity(intentFor(ctx, r)) }
     }
 
     /** Drops the reminder of a block that was started some other way. */

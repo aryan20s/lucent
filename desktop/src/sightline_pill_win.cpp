@@ -139,21 +139,9 @@ void SightlinePillWindow::set_visible(bool visible, bool immediate) {
     start_anim_timer();
 }
 
-bool SightlinePillWindow::behind_normal_window() const noexcept {
-    // Bounded: other programs can reorder windows during the walk
-    HWND above = GetWindow(hwnd_, GW_HWNDPREV);
-    for (int i = 0; above && i < 1024; ++i, above = GetWindow(above, GW_HWNDPREV)) {
-        if (IsWindowVisible(above) && !(GetWindowLongPtrW(above, GWL_EXSTYLE) & WS_EX_TOPMOST)) return true;
-    }
-    return false;
-}
-
 void SightlinePillWindow::keep_on_top() {
     if (!hwnd_ || !want_visible_ || !window_shown_ || !behind_normal_window()) return;
-    // The stale topmost style is cleared first, so that setting it again is a real change
-    constexpr UINT kFlags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE;
-    SetWindowPos(hwnd_, HWND_NOTOPMOST, 0, 0, 0, 0, kFlags);
-    SetWindowPos(hwnd_, HWND_TOPMOST, 0, 0, 0, 0, kFlags);
+    raise();
 }
 
 void SightlinePillWindow::update_content(

@@ -75,7 +75,6 @@ TimeCheck g_time;
 int64_t g_time_last = 0;
 std::string g_time_place;
 bool g_time_away = true, g_time_due = false;
-int64_t g_pause_until = 0;  // a paused block asks to go on
 int64_t g_break_until = 0;
 int64_t g_closed_until = 0; // Lucent is paused as a whole: nothing reminds, asks or blocks
 int64_t g_plan_after = 0;   // "In 30 Minutes"
@@ -361,7 +360,11 @@ void write_session(JW& w, const ActiveSession& s) {
         .ks("tiny_action", s.tiny_action).ks("launch", s.launch_target)
         .kn("bucket", static_cast<int>(s.bucket)).kn("strict", static_cast<int>(s.strictness))
         .kn("total", s.total_seconds).kn("remaining", s.remaining_seconds).kn("elapsed", s.elapsed_seconds)
-        .kn("started", s.started_epoch_s).ks("used_start", s.used_start).kb("can_cancel", session_can_cancel(s));
+        .kn("started", s.started_epoch_s).ks("used_start", s.used_start).kb("can_cancel", session_can_cancel(s))
+        .kn("pauses_used", s.pauses_used).kn("paused_at", s.paused_at).kn("pause_until", s.pause_until).kn("pause_again_at", s.pause_again_at);
+    const int64_t now = now_epoch();
+    const PauseState pause = pause_state(s, now);
+    w.ks("pause_label", pause_label(pause)).ks("pause_problem", pause_problem(s, now)).kn("pauses_left", pause.left);
     w.k("pad");
     write_pad(w, s.pad);
     w.k("allowed");
@@ -387,7 +390,7 @@ void save_state_locked() {
     if (g_state_path.empty() || !g_sched) return;
     JW w;
     w.o().kn("saved_at", g_last_tick > 0 ? g_last_tick : now_epoch()).kn("utility_until", g_utility_until)
-        .kn("pause_until", g_pause_until).kn("break_until", g_break_until).kn("closed_until", g_closed_until)
+        .kn("break_until", g_break_until).kn("closed_until", g_closed_until)
         .kn("plan_after", g_plan_after).kn("plan_later", g_plan_later).ks("plan_later_day", g_plan_later_day).kb("ask_next", g_ask_next);
     w.k("session");
     write_session(w, g_sched->session());
@@ -411,7 +414,6 @@ bool restore_state_locked(int64_t now) {
     ss << f.rdbuf();
     const std::string j = ss.str();
     g_utility_until = jnum(j, "utility_until", 0);
-    g_pause_until = jnum(j, "pause_until", 0);
     g_break_until = jnum(j, "break_until", 0);
     g_closed_until = jnum(j, "closed_until", 0);
     g_plan_after = jnum(j, "plan_after", 0);
@@ -447,6 +449,10 @@ bool restore_state_locked(int64_t now) {
     s.remaining_seconds = static_cast<int>(jnum(so, "remaining", 0));
     s.elapsed_seconds = static_cast<int>(jnum(so, "elapsed", 0));
     s.started_epoch_s = jnum(so, "started", now);
+    s.pauses_used = static_cast<int>(jnum(so, "pauses_used", 0));
+    s.paused_at = jnum(so, "paused_at", 0);
+    s.pause_until = jnum(so, "pause_until", 0);
+    s.pause_again_at = jnum(so, "pause_again_at", 0);
     s.pad = read_pad(jobj(so, "pad"), PadConfig{});
 
     // A block whose task was deleted or finished elsewhere is not brought back
@@ -618,7 +624,7 @@ void refresh_session_from_task_locked(const TaskBlock& t) {
 
 void write_category_rule(JW& w, const CategoryRule& r) {
     w.o().ks("id", r.id).ks("name", r.name).ks("category", r.category)
-        .kn("limit_sec", r.daily_limit_sec).kn("checkin_sec", r.checkin_every_sec)
+        .kn("limit_sec", r.daily_limit_sec).kn("checkin_sec", r.checkin_every_sec).kb("allow_off_duty", r.allow_off_duty)
         .kn("bucket", categories::bucket_index(r.category, r.bucket))
         .ks("matches", rule_match::matches_summary(r.rules)).ks("exclusions", rule_match::exclusions_summary(r.rules));
     w.k("rules");
@@ -997,7 +1003,7 @@ Java_com_lucent_app_LucentCore_nGuardStatus(JNIEnv* env, jclass) {
     const int64_t now = now_epoch();
     std::string covered;
     if (g_last_fg.at > 0) {
-        const auto rules = g_db.list_category_rules();
+        const auto rules = categories::in_force(g_db.list_category_rules(), settings_locked(now).off_duty);
         covered = categories::coverage(rules, g_last_fg.target, used_map_locked(rules, day_b(now)));
     }
     JW w;
@@ -1386,6 +1392,7 @@ Java_com_lucent_app_LucentCore_nSaveCategoryRule(JNIEnv* env, jclass, jstring jj
     if (limit >= 0) {
         r.daily_limit_sec = static_cast<int>(std::min<int64_t>(limit, 600)) * 60;
         r.checkin_every_sec = limit > 0 ? static_cast<int>(std::clamp<int64_t>(jnum(j, "checkin_min", 0), 0, 600)) * 60 : 0;
+        r.allow_off_duty = jbool(j, "allow_off_duty", false);
     }
     g_db.upsert_category_rule(r);
     return reclassify_locked();
@@ -1470,7 +1477,7 @@ Java_com_lucent_app_LucentCore_nClearAllData(JNIEnv*, jclass) {
     g_ai_inflight.clear();
     g_block_log = BlockLog{};
     g_due.clear();
-    g_utility_until = g_pause_until = g_break_until = g_closed_until = g_plan_after = 0;
+    g_utility_until = g_break_until = g_closed_until = g_plan_after = 0;
     g_plan_later = 0;
     g_ask_next = false;
     g_missed.clear();
@@ -1569,22 +1576,11 @@ Java_com_lucent_app_LucentCore_nSplitList(JNIEnv* env, jclass, jstring jtext) {
 }
 
 JNIEXPORT void JNICALL
-Java_com_lucent_app_LucentCore_nTogglePause(JNIEnv*, jclass) {
+Java_com_lucent_app_LucentCore_nResume(JNIEnv*, jclass) {
     std::lock_guard<std::mutex> lock(g_mu);
     ensure_sched_locked();
     wall_tick_locked(now_epoch());
-    if (g_sched->session().running) g_sched->pause();
-    else g_sched->resume();
-    g_pause_until = 0;
-    save_state_locked();
-}
-
-JNIEXPORT void JNICALL
-Java_com_lucent_app_LucentCore_nPause(JNIEnv*, jclass) {
-    std::lock_guard<std::mutex> lock(g_mu);
-    ensure_sched_locked();
-    wall_tick_locked(now_epoch());
-    g_sched->pause();
+    if (!g_sched->session().running) g_sched->resume(now_epoch());
     save_state_locked();
 }
 
@@ -1603,12 +1599,7 @@ Java_com_lucent_app_LucentCore_nShrink(JNIEnv*, jclass, jint secs) {
     std::lock_guard<std::mutex> lock(g_mu);
     ensure_sched_locked();
     wall_tick_locked(now_epoch());
-    auto& s = g_sched->session();
-    if (!s.active || session_is_locked(s)) return;
-    s.remaining_seconds = secs;
-    s.total_seconds = secs;
-    s.soft_ended = false;
-    s.running = true;
+    g_sched->shorten_to(secs, now_epoch());
     save_state_locked();
 }
 
@@ -1620,7 +1611,6 @@ Java_com_lucent_app_LucentCore_nComplete(JNIEnv* env, jclass) {
     const int64_t now = now_epoch();
     wall_tick_locked(now);
     g_ask_next = g_ask_next || (g_sched->session().active && !session_is_locked(g_sched->session()) && g_sched->session().source_kind != "habit");
-    g_pause_until = 0;
     const auto after = g_sched->complete_block(now);
     save_state_locked();
     return to_j(env, reminders_json(after));
@@ -1645,7 +1635,6 @@ Java_com_lucent_app_LucentCore_nCancel(JNIEnv*, jclass) {
     wall_tick_locked(now);
     const int ran = g_sched->session().elapsed_seconds;
     const bool ok = g_sched->cancel_active(now);
-    if (ok) g_pause_until = 0;
     save_state_locked();
     return ok ? (ran >= 180 ? ran / 60 : 0) : -1;
 }
@@ -1843,7 +1832,8 @@ Java_com_lucent_app_LucentCore_nGuardSample(JNIEnv* env, jclass, jstring jjson) 
     const int64_t now = now_epoch();
     wall_tick_locked(now);
     const std::string day = day_b(now);
-    const auto set = g_db.load_settings();
+    const auto set = settings_locked(now);
+    g_cache.expire_once(g_sched->session(), day, &g_db);
     const bool afk = jbool(j, "afk", false);
     // Lucent itself, the system UI and the home screen are tracked but never judged or blocked
     const bool system_app = jbool(j, "system", false);
@@ -1883,7 +1873,7 @@ Java_com_lucent_app_LucentCore_nGuardSample(JNIEnv* env, jclass, jstring jjson) 
     tgt.url = url;
     tgt.package = app;
 
-    const auto rules = g_db.list_category_rules();
+    const auto rules = categories::in_force(g_db.list_category_rules(), set.off_duty);
     const bool judged = !afk && !system_app;
     const auto hit = judged ? GuardEngine::find_matching_service(rules, tgt) : std::nullopt;
     const CategoryRule* matched = hit ? &hit->service : nullptr;
@@ -2010,7 +2000,7 @@ Java_com_lucent_app_LucentCore_nAppealRequest(JNIEnv* env, jclass, jstring jjson
         ? (url + (title.empty() ? "" : (" (" + title + ")")))
         : (!domain.empty() ? (domain + " - " + title) : (app + " - " + title));
     const std::string rebuttal = "Target: " + target_desc + ". User reason: " + jstr(j, "reason");
-    return to_j(env, GeminiClient::build_helium_appeal_request(ctx, g_sched->session().description, g_sched->session().tiny_action, rebuttal, 0.50f));
+    return to_j(env, GeminiClient::build_helium_appeal_request(ctx, g_sched->session().description, g_sched->session().tiny_action, rebuttal, 0.50f, jbool(j, "always", false)));
 }
 
 JNIEXPORT jstring JNICALL
@@ -2036,8 +2026,11 @@ Java_com_lucent_app_LucentCore_nApplyAppeal(JNIEnv* env, jclass, jstring jjson, 
     tgt.window_title = jstr(j, "title");
     const std::string task_in = jstr(j, "task_id");
     const std::string task_id = task_in.empty() ? g_sched->session().task_id : task_in;
+    // Never more than was asked. For good, an app joins the task's allowed apps; otherwise the app is pinned, whatever
+    // its window shows, and of a website only this page.
+    const bool asked = jbool(j, "always", false), always = asked && vr.always;
     bool whitelisted = false;
-    if (!GuardEngine::is_web_target(tgt) && !task_id.empty() && !tgt.app_exe.empty() &&
+    if (always && !GuardEngine::is_web_target(tgt) && !task_id.empty() && !tgt.app_exe.empty() &&
         g_db.add_task_allowed_app(task_id, tgt.app_exe)) {
         whitelisted = true;
         if (auto updated = g_db.get_task(task_id); updated && g_sched->is_session_task(task_id)) {
@@ -2046,8 +2039,12 @@ Java_com_lucent_app_LucentCore_nApplyAppeal(JNIEnv* env, jclass, jstring jjson, 
         }
     }
     const std::string cache_target = jstr(j, "cache_target");
-    g_cache.pin_allow(jstr(j, "context"), cache_target, "helium", 0.94f, &g_db);
-    w.o().kb("network", true).kb("approved", true).kb("whitelisted", whitelisted).ks("app", tgt.app_exe).c();
+    const int64_t now = now_epoch();
+    const auto& s = g_sched->session();
+    g_cache.pin_allow(jstr(j, "context"), whitelisted ? cache_target : GuardEngine::appeal_target(tgt, cache_target), "helium", 0.94f, &g_db,
+                      always ? std::string() : GuardEngine::once_scope(s, day_b(now)));
+    w.o().kb("network", true).kb("approved", true).kb("always", always).kb("less", asked && !always).ks("reason", vr.reasoning)
+        .kb("in_block", s.active).kb("whitelisted", whitelisted).ks("app", tgt.app_exe).c();
     return to_j(env, w.str());
 }
 

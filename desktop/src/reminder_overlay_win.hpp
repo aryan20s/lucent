@@ -97,6 +97,7 @@ private:
     std::atomic<bool> visible_{false}; // also read by the watchdog thread
     bool window_shown_ = false;
     bool pending_fs_breakthrough_ = false;
+    bool over_fullscreen_ = false; // a full-screen game may be minimized for it
     uint64_t last_pad_ms_ = 0;
 
     float panel_h_dip_ = 266.0f;

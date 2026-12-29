@@ -228,6 +228,9 @@ private:
     bool promote_desktop_app_to_task_whitelist(const std::string& task_id, const std::string& app_exe);
     void open_guard_appeal_modal(const GuardShieldEvent& ev);
     void submit_guard_appeal();
+    struct PendingAppealResult;
+    void approve_appeal(const PendingAppealResult& res);
+    void leave_appeal(); // back to the app or page it was about
     void submit_emergency_exit();
     void set_input_stats(bool on);
     bool open_database(const std::string& path);
@@ -312,6 +315,7 @@ private:
     float hero_field_h(float w);
     float checklist_card_h(float w);
     void draw_checklist_card(D2D1_RECT_F c);
+    void draw_check_box(float l, float y, bool on, D2D1_COLOR_F off);
     void add_hero_steps(const std::string& typed);
     float step_line_height(const std::string& step, float w);
     float step_lines_height(const std::vector<std::string>& steps, float w);
@@ -669,6 +673,9 @@ private:
     bool caret_on_edge_line(bool top); // the first or last line of the focused field
     float rule_field_trail(TextFieldId id) const; // room for the recent-apps chevron
     std::wstring reset_time_label() const;
+    std::vector<CategoryRule> rules_in_force() const; // without the limits Park & Close lifts
+    // A box to tick with its label, and a note under it. Returns the bottom.
+    float form_check(float l, float y, float r, std::wstring_view label, std::wstring_view note, bool on, const char* id, std::function<void()> on_click);
     bool over_text_field(float x, float y) const;
     // Segmented control: equal shares of `row`, or as wide as each label needs when a label would not fit one.
     // Button ids are id_prefix + index.
@@ -928,6 +935,8 @@ private:
     struct PendingAppealResult {
         bool network_ok = false;
         bool passed = false;
+        bool asked_always = false;
+        bool always = false;
         std::string reasoning;
         GuardShieldEvent event{};
     };
@@ -1046,6 +1055,8 @@ private:
     bool appeal_pending_ = false;
     std::wstring appeal_feedback_;
     bool appeal_feedback_ok_ = false;
+    bool appeal_always_ = false; // asked for good, not once
+    bool appeal_done_ = false;   // approved, but for less than was asked: the dialog says so before it closes
 
     // Schedule calendar view state
     int cal_view_ = 1;                  // 0 = Day, 1 = Week, 2 = Month
@@ -1154,7 +1165,6 @@ private:
     bool todo_in_block_ = false;
     TimeCheck time_check_;
     bool time_check_due_ = false;
-    int64_t pause_until_s_ = 0;
     int64_t break_until_s_ = 0;
     bool ask_next_ = false;             // a block just ended
     int pause_minutes_ = 10;
@@ -1219,6 +1229,7 @@ private:
     bool comp_limited_ = false;
     std::wstring in_limit_mins_ = L"15"; // 0 blocks always
     int comp_checkin_min_ = 0;           // check in every N minutes; 0 = off
+    bool comp_off_duty_ = false;         // no limit after Park & Close
     bool reveal_limit_ = false;          // a limit was just chosen: scroll its fields into view
     // Match rules of the open dialog: match and except per kind; a kind shows once added
     std::array<std::wstring, 8> in_rules_{};

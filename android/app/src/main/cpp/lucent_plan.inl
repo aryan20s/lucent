@@ -104,7 +104,8 @@ Card card_paused() {
     const auto& s = g_sched->session();
     Card c{"paused", "Paused", minutes_text(std::max(1, s.remaining_seconds / 60)) + " left", s.title, {}, {}, kPromptRepeat, {}};
     if (!s.tiny_action.empty()) c.line = "Next step: " + s.tiny_action;
-    c.buttons = {{"Resume", act("resume")}, {"5 More Minutes", act_min("pause_more", 5)}, {"Stop for Now", act("not_finished")}};
+    if (session_guards(s)) c.line2 = "Blocking is on again.";
+    c.buttons = {{"Resume", act("resume")}, {"Stop for Now", act("not_finished")}};
     return c;
 }
 
@@ -235,7 +236,6 @@ std::optional<PlanItem> find_waiting(const std::string& id, int64_t now) {
 std::vector<ReminderEvent> finish_block_locked(bool done, int64_t now) {
     if (!g_sched->session().active) return {};
     g_ask_next = g_ask_next || g_sched->session().source_kind != "habit";
-    g_pause_until = 0;
     std::vector<ReminderEvent> after;
     if (done) after = g_sched->complete_block(now);
     else g_sched->stop_active(now, /*log_partial=*/true);
@@ -331,7 +331,7 @@ Java_com_lucent_app_LucentCore_nOffer(JNIEnv* env, jclass, jstring jjson) {
         // one thing at a time
     } else if (s.active) {
         if (s.soft_ended) card = card_block_end();
-        else if (!s.running && now >= g_pause_until) card = card_paused();
+        else if (!s.running && !session_on_pause(s)) card = card_paused();
     } else if (present && set.morning_plan && set.plan_day != today && !set.off_duty && now >= g_plan_after) {
         plan = true;
     } else {
@@ -389,10 +389,7 @@ Java_com_lucent_app_LucentCore_nAct(JNIEnv* env, jclass, jstring jjson) {
     } else if (a == "extend") {
         if (s.active) g_sched->extend_minutes(15);
     } else if (a == "resume") {
-        g_pause_until = 0;
-        g_sched->resume();
-    } else if (a == "pause_more") {
-        g_pause_until = now + jnum(j, "min", 5) * 60;
+        g_sched->resume(now);
     } else if (a == "not_finished") {
         if (s.active && (s.soft_ended || !s.running) && !session_is_locked(s)) finish_block_locked(false, now);
     } else if (a == "break") {
@@ -439,7 +436,7 @@ Java_com_lucent_app_LucentCore_nNextWake(JNIEnv*, jclass) {
     const auto& s = g_sched->session();
     int64_t at = 0;
     const auto put = [&](int64_t t) { if (t > now && (at == 0 || t < at)) at = t; };
-    if (s.active && !s.running && !s.soft_ended) put(g_pause_until);
+    if (session_on_pause(s)) put(s.pause_until);
     if (!s.active) put(g_break_until);
     const auto set = g_db.load_settings();
     // When the task hours begin (the plan, what is due) and 3 hours before they end (what is still due)
@@ -457,8 +454,7 @@ Java_com_lucent_app_LucentCore_nPauseFor(JNIEnv* env, jclass, jint minutes, jstr
     const int64_t now = now_epoch();
     wall_tick_locked(now);
     g_sched->note_next_step(first_step(from_j(env, jnote)));
-    const bool ok = g_sched->pause();
-    if (ok) g_pause_until = now + static_cast<int64_t>(minutes) * 60;
+    const bool ok = g_sched->pause_for(minutes, now);
     save_state_locked();
     return ok ? JNI_TRUE : JNI_FALSE;
 }
@@ -635,6 +631,7 @@ Java_com_lucent_app_LucentCore_nDaysOff(JNIEnv* env, jclass) {
     JW w;
     w.o().kb("off_today", set.off_duty && d.today).kn("left", d.left).ks("next", next_day_off_text(d))
         .kb("park_costs", !d.worked_today && !working && !set.off_duty)
+        .ks("park_allows", categories::off_duty_names(g_db.list_category_rules()))
         .kn("hours_left", hour_quits_left(set, day_b(now))).kn("hours_max", kHourQuitsPerDay)
         .ks("hour_at", clock_of(now + 3600))
         .ks("tomorrow_at", clock_of(local_epoch_at(logical_today_locked(now) + 1, set.daily_reset_hour * 60))).c();

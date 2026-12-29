@@ -178,6 +178,10 @@ std::string session_json(const ActiveSession& s) {
     num("strict", static_cast<int>(s.strictness));
     num("total", s.total_seconds);
     num("started", s.started_epoch_s);
+    num("pauses_used", s.pauses_used);
+    num("paused_at", s.paused_at);
+    num("pause_until", s.pause_until);
+    num("pause_again_at", s.pause_again_at);
     str("pad_seed", s.pad.seed);
     num("pad_timbre", static_cast<int>(s.pad.timbre));
     num("pad_min_hz", s.pad.min_hz);
@@ -219,6 +223,10 @@ ActiveSession session_from_json(const std::string& j) {
     s.remaining_seconds = static_cast<int>(num("remaining"));
     s.elapsed_seconds = static_cast<int>(num("elapsed"));
     s.started_epoch_s = static_cast<int64_t>(num("started"));
+    s.pauses_used = static_cast<int>(num("pauses_used"));
+    s.paused_at = static_cast<int64_t>(num("paused_at"));
+    s.pause_until = static_cast<int64_t>(num("pause_until"));
+    s.pause_again_at = static_cast<int64_t>(num("pause_again_at"));
     const PadConfig d{};
     PadConfig p{};
     p.seed = str("pad_seed");
@@ -367,10 +375,50 @@ bool SchedulerEngine::pause() noexcept {
     return true;
 }
 
-void SchedulerEngine::resume() noexcept {
+bool SchedulerEngine::pause_for(int minutes, int64_t now_epoch_s) noexcept {
+    if (!pause_state(session_, now_epoch_s).can) return false;
+    session_.running = false;
+    ++session_.pauses_used;
+    session_.paused_at = now_epoch_s;
+    session_.pause_until = now_epoch_s + std::clamp(minutes, 1, kMaxPauseMinutes) * 60;
+    return true;
+}
+
+void SchedulerEngine::end_pause(int64_t now_epoch_s) noexcept {
+    if (session_.paused_at > 0) {
+        const int64_t now_s = now_epoch_s > 0 ? now_epoch_s : static_cast<int64_t>(std::time(nullptr));
+        session_.pause_again_at = now_s + std::max<int64_t>(0, now_s - session_.paused_at);
+    }
+    session_.paused_at = session_.pause_until = 0;
+}
+
+void SchedulerEngine::resume(int64_t now_epoch_s) noexcept {
     if (session_.active && !session_.soft_ended) {
+        end_pause(now_epoch_s);
         session_.running = true;
     }
+}
+
+void SchedulerEngine::shorten_to(int secs, int64_t now_epoch_s) noexcept {
+    if (!session_.active || session_is_locked(session_)) return;
+    end_pause(now_epoch_s);
+    session_.remaining_seconds = session_.total_seconds = std::max(60, secs);
+    session_.soft_ended = false;
+    session_.running = true;
+}
+
+std::string pause_label(const PauseState& p) {
+    if (p.left <= 0) return "No Pauses Left";
+    if (p.wait_sec > 0) return "Pause in " + std::to_string((p.wait_sec + 59) / 60) + " min";
+    return "Pause (" + std::to_string(p.left) + " left)";
+}
+
+std::string pause_problem(const ActiveSession& s, int64_t now_epoch_s) {
+    if (session_is_locked(s)) return "A Lockdown block cannot be paused.";
+    const PauseState p = pause_state(s, now_epoch_s);
+    if (p.can || !s.active || !s.running) return {};
+    if (p.left <= 0) return "This block has no pauses left.";
+    return "You can pause again in " + std::to_string((p.wait_sec + 59) / 60) + " min.";
 }
 
 void SchedulerEngine::extend_minutes(int minutes) noexcept {
@@ -378,6 +426,7 @@ void SchedulerEngine::extend_minutes(int minutes) noexcept {
     if (session_.tiny_mode) {
         session_.extended_from_tiny = true;
     }
+    end_pause(0);
     const int add_sec = minutes * 60;
     session_.remaining_seconds += add_sec;
     session_.total_seconds += add_sec;
@@ -489,6 +538,7 @@ SchedulerTickResult SchedulerEngine::fast_forward_seconds(int seconds, int64_t n
 
 SchedulerTickResult SchedulerEngine::tick(int dt_sec, int64_t now_epoch_s) {
     SchedulerTickResult res{};
+    if (session_.pause_until > 0 && now_epoch_s >= session_.pause_until) session_.pause_until = 0; // blocking is back
     if (dt_sec > 0 && session_.active && session_.running && !session_.soft_ended) {
         // One step may be longer than what was left (Android catches up after sleep)
         session_.elapsed_seconds += std::min(dt_sec, session_.remaining_seconds);

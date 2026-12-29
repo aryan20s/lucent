@@ -148,6 +148,7 @@ void ReminderOverlayWindow::show_card(bool fullscreen_breakthrough, bool immedia
         last_pad_ms_ = GetTickCount64();
     }
 
+    over_fullscreen_ = fullscreen_breakthrough;
     // Safe Exclusive Fullscreen Breakthrough: 5-second warm-pad heads-up -> clean minimize -> topmost overlay
     if (fullscreen_breakthrough && PlatformWin::is_exclusive_fullscreen()) {
         pending_fs_breakthrough_ = true;
@@ -216,8 +217,7 @@ void ReminderOverlayWindow::hide_reminder(bool immediate) {
 }
 
 void ReminderOverlayWindow::bring_to_front() {
-    if (!visible_ || !hwnd_) return;
-    SetWindowPos(hwnd_, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+    if (visible_) raise();
 }
 
 void ReminderOverlayWindow::step_animation() {
@@ -267,11 +267,16 @@ LRESULT ReminderOverlayWindow::handle_message(UINT msg, WPARAM wp, LPARAM lp) {
         if (is_anim_timer(wp)) {
             step_animation();
         } else if (wp == kTimerFsBreakthroughId && pending_fs_breakthrough_) {
-            PlatformWin::breakthrough_exclusive_fullscreen();
+            if (PlatformWin::is_exclusive_fullscreen()) PlatformWin::breakthrough_exclusive_fullscreen();
             present_now(false);
         } else if (wp == kTimerTopmostId && visible_) {
             last_heartbeat_ms_.store(GetTickCount64());
-            SetWindowPos(hwnd_, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+            raise();
+            // A full-screen game started over the unanswered card
+            if (over_fullscreen_ && !pending_fs_breakthrough_ && PlatformWin::is_exclusive_fullscreen()) {
+                pending_fs_breakthrough_ = true;
+                SetTimer(hwnd_, kTimerFsBreakthroughId, 5000, nullptr);
+            }
             const uint64_t now = GetTickCount64();
             if (audio_ && card_.repeat_sec > 0 && now - last_pad_ms_ >= static_cast<uint64_t>(card_.repeat_sec) * 1000ULL + 500ULL) {
                 audio_->play_async(card_.pad);

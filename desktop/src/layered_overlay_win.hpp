@@ -118,6 +118,11 @@ protected:
     void refresh_dpi();
     float px_to_dip(int px) const noexcept { return static_cast<float>(px) * 96.0f / dpi_; }
 
+    // True when a normal window covers this topmost one: "Show desktop" and some full-screen apps leave it behind.
+    bool behind_normal_window() const noexcept;
+    // Puts it back above every window, other topmost ones included, without taking the keyboard.
+    void raise() noexcept;
+
     // Renders `draw` into a premultiplied w_px x h_px surface and shows it at `pos` with `opacity`.
     void present(POINT pos, int w_px, int h_px, float opacity, const std::function<void(ID2D1RenderTarget*)>& draw);
 

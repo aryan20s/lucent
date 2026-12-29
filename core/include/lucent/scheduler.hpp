@@ -47,6 +47,11 @@ struct ActiveSession {
     int elapsed_seconds = 0;
     int64_t started_epoch_s = 0;
     std::string used_start;            // the scheduled start this block used up early; cancelling gives it back
+    // Pausing, see PauseState. All 0 while a block runs its first stretch.
+    int pauses_used = 0;
+    int64_t paused_at = 0;             // when the pause it is in began
+    int64_t pause_until = 0;           // when that pause's time is over: from then on it only waits to be resumed
+    int64_t pause_again_at = 0;        // when it may be paused again
 };
 
 // A Focused or Lockdown block whose time is not up yet: nothing else may take its place.
@@ -64,15 +69,42 @@ inline constexpr int kCancelStrictSec = 60;
 inline bool session_can_cancel(const ActiveSession& s) noexcept {
     return s.active && !s.soft_ended && (!session_is_strict(s) || s.elapsed_seconds < kCancelStrictSec);
 }
-// Whether the guard judges apps and sites for `s`: Lockdown always, Focused while a Work block runs.
+// A pause lasts 15 minutes at most, a block has one for every 10 minutes of its length, and the next one opens
+// when it has run for as long as the last one took.
+inline constexpr int kMaxPauseMinutes = 15;
+inline constexpr int kPauseEverySec = 600;
+struct PauseState {
+    bool can = false;     // it may be paused now
+    int left = 0;         // pauses it still has
+    int64_t wait_sec = 0; // until the next one opens
+};
+inline PauseState pause_state(const ActiveSession& s, int64_t now_epoch_s) noexcept {
+    PauseState p{};
+    if (!s.active || s.soft_ended || session_is_locked(s)) return p;
+    // What has run and what is left: shortening a block never takes back the time already spent on it
+    p.left = std::max(0, std::max(1, (s.elapsed_seconds + s.remaining_seconds) / kPauseEverySec) - s.pauses_used);
+    p.wait_sec = std::max<int64_t>(0, s.pause_again_at - now_epoch_s);
+    p.can = s.running && p.left > 0 && p.wait_sec == 0;
+    return p;
+}
+// "Pause (2 left)", "Pause in 8 min" or "No Pauses Left": the button of a running block.
+std::string pause_label(const PauseState& p);
+// Why it cannot be paused now, or empty.
+std::string pause_problem(const ActiveSession& s, int64_t now_epoch_s);
+
+// The time a pause was given. After it the block still waits, but what it blocks is blocked again.
+inline bool session_on_pause(const ActiveSession& s) noexcept {
+    return s.active && !s.running && !s.soft_ended && s.pause_until > 0;
+}
+// Whether the guard judges apps and sites for `s`: Lockdown always, a Focused Work block except in a pause.
 inline bool session_guards(const ActiveSession& s) noexcept {
-    return session_is_locked(s) || (session_is_strict(s) && s.running && s.bucket == LifeBucket::Work);
+    return session_is_locked(s) || (session_is_strict(s) && !session_on_pause(s) && s.bucket == LifeBucket::Work);
 }
 
 // A Focused Hobby or Fun block keeps Mindless Drift out and judges nothing else: its title seldom says what
 // belongs to it.
 inline bool session_guards_drift(const ActiveSession& s) noexcept {
-    return !session_guards(s) && session_is_strict(s) && s.running;
+    return !session_guards(s) && session_is_strict(s) && !session_on_pause(s);
 }
 
 // Quitting for an hour works twice a day.
@@ -153,9 +185,14 @@ public:
     void toggle_step(size_t index);
     void add_step(const std::string& text);
     void refresh_steps(const TaskBlock& t); // the task was edited: ticks stay with their step
-    bool pause() noexcept;                         // false: a Lockdown block does not pause
-    void resume() noexcept;
+    // Stops the clock without using up a pause (the computer slept). False: a Lockdown block does not pause.
+    bool pause() noexcept;
+    // A pause the user asked for, of up to kMaxPauseMinutes. False: pause_state() says no.
+    bool pause_for(int minutes, int64_t now_epoch_s) noexcept;
+    void resume(int64_t now_epoch_s = 0) noexcept;
     void extend_minutes(int minutes) noexcept;
+    // Adjust Block: `secs` are left from now on, and the block runs. Time already spent still counts.
+    void shorten_to(int secs, int64_t now_epoch_s) noexcept;
     // Where to pick the running block up again. A one-off block keeps it as its first step.
     void note_next_step(const std::string& step);
     bool complete_active(int64_t now_epoch_s = 0); // false: a Lockdown block is not completed early
@@ -227,6 +264,7 @@ private:
     std::vector<Occurrence> unfinished_today(const TaskBlock& t, int64_t now_epoch_s) const;
     SessionLog log_active_session(int64_t ended_s, int64_t dur_s, bool completed);
     void end_session() noexcept;
+    void end_pause(int64_t now_epoch_s) noexcept; // the next pause opens after as long again
 
     SqliteStore& store_;
     int reset_hour_ = 4;

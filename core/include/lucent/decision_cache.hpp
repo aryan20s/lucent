@@ -11,6 +11,7 @@
 namespace lucent {
 
 class SqliteStore;
+struct ActiveSession;
 
 class DecisionCache {
 public:
@@ -26,8 +27,11 @@ public:
 
     // Stores a decision in memory (and optionally persists to SQLite). An unclear one is never persisted.
     void put(const GuardEntry& entry, SqliteStore* db = nullptr);
-    // Allows `target` for good. A page is allowed by its address, whatever its title says later.
-    void pin_allow(const std::string& context_cluster, const std::string& target, const std::string& source, float confidence, SqliteStore* db);
+    // Allows `target` for good, or for `once` (GuardEngine::once_scope). A page is allowed by its address,
+    // whatever its title says later.
+    void pin_allow(const std::string& context_cluster, const std::string& target, const std::string& source, float confidence, SqliteStore* db, const std::string& once = "");
+    // Drops what was allowed once, in a block that is over or on a day that is.
+    void expire_once(const ActiveSession& session, const std::string& day_bucket, SqliteStore* db);
     // Unclear verdicts last as long as the block they were made in.
     void forget_uncertain();
     // The task's description changed, so it is judged again. What an appeal allowed stays.
@@ -51,6 +55,7 @@ private:
     std::vector<std::string> insertion_order_;
     uint64_t revision_ = 0;
     bool has_uncertain_ = false;
+    bool has_once_ = false;
     mutable std::atomic<uint64_t> lookups_{0};
     mutable std::atomic<uint64_t> hits_{0};
 };

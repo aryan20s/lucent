@@ -390,6 +390,7 @@ void AppWindow::submit_active_modal() {
         if (comp_limited_) {
             r.daily_limit_sec = std::stoi(PlatformWin::to_utf8(in_limit_mins_)) * 60;
             r.checkin_every_sec = r.daily_limit_sec > 0 ? comp_checkin_min_ * 60 : 0;
+            r.allow_off_duty = comp_off_duty_;
         }
         db_.upsert_category_rule(r);
         in_cat_name_ = L"Work";

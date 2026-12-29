@@ -146,7 +146,8 @@ void AppWindow::now_buttons(std::vector<RowButton>& left, std::vector<RowButton>
     } else {
         if (session_can_cancel(sess)) left.push_back({L"Cancel", "t_cancel", kBtn, [this]() { cancel_block(); }});
         right.push_back({L"Adjust…", "t_stuck", kBtn, [this]() { open_modal(ModalKind::BarrierTriage); }});
-        right.push_back({sess.running ? L"Pause" : L"Resume", "t_pr", kBtn, [this]() { toggle_pause(); }});
+        const PauseState pause = pause_state(sess, now_epoch());
+        right.push_back({sess.running ? to_wide(pause_label(pause)) : std::wstring(L"Resume"), "t_pr", kBtn, [this]() { toggle_pause(); }, !sess.running || pause.can});
         right.push_back({L"Complete Block", "t_done", !opens || finished ? kBtnPrimary : kBtn, [this]() { finish_block(true); }});
     }
     if (opens) {

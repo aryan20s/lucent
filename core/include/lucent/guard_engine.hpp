@@ -111,6 +111,10 @@ public:
     // "App.exe", on Android a package name ("com.whatsapp"), or else a window title.
     static GuardTarget target_from_query(const std::string& raw, bool android = false);
 
+    // What an appeal granted once lasts for: the running block, or without one the day until its reset.
+    static std::string once_scope(const ActiveSession& session, const std::string& day_bucket);
+    // What an approved appeal allows: the page, or the app whatever its window shows.
+    static std::string appeal_target(const GuardTarget& target, const std::string& cache_target);
     // Tier 3 results below this confidence block by default; the user can appeal to Tier 4.
     static constexpr float kTier3UncertainThreshold = 0.70f;
     static constexpr const char* kUncertainCategory = "uncertain";

@@ -22,7 +22,7 @@ import org.json.JSONObject
  * Android does not let a card open. One thing asks at a time.
  */
 object Prompts {
-    private const val AGAIN_MS = 60_000L       // a card left with Home comes back
+    private const val AGAIN_MS = 1_500L        // a card left with Home, or for another app, comes back at once
     private const val PLAN_AGAIN_MS = 300_000L // so does the plan, which is never a trap
 
     var card: JSONObject? = null
@@ -52,6 +52,7 @@ object Prompts {
         if (!LucentCore.dbInitialized) return
         val now = System.currentTimeMillis()
         val showing = card
+        if (!hold && present && canOpen(ctx) && !(MainActivity.inFront && LucentDialog.open > 0)) Reminders.comeBack(ctx)
         // A dialog of Lucent is answered first
         val busy = hold || planVisible || Reminders.asking() || (MainActivity.inFront && LucentDialog.open > 0)
         val r = JSONObject(LucentCore.nOffer(JSONObject().put("present", present).put("away", away).put("place", place)

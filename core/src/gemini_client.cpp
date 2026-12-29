@@ -262,6 +262,7 @@ std::string GeminiClient::build_helium_appeal_request(
     const std::string& step,
     const std::string& user_rebuttal,
     float prior_confidence,
+    bool ask_always,
     const std::string& base64_screenshot_png) {
     char conf_buf[16]{};
     std::snprintf(conf_buf, sizeof(conf_buf), "%.2f", prior_confidence);
@@ -274,7 +275,12 @@ std::string GeminiClient::build_helium_appeal_request(
         << (description.empty() ? "" : ". Task description: ") << json_escape(description)
         << (step.empty() ? "" : ". Current step: ") << json_escape(step) << ". "
         << "User rebuttal: " << json_escape(user_rebuttal)
-        << " Reply concisely with VERDICT: PASS or VERDICT: FAIL followed by a 1-sentence reason.\"}";
+        << (task_title == "general" ? " No focus block is running: a daily limit the user set blocks it, and ONCE lasts until the limit starts over tomorrow, ALWAYS for good."
+                                    : " ONCE lasts until this block ends. ALWAYS lasts for this task whenever it runs again.")
+        << (ask_always ? " The user asks for ALWAYS. Grant it only if the task needs this again and again. If it is needed now but not as a rule, such as a chat app for one voice call, grant ONCE."
+                         " Reply concisely with VERDICT: ALWAYS, VERDICT: ONCE or VERDICT: FAIL followed by a 1-sentence reason, addressed to the user.\"}"
+                       : " The user asks for ONCE."
+                         " Reply concisely with VERDICT: ONCE or VERDICT: FAIL followed by a 1-sentence reason, addressed to the user.\"}");
     if (!base64_screenshot_png.empty()) {
         oss << ",{\"inline_data\":{\"mime_type\":\"image/png\",\"data\":\"" << base64_screenshot_png << "\"}}";
     }
@@ -432,10 +438,17 @@ VerificationResult GeminiClient::parse_verification_response(const std::string& 
         const std::string text = parse_helium_text(json_body);
         const std::string& eval_str = text.empty() ? json_body : text;
 
+        // The word after "VERDICT:", which may stand in bold
+        std::string word;
+        if (size_t v = eval_str.find("VERDICT:"); v != std::string::npos) {
+            for (v += 8; v < eval_str.size() && !std::isalpha(static_cast<unsigned char>(eval_str[v])); ++v) {}
+            for (; v < eval_str.size() && std::isalpha(static_cast<unsigned char>(eval_str[v])); ++v) word += eval_str[v];
+        }
         bool pass = false;
-        if (eval_str.find("VERDICT: PASS") != std::string::npos) {
+        if (word == "ALWAYS" || word == "ONCE" || word == "PASS") {
             pass = true;
-        } else if (eval_str.find("VERDICT: FAIL") != std::string::npos) {
+            r.always = word == "ALWAYS";
+        } else if (word == "FAIL") {
             pass = false;
         } else {
             pass = (eval_str.find("PASS") != std::string::npos ||

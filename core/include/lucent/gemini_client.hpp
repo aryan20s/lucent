@@ -39,6 +39,7 @@ public:
         const std::string& step,
         const std::string& user_rebuttal,
         float prior_confidence,
+        bool ask_always = false, // the user asks for it to be allowed for good, not once
         const std::string& base64_screenshot_png = "");
 
     static std::string build_helium_exit_request(

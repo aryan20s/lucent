@@ -1242,8 +1242,11 @@ int main() {
                     const bool guarded = lvl != Strictness::L1_Gentle;
                     CHECK((judge(feed, s, svcs, used_under, rules, cache, false).verdict == GuardVerdict::Block) == guarded);
                     s.running = false;
+                    s.pause_until = 1000;
                     const bool still = lvl == Strictness::L3_Lockdown;
                     CHECK((judge(feed, s, svcs, used_under, rules, cache, false).verdict == GuardVerdict::Block) == still);
+                    s.pause_until = 0; // the pause is over and nobody resumed: blocked again
+                    CHECK((judge(feed, s, svcs, used_under, rules, cache, false).verdict == GuardVerdict::Block) == guarded);
                     s.soft_ended = true; // time is up
                     CHECK(judge(feed, s, svcs, used_under, rules, cache, false).verdict == GuardVerdict::Allow);
                 }
@@ -2428,6 +2431,128 @@ int main() {
         s.session().remaining_seconds = 1;
         CHECK(s.tick(1, t0 + 100).soft_block_ended);
         CHECK(s.complete_active(t0 + 100) && !s.session().active); // its time is up
+    }
+
+    // Pausing: 15 minutes at most, one for every 10 minutes of the block, and as long again before the next
+    {
+        SqliteStore sdb;
+        CHECK(sdb.open(":memory:", /*seed_if_empty=*/false));
+        const int64_t t0 = local_epoch_at(local_day_of(static_cast<int64_t>(std::time(nullptr))), 12 * 60);
+        const auto start = [&](SchedulerEngine& s, int minutes, Strictness lvl) {
+            s.stop_active(t0, false);
+            return s.start_ad_hoc("Essay", "", "", LifeBucket::Work, lvl, minutes, PadConfig{}, false, t0);
+        };
+        SchedulerEngine s(sdb);
+        for (const auto& [minutes, pauses] : std::vector<std::pair<int, int>>{{5, 1}, {10, 1}, {19, 1}, {25, 2}, {60, 6}}) {
+            CHECK(start(s, minutes, Strictness::L1_Gentle));
+            CHECK(pause_state(s.session(), t0).left == pauses && pause_state(s.session(), t0).can);
+        }
+        CHECK(start(s, 30, Strictness::L2_Focused));
+        CHECK(pause_label(pause_state(s.session(), t0)) == "Pause (3 left)" && session_guards(s.session()));
+        CHECK(s.pause_for(30, t0) && s.session().pause_until == t0 + 900); // capped
+        CHECK(!s.pause_for(5, t0 + 5) && !session_guards(s.session()));
+        s.tick(1, t0 + 899);
+        CHECK(!session_guards(s.session()));
+        s.tick(1, t0 + 900); // its time is over: blocked again, and the clock still stands
+        CHECK(session_guards(s.session()) && !s.session().running && s.session().remaining_seconds == 1800);
+        s.resume(t0 + 1200); // 20 minutes in all
+        CHECK(s.session().running && s.session().pause_again_at == t0 + 2400);
+        CHECK(!s.pause_for(5, t0 + 2399) && pause_label(pause_state(s.session(), t0 + 1921)) == "Pause in 8 min");
+        CHECK(pause_problem(s.session(), t0 + 1921) == "You can pause again in 8 min.");
+        CHECK(s.pause_for(5, t0 + 2400));
+        // It goes on after a restart, pauses used and all
+        s.save_session(t0 + 2410, true);
+        SchedulerEngine again(sdb);
+        CHECK(again.restore_session(t0 + 2420) && again.session().pauses_used == 2 && again.session().pause_until == t0 + 2700);
+        again.shorten_to(600, t0 + 2460); // shortening resumes, and is no way round the wait
+        CHECK(again.session().running && again.session().remaining_seconds == 600 && again.session().pause_again_at == t0 + 2520);
+        CHECK(pause_label(pause_state(again.session(), t0 + 2520)) == "No Pauses Left");
+        // Sleep stops the clock without using a pause; nothing is open meanwhile
+        CHECK(start(s, 30, Strictness::L2_Focused) && s.handle_power_resume(60, t0 + 60).paused_short_sleep);
+        CHECK(s.session().pauses_used == 0 && session_guards(s.session()));
+        s.resume(t0 + 70);
+        CHECK(pause_state(s.session(), t0 + 70).can);
+        CHECK(start(s, 30, Strictness::L3_Lockdown) && !s.pause_for(5, t0) && !pause_state(s.session(), t0).can);
+    }
+
+    // An appeal is approved for good, or once: until the block ends, or without one until the daily reset
+    {
+        const auto said = [](const std::string& text) {
+            return GeminiClient::parse_verification_response(R"({"candidates":[{"content":{"parts":[{"text":")" + text + R"("}]}}]})", true);
+        };
+        CHECK(said("VERDICT: ALWAYS The docs are needed every time.").always && said("VERDICT: ALWAYS x").passed);
+        CHECK(said("**VERDICT: ONCE** One call.").passed && !said("**VERDICT: ONCE** One call.").always);
+        CHECK(said("VERDICT: ONCE One call.").reasoning == "One call.");
+        CHECK(said("VERDICT: PASS Fine.").passed && !said("VERDICT: PASS Fine.").always && !said("VERDICT: FAIL No.").passed);
+        const std::string once = GeminiClient::build_helium_appeal_request("Essay", "", "", "A call", 0.5f, false);
+        const std::string always = GeminiClient::build_helium_appeal_request("Essay", "", "", "A call", 0.5f, true);
+        CHECK(once.find("VERDICT: ALWAYS") == std::string::npos && always.find("VERDICT: ALWAYS") != std::string::npos);
+
+        SqliteStore sdb;
+        CHECK(sdb.open(":memory:", /*seed_if_empty=*/false));
+        ActiveSession s{};
+        s.active = s.running = true;
+        s.title = "Study Physics"; s.strictness = Strictness::L2_Focused; s.started_epoch_s = 1000;
+        const GuardTarget chat{"Discord.exe", "#general", "", ""}, call{"Discord.exe", "Voice call", "", ""}, page{"browser", "A", "a.example", "https://a.example/"};
+        CategoryRule never{};
+        never.id = "svc_d"; never.name = "Discord"; never.rules.exe = "Discord.exe"; never.daily_limit_sec = 0;
+        DecisionCache cache;
+        const auto allowed = [&](const DecisionCache& c, const GuardTarget& t, const ActiveSession& in) {
+            return GuardEngine::evaluate(t, in, {never}, {}, c, false).verdict == GuardVerdict::Allow;
+        };
+        CHECK(!allowed(cache, chat, s));
+        const std::string key = GuardEngine::evaluate(chat, s, {never}, {}, cache, false).cache_target;
+        CHECK(GuardEngine::appeal_target(chat, key) == "Discord.exe" && GuardEngine::appeal_target(page, "https://a.example/ A") == "https://a.example/ A");
+        cache.pin_allow("Study Physics", GuardEngine::appeal_target(chat, key), "helium", 0.94f, &sdb, GuardEngine::once_scope(s, "2026-12-29"));
+        CHECK(allowed(cache, chat, s) && allowed(cache, call, s)); // whatever its window shows
+        CHECK(!allowed(cache, chat, ActiveSession{}));             // and in this block only
+        cache.expire_once(s, "2026-12-29", &sdb);
+        DecisionCache restarted;
+        restarted.load_from_store(sdb);
+        restarted.expire_once(s, "2026-12-29", &sdb);
+        CHECK(allowed(cache, chat, s) && allowed(restarted, chat, s));
+        ActiveSession later = s;
+        later.started_epoch_s = 9000; // the same task again
+        cache.expire_once(later, "2026-12-29", &sdb);
+        restarted.load_from_store(sdb);
+        CHECK(!allowed(cache, chat, later) && restarted.list_entries().empty());
+        // Without a block: until the reset, through a block in between
+        cache.pin_allow("general", "Discord.exe", "helium", 0.94f, &sdb, GuardEngine::once_scope(ActiveSession{}, "2026-12-29"));
+        cache.expire_once(later, "2026-12-29", &sdb);
+        CHECK(allowed(cache, chat, ActiveSession{}));
+        cache.expire_once(ActiveSession{}, "2026-12-30", &sdb);
+        CHECK(!allowed(cache, chat, ActiveSession{}));
+    }
+
+    // Allowed after Park & Close: no limit off duty, and still judged in a block
+    {
+        SqliteStore sdb;
+        CHECK(sdb.open(":memory:", /*seed_if_empty=*/false));
+        CategoryRule disc{}, feeds{};
+        disc.id = "a"; disc.name = "Discord"; disc.rules.exe = "Discord.exe"; disc.daily_limit_sec = 3600; disc.checkin_every_sec = 600; disc.allow_off_duty = true;
+        disc.category = "Fun"; disc.bucket = LifeBucket::Fun;
+        feeds.id = "b"; feeds.name = "Social feeds"; feeds.rules.url = "x\\.com"; feeds.daily_limit_sec = 0;
+        feeds.category = categories::kDrift; feeds.bucket = LifeBucket::Fun;
+        CHECK(sdb.upsert_category_rule(disc) && sdb.upsert_category_rule(feeds));
+        const auto rules = sdb.list_category_rules();
+        CHECK(rules.size() == 2 && categories::off_duty_names(rules) == "Discord");
+        for (const auto& r : rules) CHECK(r.allow_off_duty == (r.id == "a"));
+        const GuardTarget chat{"Discord.exe", "#general", "", ""}, feed{"browser", "Home / X", "x.com", "https://x.com/"};
+        const std::unordered_map<std::string, int64_t> spent{{"a", 3600}};
+        const auto judge_at = [&](const GuardTarget& t, bool off, const ActiveSession& s) {
+            return GuardEngine::evaluate(t, s, categories::in_force(rules, off), spent, DecisionCache{}, false);
+        };
+        CHECK(judge_at(chat, false, {}).verdict == GuardVerdict::Block && judge_at(chat, true, {}).verdict == GuardVerdict::Allow);
+        CHECK(judge_at(feed, false, {}).verdict == GuardVerdict::Block && judge_at(feed, true, {}).verdict == GuardVerdict::Block);
+        CHECK(!GuardEngine::find_matching_service(categories::in_force(rules, true), chat)); // nor is its time counted
+        ActiveSession work{};
+        work.active = work.running = true;
+        work.title = "Essay"; work.strictness = Strictness::L2_Focused;
+        CHECK(judge_at(chat, true, work).needs_ai_check);
+        CategoryRule x = disc, y = disc, z = disc;
+        x.name = "Steam"; y.name = "Reddit"; z.name = "YouTube";
+        CHECK(categories::off_duty_names({disc, x}) == "Discord and Steam" && categories::off_duty_names({disc, x, y}) == "Discord, Steam and Reddit");
+        CHECK(categories::off_duty_names({disc, x, y, z}) == "Discord, Steam and 2 more" && categories::off_duty_names({feeds}).empty());
     }
 
     // A changed description has the task judged again, except what an appeal allowed

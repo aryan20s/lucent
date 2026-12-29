@@ -26,6 +26,7 @@ abstract class Page(val host: MainActivity) {
 
 class TodayPage(host: MainActivity) : Page(host) {
     private var timerView: TextView? = null
+    private var pauseView: TextView? = null
     private var meter: MeterView? = null
     private var shownRunning: Boolean? = null
     private var shownActive: Boolean? = null
@@ -56,6 +57,10 @@ class TodayPage(host: MainActivity) : Page(host) {
         if (!s.active) return
         timerView?.text = mmss(s.remainingSec)
         meter?.set(fraction(s), host.col(R.color.accent_cyan))
+        pauseView?.takeIf { s.running && it.text.toString() != s.pauseLabel }?.let {
+            it.text = s.pauseLabel
+            Ui.setEnabled(it, s.pauseProblem.isEmpty())
+        }
     }
 
     private fun fraction(s: SessionState): Float =
@@ -116,8 +121,11 @@ class TodayPage(host: MainActivity) : Page(host) {
 
             // Lockdown is neither paused nor shortened; Emergency Exit is its one way out
             if (!s.isLocked) card.addView(Ui.buttonRow(ctx, listOf(
-                Ui.button(ctx, if (s.running) "Pause" else "Resume") {
-                    if (s.running) Dialogs.pause(host) else { LucentCore.nTogglePause(); host.changed() }
+                Ui.button(ctx, if (s.running) s.pauseLabel else "Resume") {
+                    if (LucentCore.session().running) Dialogs.pause(host) else { LucentCore.nResume(); host.changed() }
+                }.also {
+                    pauseView = it
+                    Ui.setEnabled(it, !s.running || s.pauseProblem.isEmpty())
                 },
                 Ui.button(ctx, "Adjust…") { Dialogs.adjust(host) }
             )))

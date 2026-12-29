@@ -46,6 +46,12 @@ void categorize_limit(CategoryRule& limit, const std::vector<CategoryRule>& rule
 std::string coverage(const std::vector<CategoryRule>& rules, const GuardTarget& target,
                      const std::unordered_map<std::string, int64_t>& used);
 
+// The rules as they count now: off duty, those allowed after Park & Close have no limit. Their time then is
+// not counted toward it either.
+std::vector<CategoryRule> in_force(std::vector<CategoryRule> rules, bool off_duty);
+// Names what Park & Close allows: "Discord", "Discord and Steam", "Discord, Steam and 2 more". Empty: nothing.
+std::string off_duty_names(const std::vector<CategoryRule>& rules);
+
 struct Uncategorized {
     std::string label; // an exe, a package or a site
     bool is_site = false;

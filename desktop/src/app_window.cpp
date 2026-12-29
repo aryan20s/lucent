@@ -480,9 +480,11 @@ void AppWindow::show_tray_menu() {
     HMENU menu = CreatePopupMenu();
     if (!menu) return;
     AppendMenuW(menu, MF_STRING, kCmdTrayOpen, L"Open Lucent");
-    AppendMenuW(menu, MF_STRING | (session_is_locked(sched_.session()) ? MF_GRAYED : 0), kCmdTrayQuick,
-                sched_.session().active ? (sched_.session().running ? L"Pause Active Block" : L"Resume Active Block")
-                                        : L"Plan Today…");
+    const ActiveSession& s = sched_.session();
+    const PauseState pause = pause_state(s, now_epoch());
+    const std::wstring quick = !s.active ? L"Plan Today…" : !s.running && !session_is_locked(s) ? L"Resume Active Block"
+                             : session_is_locked(s) ? L"Pause Active Block" : to_wide(pause_label(pause));
+    AppendMenuW(menu, MF_STRING | (session_is_locked(s) || (s.active && s.running && !pause.can) ? MF_GRAYED : 0), kCmdTrayQuick, quick.c_str());
     AppendMenuW(menu, MF_STRING | (settings_.sightline_enabled ? MF_CHECKED : 0), kCmdTraySight, L"Show Corner Sightline");
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(menu, MF_STRING, kCmdTrayRestart, new_version_.ready() ? L"Restart to Update" : L"Restart Lucent");
@@ -549,8 +551,7 @@ void AppWindow::toggle_pause() {
         open_pause();
         return;
     }
-    pause_until_s_ = 0;
-    sched_.resume();
+    sched_.resume(now_epoch());
     refresh_sightline();
     request_redraw();
 }
@@ -851,6 +852,7 @@ void AppWindow::open_modal(ModalKind m, bool keep_edit_state) {
             comp_limited_ = false;
             in_limit_mins_ = L"15";
             comp_checkin_min_ = 0;
+        comp_off_duty_ = false;
         } else if (m == ModalKind::ProgressGoals) {
             comp_goal_window_ = settings_.consistency_window_days;
             comp_goal_target_pct_ = settings_.consistency_target_pct;
@@ -1018,6 +1020,7 @@ void AppWindow::open_edit_category_rule(const CategoryRule& r) {
     comp_limited_ = r.has_limit();
     in_limit_mins_ = comp_limited_ ? std::to_wstring(r.daily_limit_sec / 60) : L"15";
     comp_checkin_min_ = std::max(0, r.checkin_every_sec / 60);
+    comp_off_duty_ = r.allow_off_duty;
     open_modal(ModalKind::EditCategoryRule, /*keep_edit_state=*/true);
 }
 
@@ -1193,6 +1196,7 @@ void AppWindow::sample_activity_and_guard(bool from_win_event) {
     const HWND front = GetForegroundWindow();
     const bool on_shield = front && guard_overlay_.is_visible() && front == guard_overlay_.hwnd();
 
+    guard_cache_.expire_once(sched_.session(), day_b, &db_);
     // Offline blocks belong to the running focus block only
     if (!sched_.session().active) {
         offline_blocked_.clear();
@@ -1255,7 +1259,8 @@ void AppWindow::sample_activity_and_guard(bool from_win_event) {
     tgt.domain = snap.domain;
     tgt.url = snap.url;
 
-    const auto matched_svc = snap.is_afk ? std::nullopt : GuardEngine::find_matching_service(category_rules_, tgt);
+    const std::vector<CategoryRule> rules = rules_in_force();
+    const auto matched_svc = snap.is_afk ? std::nullopt : GuardEngine::find_matching_service(rules, tgt);
     const CategoryRule* svc = matched_svc ? &matched_svc->service : nullptr;
     if (!snap.is_afk && !tgt.app_exe.empty() && text::to_lower_ascii(tgt.app_exe) != "lucent.exe") last_target_ = tgt;
     if (!in_tray_ && page_ == NavPage::Stats && stats_mode_ == 2) refresh_last_window();
@@ -1269,7 +1274,7 @@ void AppWindow::sample_activity_and_guard(bool from_win_event) {
     const bool util_open = (utility_unlock_until_epoch_ > now_s);
     const GuardDecision dec = snap.is_afk
         ? GuardDecision{}
-        : GuardEngine::evaluate(tgt, sched_.session(), category_rules_, eff_used, guard_cache_, util_open,
+        : GuardEngine::evaluate(tgt, sched_.session(), rules, eff_used, guard_cache_, util_open,
                                 &offline_blocked_);
 
     const bool exempt_span = dec.source == "task-whitelist";
@@ -1293,7 +1298,7 @@ void AppWindow::sample_activity_and_guard(bool from_win_event) {
     // cannot show is covered here: private windows it may not run in, and rules that name the browser's own .exe.
     const bool in_tabs = snap.ext_browser;
     const bool by_app_rule = in_tabs && (dec.source == "quota" || dec.source == "tier0-drift" || checkin_mark > 0) &&
-                             GuardEngine::decided_by_app_rule(category_rules_, tgt);
+                             GuardEngine::decided_by_app_rule(rules, tgt);
     const bool shown_in_tab = in_tabs && !by_app_rule;
 
     // Trigger optional async Gemini Decision-2 check for ambiguous targets during Focused/Lockdown blocks.
@@ -1420,7 +1425,7 @@ void AppWindow::sync_browser_guard_policy() {
     pol.session = sched_.session();
     pol.used_sec_by_service = service_used_sec_;
     for (auto& [id, used] : pol.used_sec_by_service) used += guard_engine_.open_span_extra_seconds(id, day_b);
-    pol.category_rules = category_rules_;
+    pol.category_rules = rules_in_force();
     // Shared, not copied: the verdicts change far less often than once a second
     if (!browser_cache_ || browser_cache_rev_ != guard_cache_.revision()) {
         auto copy = std::make_shared<DecisionCache>();
@@ -1540,6 +1545,7 @@ void AppWindow::open_guard_appeal_modal(const GuardShieldEvent& ev) {
     appeal_pending_ = false;
     appeal_feedback_.clear();
     appeal_feedback_ok_ = false;
+    appeal_always_ = appeal_done_ = false;
     restore_from_tray();
     open_modal(ModalKind::GuardAppeal);
 }
@@ -1558,6 +1564,7 @@ void AppWindow::AiInbox::close() {
 
 void AppWindow::submit_guard_appeal() {
     if (appeal_pending_) return;
+    if (appeal_done_) return leave_appeal();
     const std::string reason = PlatformWin::to_utf8(in_appeal_reason_);
     if (reason.size() < 4) {
         appeal_feedback_ = L"Add a short reason this is needed for the block.";
@@ -1587,15 +1594,17 @@ void AppWindow::submit_guard_appeal() {
 
     HWND target_hwnd = hwnd_;
 
-    std::thread([inbox = ai_, target_hwnd, ev, ctx, description, step, rebuttal]() {
-        const std::string h_req = GeminiClient::build_helium_appeal_request(ctx, description, step, rebuttal, 0.50f);
+    std::thread([inbox = ai_, target_hwnd, ev, ctx, description, step, rebuttal, always = appeal_always_]() {
+        const std::string h_req = GeminiClient::build_helium_appeal_request(ctx, description, step, rebuttal, 0.50f, always);
         auto h_resp = GeminiWinHttp::post_json(GeminiClient::helium_endpoint(), h_req);
         PendingAppealResult out{};
         out.event = ev;
+        out.asked_always = always;
         if (h_resp.has_value()) {
             out.network_ok = true;
             const auto vr = GeminiClient::parse_verification_response(*h_resp, true);
             out.passed = vr.passed;
+            out.always = always && vr.always; // never more than was asked
             out.reasoning = vr.reasoning;
         }
         inbox->deliver(target_hwnd, [&](AiInbox& in) { in.appeals.push_back(std::move(out)); });
@@ -1662,6 +1671,50 @@ void AppWindow::dispatch_async_helium_exit_reflection(int64_t exit_row_id,
     }).detach();
 }
 
+std::vector<CategoryRule> AppWindow::rules_in_force() const {
+    return categories::in_force(category_rules_, settings_.off_duty);
+}
+
+void AppWindow::approve_appeal(const PendingAppealResult& res) {
+    const GuardShieldEvent& ev = res.event;
+    GuardTarget tgt{};
+    tgt.app_exe = ev.app_exe;
+    tgt.domain = ev.domain;
+    tgt.url = ev.url;
+    tgt.window_title = ev.window_title;
+    // For good, an app joins the task's allowed apps. Otherwise the app is pinned, whatever its window shows; of a
+    // website only this page.
+    const bool listed = res.always && !GuardEngine::is_web_target(tgt) && promote_desktop_app_to_task_whitelist(ev.task_id, ev.app_exe);
+    const std::string once = res.always ? std::string() : GuardEngine::once_scope(sched_.session(), sched_.day_bucket(now_epoch()));
+    guard_cache_.pin_allow(ev.context_cluster, listed ? ev.cache_target : GuardEngine::appeal_target(tgt, ev.cache_target), "helium", 0.94f, &db_, once);
+
+    if (!ev.app_exe.empty() && ev.app_exe != "browser") audio_muter_.unmute_app(ev.app_exe);
+    if (guard_overlay_.is_visible()) guard_overlay_.dismiss();
+    sync_browser_guard_policy();
+
+    const std::wstring until = sched_.session().active ? std::wstring(L"until this block ends") : L"until " + reset_time_label();
+    if (res.asked_always && !res.always && modal_ == ModalKind::GuardAppeal) {
+        appeal_feedback_ = L"Allowed once, " + until + L". " + to_wide(res.reasoning);
+        appeal_feedback_ok_ = true;
+        appeal_done_ = true;
+        request_redraw();
+        return;
+    }
+    leave_appeal();
+    show_toast(listed ? L"Always allowed: " + to_wide(ev.app_exe) + L" was added to the task’s allowed apps"
+               : res.always ? std::wstring(L"Always allowed") : L"Allowed " + until);
+}
+
+void AppWindow::leave_appeal() {
+    const HWND blocked = appeal_event_.blocked_hwnd;
+    appeal_done_ = false;
+    if (modal_ == ModalKind::GuardAppeal) close_modal();
+    if (blocked && IsWindow(blocked)) {
+        ShowWindowAsync(blocked, SW_RESTORE);
+        SetForegroundWindow(blocked);
+    }
+}
+
 void AppWindow::process_completed_gemini_results() {
     std::deque<PendingGeminiResult> batch;
     std::deque<PendingExitReflection> reflections;
@@ -1709,42 +1762,7 @@ void AppWindow::process_completed_gemini_results() {
                 continue;
             }
 
-            // Tier 4 approved!
-            const auto& ev = res.event;
-            GuardTarget tgt{};
-            tgt.app_exe = ev.app_exe;
-            tgt.domain = ev.domain;
-            tgt.url = ev.url;
-            tgt.window_title = ev.window_title;
-
-            const bool is_web = GuardEngine::is_web_target(tgt);
-            bool whitelisted_app = false;
-            if (!is_web && !ev.task_id.empty() && !ev.app_exe.empty()) {
-                whitelisted_app = promote_desktop_app_to_task_whitelist(ev.task_id, ev.app_exe);
-            }
-
-            // Always persist exact target/page in SQLite DecisionCache (for websites, ONLY this exact URL/page/title!)
-            guard_cache_.pin_allow(ev.context_cluster, ev.cache_target, "helium", 0.94f, &db_);
-
-            if (!ev.app_exe.empty() && ev.app_exe != "browser") {
-                audio_muter_.unmute_app(ev.app_exe);
-            }
-            if (guard_overlay_.is_visible()) {
-                guard_overlay_.dismiss();
-            }
-            sync_browser_guard_policy();
-            if (modal_ == ModalKind::GuardAppeal) {
-                close_modal();
-            }
-            if (ev.blocked_hwnd && IsWindow(ev.blocked_hwnd)) {
-                ShowWindowAsync(ev.blocked_hwnd, SW_RESTORE);
-                SetForegroundWindow(ev.blocked_hwnd);
-            }
-            if (whitelisted_app) {
-                show_toast(L"Approved — added " + to_wide(ev.app_exe) + L" to task whitelist");
-            } else {
-                show_toast(L"Appeal approved for this page");
-            }
+            approve_appeal(res);
         }
     }
     if (!reflections.empty()) {

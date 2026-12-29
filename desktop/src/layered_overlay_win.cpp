@@ -201,6 +201,23 @@ void LayeredOverlay::destroy_window() {
     anim_.snap_hidden();
 }
 
+bool LayeredOverlay::behind_normal_window() const noexcept {
+    // Bounded: other programs can reorder windows during the walk
+    HWND above = GetWindow(hwnd_, GW_HWNDPREV);
+    for (int i = 0; above && i < 1024; ++i, above = GetWindow(above, GW_HWNDPREV)) {
+        if (IsWindowVisible(above) && !(GetWindowLongPtrW(above, GWL_EXSTYLE) & WS_EX_TOPMOST)) return true;
+    }
+    return false;
+}
+
+void LayeredOverlay::raise() noexcept {
+    if (!hwnd_) return;
+    constexpr UINT kFlags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE;
+    // A stale topmost style is cleared first, so that setting it again is a real change
+    if (behind_normal_window()) SetWindowPos(hwnd_, HWND_NOTOPMOST, 0, 0, 0, 0, kFlags);
+    SetWindowPos(hwnd_, HWND_TOPMOST, 0, 0, 0, 0, kFlags);
+}
+
 void LayeredOverlay::refresh_dpi() {
     UINT d = hwnd_ ? GetDpiForWindow(hwnd_) : 0;
     if (d < 96) d = GetDpiForSystem();

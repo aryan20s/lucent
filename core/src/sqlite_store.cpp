@@ -519,6 +519,8 @@ bool SqliteStore::init_schema_locked() {
     exec_sql_locked("ALTER TABLE category_rules ADD COLUMN name TEXT NOT NULL DEFAULT '';");
     exec_sql_locked("ALTER TABLE category_rules ADD COLUMN daily_limit_sec INTEGER NOT NULL DEFAULT -1;");
     exec_sql_locked("ALTER TABLE category_rules ADD COLUMN checkin_every_sec INTEGER NOT NULL DEFAULT 0;");
+    exec_sql_locked("ALTER TABLE category_rules ADD COLUMN allow_off_duty INTEGER NOT NULL DEFAULT 0;");
+    exec_sql_locked("ALTER TABLE decision_cache ADD COLUMN once TEXT NOT NULL DEFAULT '';");
     migrate_match_rules_locked();
     merge_limits_into_rules_locked();
     exec_sql_locked("DROP TABLE IF EXISTS service_mappings; DROP TABLE IF EXISTS activity_slices;"); // never used
@@ -1615,7 +1617,7 @@ std::vector<GuardEntry> SqliteStore::list_decision_cache(size_t limit) const {
     if (!db_) return out;
 
     const char* sql =
-        "SELECT context_cluster, target, verdict, confidence, source, category, pinned "
+        "SELECT context_cluster, target, verdict, confidence, source, category, pinned, once "
         "FROM decision_cache ORDER BY pinned DESC, rowid DESC LIMIT ?;";
     sqlite3_stmt* st = nullptr;
     if (sqlite3_prepare_v2(db_, sql, -1, &st, nullptr) != SQLITE_OK) return out;
@@ -1629,6 +1631,7 @@ std::vector<GuardEntry> SqliteStore::list_decision_cache(size_t limit) const {
         g.source = col_text(st, 4);
         g.category = col_text(st, 5);
         g.pinned = sqlite3_column_int(st, 6) != 0;
+        g.once = col_text(st, 7);
         out.push_back(std::move(g));
     }
     sqlite3_finalize(st);
@@ -1641,8 +1644,8 @@ bool SqliteStore::upsert_decision_cache(const GuardEntry& entry) {
     const std::string key = entry.context_cluster + "::" + entry.target;
     const char* sql =
         "INSERT OR REPLACE INTO decision_cache "
-        "(cache_key, context_cluster, target, verdict, confidence, source, category, pinned) "
-        "VALUES (?,?,?,?,?,?,?,?);";
+        "(cache_key, context_cluster, target, verdict, confidence, source, category, pinned, once) "
+        "VALUES (?,?,?,?,?,?,?,?,?);";
     sqlite3_stmt* st = nullptr;
     if (sqlite3_prepare_v2(db_, sql, -1, &st, nullptr) != SQLITE_OK) return false;
     bind_text(st, 1, key);
@@ -1653,6 +1656,7 @@ bool SqliteStore::upsert_decision_cache(const GuardEntry& entry) {
     bind_text(st, 6, entry.source);
     bind_text(st, 7, entry.category);
     sqlite3_bind_int(st, 8, entry.pinned ? 1 : 0);
+    bind_text(st, 9, entry.once);
     const bool ok = sqlite3_step(st) == SQLITE_DONE;
     sqlite3_finalize(st);
     return ok;
@@ -1726,7 +1730,7 @@ std::vector<CategoryRule> SqliteStore::list_category_rules() const {
 std::vector<CategoryRule> SqliteStore::list_category_rules_locked() const {
     std::vector<CategoryRule> out;
     if (!db_) return out;
-    const char* sql = "SELECT id, category, bucket, priority, name, daily_limit_sec, checkin_every_sec, " LUCENT_RULE_COLS " FROM category_rules ORDER BY priority ASC, id ASC;";
+    const char* sql = "SELECT id, category, bucket, priority, name, daily_limit_sec, checkin_every_sec, allow_off_duty, " LUCENT_RULE_COLS " FROM category_rules ORDER BY priority ASC, id ASC;";
     sqlite3_stmt* st = nullptr;
     if (sqlite3_prepare_v2(db_, sql, -1, &st, nullptr) != SQLITE_OK) return out;
     while (sqlite3_step(st) == SQLITE_ROW) {
@@ -1738,7 +1742,8 @@ std::vector<CategoryRule> SqliteStore::list_category_rules_locked() const {
         r.name = col_text(st, 4);
         r.daily_limit_sec = std::max(-1, sqlite3_column_int(st, 5));
         r.checkin_every_sec = std::max(0, sqlite3_column_int(st, 6));
-        r.rules = rules_from_cols(st, 7);
+        r.allow_off_duty = sqlite3_column_int(st, 7) != 0;
+        r.rules = rules_from_cols(st, 8);
         if (r.name.empty()) r.name = categories::default_name(r.rules); // saved before rules had names
         out.push_back(std::move(r));
     }
@@ -1755,11 +1760,12 @@ bool SqliteStore::upsert_category_rule_locked(const CategoryRule& rule) {
     if (!db_ || !rule_match::has_rules(rule.rules)) return false;
     const std::string id = rule.id.empty() ? generate_id("cr") : rule.id;
     const char* sql =
-        "INSERT INTO category_rules (id, category, bucket, priority, name, daily_limit_sec, checkin_every_sec, " LUCENT_RULE_COLS ") "
+        "INSERT INTO category_rules (id, category, bucket, priority, name, daily_limit_sec, checkin_every_sec, allow_off_duty, " LUCENT_RULE_COLS ") "
         "VALUES (?1,?2,?3,COALESCE(?4, (SELECT priority FROM category_rules WHERE id=?1), "
-        "(SELECT MIN(priority) - 1 FROM category_rules), 0),?5,?6,?7," LUCENT_RULE_PARAMS ") "
+        "(SELECT MIN(priority) - 1 FROM category_rules), 0),?5,?6,?7,?8," LUCENT_RULE_PARAMS ") "
         "ON CONFLICT(id) DO UPDATE SET category=excluded.category, bucket=excluded.bucket, priority=excluded.priority, "
         "name=excluded.name, daily_limit_sec=excluded.daily_limit_sec, checkin_every_sec=excluded.checkin_every_sec, "
+        "allow_off_duty=excluded.allow_off_duty, "
         LUCENT_RULE_UPSERT ";";
     sqlite3_stmt* st = nullptr;
     if (sqlite3_prepare_v2(db_, sql, -1, &st, nullptr) != SQLITE_OK) return false;
@@ -1771,7 +1777,8 @@ bool SqliteStore::upsert_category_rule_locked(const CategoryRule& rule) {
     bind_text(st, 5, rule.name.empty() ? categories::default_name(rule.rules) : rule.name);
     sqlite3_bind_int(st, 6, std::max(-1, rule.daily_limit_sec));
     sqlite3_bind_int(st, 7, std::max(0, rule.checkin_every_sec));
-    bind_rules(st, 8, rule.rules);
+    sqlite3_bind_int(st, 8, rule.allow_off_duty && rule.has_limit() ? 1 : 0);
+    bind_rules(st, 9, rule.rules);
     const bool ok = sqlite3_step(st) == SQLITE_DONE;
     sqlite3_finalize(st);
     return ok;

@@ -300,6 +300,15 @@ std::string GuardEngine::build_cache_target(const GuardTarget& target) {
     return target.app_exe;
 }
 
+std::string GuardEngine::once_scope(const ActiveSession& session, const std::string& day_bucket) {
+    return session.active ? "block:" + std::to_string(session.started_epoch_s) : "day:" + day_bucket;
+}
+
+std::string GuardEngine::appeal_target(const GuardTarget& target, const std::string& cache_target) {
+    const std::string& app = !target.package.empty() ? target.package : target.app_exe;
+    return is_web_target(target) || app.empty() ? cache_target : app;
+}
+
 GuardTarget GuardEngine::enrich_target(const GuardTarget& target) {
     GuardTarget enriched = target;
     // Browser windows and extension tabs share one page identity: title without "— Zen Browser" etc.
@@ -363,7 +372,7 @@ GuardDecision GuardEngine::evaluate(const GuardTarget& target,
     const bool guarding = session_guards(session);
     const bool drift_only = session_guards_drift(session);
     // What the whitelist excludes is not blocked by that alone: it is judged below like anything else
-    if (session.active && (session.running || guarding) && rule_match::match_allowed(session.allowed, t)) {
+    if (session.active && (session.running || guarding || drift_only) && rule_match::match_allowed(session.allowed, t)) {
         return decide(kAllow, "task-whitelist", "Allowed by task whitelist");
     }
 
@@ -381,11 +390,13 @@ GuardDecision GuardEngine::evaluate(const GuardTarget& target,
 
     const auto cached = cache.lookup(ctx, out.cache_target);
     // An appeal is approved for the page: its title may change (a counter, a playing song) without undoing it
-    const auto pinned = (cached && cached->pinned) || t.url.empty() ? cached : cache.lookup(ctx, DecisionCache::page_of(out.cache_target));
+    // So may an app's window, which an appeal allows whatever it shows
+    const std::string wider = t.url.empty() ? appeal_target(t, out.cache_target) : DecisionCache::page_of(out.cache_target);
+    const auto pinned = (cached && cached->pinned) || wider == out.cache_target ? cached : cache.lookup(ctx, wider);
     if (pinned && pinned->pinned) {
         const std::string source = pinned->source.empty() ? "cache" : pinned->source;
         return decide(pinned->verdict, source, pinned->verdict == kBlock ? "Blocked (pinned rule)"
-                                             : source == "helium" || source == "hydrogen" /* approved before the model changed */ ? "Allowed on appeal for this page" : "Allowed (pinned for this block)", pinned->confidence);
+                                             : source == "helium" || source == "hydrogen" /* approved before the model changed */ ? (is_web_target(t) ? "Allowed on appeal for this page" : "Allowed on appeal") : "Allowed (pinned for this block)", pinned->confidence);
     }
 
     if (service) {

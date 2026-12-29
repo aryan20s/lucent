@@ -167,6 +167,14 @@ float AppWindow::checklist_card_h(float w) {
     return items.size() < checklist::kMaxSteps ? h + kGapCard + hero_field_h(in) : h;
 }
 
+void AppWindow::draw_check_box(float l, float y, bool on, D2D1_COLOR_F off) {
+    fill_rrect(D2D1::RectF(l, y, l + 18.0f, y + 18.0f), 3.0f, on ? kAccentCyan : off);
+    if (!on) return;
+    brush_->SetColor(kBgBottom);
+    dc_->DrawLine(D2D1::Point2F(l + 5.0f, y + 9.3f), D2D1::Point2F(l + 7.8f, y + 12.0f), brush_.Get(), 2.0f);
+    dc_->DrawLine(D2D1::Point2F(l + 7.6f, y + 12.0f), D2D1::Point2F(l + 13.0f, y + 6.4f), brush_.Get(), 2.0f);
+}
+
 void AppWindow::draw_checklist_card(D2D1_RECT_F c) {
     const std::vector<ChecklistItem>& items = sched_.session().checklist;
     const float pad = card_pad(c.right - c.left), l = c.left + pad, r = c.right - pad;
@@ -187,13 +195,7 @@ void AppWindow::draw_checklist_card(D2D1_RECT_F c) {
         if (is_next) fill_rrect(row, kCtlRadius, kRowOn);
         if (hv > 0.01f) fill_rrect(row, kCtlRadius, rgba(255, 255, 255, 0.04f * hv));
         const float text_y = y + (kCheckRow - kCap14) * 0.5f, by = y + (kCheckRow - 18.0f) * 0.5f; // the box is level with the first line
-        const D2D1_RECT_F box = D2D1::RectF(l, by, l + 18.0f, by + 18.0f);
-        fill_rrect(box, 3.0f, on ? kAccentCyan : is_next ? rgba(92, 212, 255, 0.50f) : rgba(255, 255, 255, 0.26f));
-        if (on) {
-            brush_->SetColor(kBgBottom);
-            dc_->DrawLine(D2D1::Point2F(box.left + 5.0f, by + 9.3f), D2D1::Point2F(box.left + 7.8f, by + 12.0f), brush_.Get(), 2.0f);
-            dc_->DrawLine(D2D1::Point2F(box.left + 7.6f, by + 12.0f), D2D1::Point2F(box.left + 13.0f, by + 6.4f), brush_.Get(), 2.0f);
-        }
+        draw_check_box(l, by, on, is_next ? rgba(92, 212, 255, 0.50f) : rgba(255, 255, 255, 0.26f));
         Microsoft::WRL::ComPtr<IDWriteTextLayout> struck;
         const float tx = l + 30.0f;
         if (on && SUCCEEDED(dwrite_->CreateTextLayout(t.data(), static_cast<UINT32>(t.size()), fmt_wrap_body_.Get(), r - tx, 4000.0f, struck.GetAddressOf()))) {

@@ -157,7 +157,9 @@ class CategoriesTab(private val host: MainActivity, content: LinearLayout) {
         val foot = Ui.hbox(host).apply { setPadding(0, host.px(6), 0, 0) }
         foot.addView(Ui.text(host, if (seconds >= 60) Ui.hm(seconds) + " in 7 days" else "Not used in 7 days", TextType.Small, R.color.text_secondary)
             .apply { fontFeatureSettings = "tnum" }, Ui.lp(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
-        if (r.hasLimit) {
+        if (r.hasLimit && r.allowOffDuty && LucentCore.settings.offDuty) {
+            foot.addView(Ui.text(host, "Off until " + LucentCore.settings.resetTime, TextType.SmallBold, R.color.accent_cyan))
+        } else if (r.hasLimit) {
             val always = r.limitSec == 0
             val over = item.usedSec >= r.limitSec
             val color = if (over) R.color.accent_pink else R.color.accent_mint

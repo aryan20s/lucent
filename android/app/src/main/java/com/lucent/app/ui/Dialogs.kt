@@ -7,6 +7,7 @@ import android.view.LayoutInflater
 import android.view.View
 import android.view.ViewGroup
 import android.widget.LinearLayout
+import android.widget.CheckBox
 import android.widget.TextView
 import com.lucent.app.AgendaItem
 import com.lucent.app.CategoryRuleItem
@@ -86,17 +87,20 @@ object Dialogs {
     /** Pause Block: how long, and the next step, kept until the block ends. */
     fun pause(host: MainActivity) {
         val s = LucentCore.session()
-        if (s.isLocked) {
-            host.toast("A Lockdown block cannot be paused.")
+        if (s.pauseProblem.isNotEmpty()) {
+            host.toast(s.pauseProblem)
             return
         }
         val dlg = LucentDialog(host, "Pause Block")
         val note = LabeledField(host, "Next step, to pick this up again", "Solve problem 4", s.tinyAction.takeIf { it != "Start for 5 minutes" } ?: "")
         dlg.add(note.view)
         var minutes = 10
-        val choices = intArrayOf(5, 10, 15, 30)
-        dlg.add(label(host, "Remind after"))
-        dlg.add(gap(Segmented(host, choices.map { "$it min" }, 1) { minutes = choices[it] }, host))
+        val choices = intArrayOf(5, 10, 15)
+        dlg.add(label(host, "For"))
+        dlg.add(gap(Segmented(host, choices.map { "$it min" }, 1) { minutes = choices[it] }, host, 6))
+        val more = s.pausesLeft - 1
+        dlg.add(gap(Ui.text(host, if (more <= 0) "The last pause of this block."
+            else Ui.count(more, "more pause", "more pauses") + " after this one, once you have worked for as long as you paused.", TextType.Small, R.color.text_muted), host))
         dlg.action("Pause", Btn.Primary) {
             if (note.value.isEmpty()) {
                 note.error("Write where to pick this up again.")
@@ -148,7 +152,9 @@ object Dialogs {
         }
         choice("Shrink to 10-Minute Step", Btn.Primary) { LucentCore.nShrink(600) }
         choice("Switch to 20-Minute Sprint", Btn.Neutral) { LucentCore.nShrink(1200) }
-        dlg.add(gap(Ui.button(host, "Pause Block…", Btn.Neutral, ButtonSize.Regular) { dlg.dismiss(); pause(host) }, host, 8))
+        val s = LucentCore.session()
+        dlg.add(gap(Ui.button(host, "Pause Block…", Btn.Neutral, ButtonSize.Regular, s.running && s.pauseProblem.isEmpty()) { dlg.dismiss(); pause(host) }, host, 8))
+        if (s.running && s.pauseProblem.isNotEmpty()) dlg.add(gap(Ui.text(host, s.pauseProblem, TextType.Small, R.color.text_muted), host, 8))
         dlg.cancel()
         dlg.show()
     }
@@ -163,8 +169,11 @@ object Dialogs {
         else if (costs) "No work yet today, so this takes 1 of " + Ui.count(left, "day off.", "days off.")
         else if (n == 0) "Nothing to move. Repeating blocks still remind this evening."
         else Ui.count(n, "unfinished work block", "unfinished work blocks") + " will move to tomorrow."
+        val allows = off.optString("park_allows")
+        val opens = if (allows.isEmpty() || (costs && left == 0)) ""
+            else "\n\n$allows ${if (" and " in allows) "are" else "is"} allowed until ${LucentCore.settings.resetTime}."
         dlg.add(TextView(host).apply {
-            text = msg
+            text = msg + opens
             textSize = 14f
             setTextColor(host.col(R.color.text_secondary))
             background = Ui.wellBg(host)
@@ -300,20 +309,28 @@ object Dialogs {
         val dlg = LucentDialog(host, "Appeal")
         val isWeb = ev.optString("url").isNotEmpty() || ev.optString("domain").isNotEmpty()
         val label = ev.optString("label").ifEmpty { ev.optString("domain").ifEmpty { ev.optString("app") } }
-        val scope = when {
-            isWeb -> "Approving allows only this exact page for the task (new pages re-check)."
-            ev.optString("task_id").isNotEmpty() -> "Approving adds $label to this task’s whitelist."
-            else -> "Approving allows this app for the current focus session."
-        }
+        val block = LucentCore.session().active
+        val what = if (isWeb) "Only this page" else label
+        var always = false
+        fun scope() = if (!always) what + (if (block) ", until this block ends." else ", until ${LucentCore.settings.resetTime}.")
+            else what + (if (block) ", whenever this task runs." else ", every day.") + " It may be allowed only once."
         val info = Ui.vbox(host).apply {
             background = Ui.wellBg(host)
             setPadding(host.px(12), host.px(10), host.px(12), host.px(10))
             addView(Ui.text(host, label, TextType.BodyBold))
-            addView(Ui.text(host, scope, TextType.Small, R.color.text_muted).apply { setPadding(0, host.px(2), 0, 0) })
         }
         dlg.add(gap(info, host))
-        val reason = LabeledField(host, "Why is this needed for the current block?", "e.g. Watching MIT 8.01 lecture for Problem 2")
+        val reason = LabeledField(host, if (block) "Why is this needed for the current block?" else "Why is this needed?", "e.g. Watching MIT 8.01 lecture for Problem 2")
         dlg.add(reason.view)
+        val note = Ui.text(host, scope(), TextType.Small, R.color.text_muted)
+        var pending = false
+        var done = false
+        dlg.add(label(host, "Ask for"))
+        dlg.add(gap(Segmented(host, listOf("Allow Once", "Allow Always"), 0) {
+            always = it == 1
+            note.text = scope()
+        }, host, 6))
+        dlg.add(gap(note, host))
         val feedback = Ui.inlineMessage(host, "").apply { visibility = View.GONE }
         dlg.add(feedback)
         fun say(msg: String, ok: Boolean) {
@@ -321,10 +338,13 @@ object Dialogs {
             feedback.background = Ui.round(host, if (ok) 0x245CD4FF else 0x24FF9CB0, if (ok) 0x665CD4FF else 0x66FF9CB0)
             feedback.visibility = View.VISIBLE
         }
-        var pending = false
         lateinit var submit: TextView
         submit = dlg.action("Submit Appeal", Btn.Primary) {
             if (pending) return@action
+            if (done) {
+                dlg.dismiss()
+                return@action
+            }
             val why = reason.value
             if (why.length < 4) {
                 say("Add a short reason this is needed for the block.", false)
@@ -338,20 +358,31 @@ object Dialogs {
             submit.text = "Checking…"
             Ui.setEnabled(submit, false)
             say("Checking the appeal…", true)
-            val req = JSONObject(ev.toString()).put("reason", why)
+            val req = JSONObject(ev.toString()).put("reason", why).put("always", always)
             Ai.post(host, "helium", LucentCore.nAppealRequest(req.toString())) { resp ->
                 pending = false
                 submit.text = "Submit Appeal"
                 Ui.setEnabled(submit, true)
-                val r = JSONObject(LucentCore.nApplyAppeal(ev.toString(), resp ?: ""))
+                val r = JSONObject(LucentCore.nApplyAppeal(req.toString(), resp ?: ""))
                 when {
                     !r.optBoolean("network") ->
                         say("AI review is unreachable. Check the network connection and the key in Settings.", false)
                     !r.optBoolean("approved") -> say(r.optString("reason").ifEmpty { "Appeal declined." }, false)
                     else -> {
-                        dlg.dismiss()
+                        val until = if (r.optBoolean("in_block")) "until this block ends" else "until " + LucentCore.settings.resetTime
                         LucentGuardService.instance?.clearShield()
-                        host.toast(if (r.optBoolean("whitelisted")) "Approved — added $label to task whitelist" else "Appeal approved for this page")
+                        if (r.optBoolean("less")) { // approved, but for less than was asked: said before it closes
+                            say("Allowed once, $until. " + r.optString("reason"), true)
+                            submit.text = "Done"
+                            done = true
+                        } else {
+                            dlg.dismiss()
+                            host.toast(when {
+                                r.optBoolean("whitelisted") -> "Always allowed: $label was added to the task’s allowed apps"
+                                r.optBoolean("always") -> "Always allowed"
+                                else -> "Allowed $until"
+                            })
+                        }
                         host.changed()
                     }
                 }
@@ -555,10 +586,13 @@ object Dialogs {
         mins.edit.contentDescription = "Minutes a day"
         mins.edit.filters = arrayOf(android.text.InputFilter.LengthFilter(3))
         var checkin = (rule?.checkinSec ?: 0) / 60
+        var offDuty = rule?.allowOffDuty == true
         val timed = Ui.vbox(host) // the minutes and check-ins of a limit that is not a plain block
+        val lifted = Ui.vbox(host) // any limit, a plain block too
         fun preset() = if (limited) LIMIT_MINUTES.indexOf(mins.value.toIntOrNull() ?: -2) else 0
         fun showTimed() {
             timed.visibility = if (limited && (mins.value != "0" || mins.edit.hasFocus())) View.VISIBLE else View.GONE
+            lifted.visibility = if (limited) View.VISIBLE else View.GONE
         }
         dlg.add(label(host, "Daily limit"))
         val presets = Segmented(host, listOf("None", "Block", "15 min", "30 min", "60 min"), preset()) {
@@ -568,7 +602,7 @@ object Dialogs {
             mins.error(null)
             showTimed()
             // The minutes and check-ins open below: bring them into view
-            if (timed.visibility == View.VISIBLE) timed.post { timed.requestRectangleOnScreen(android.graphics.Rect(0, 0, timed.width, timed.height)) }
+            if (limited) lifted.post { lifted.requestRectangleOnScreen(android.graphics.Rect(0, 0, lifted.width, lifted.height)) }
         }
         dlg.add(gap(presets, host))
         val minsRow = Ui.hbox(host)
@@ -582,6 +616,18 @@ object Dialogs {
             checkin = CHECKIN_MINUTES[it]
         }, host))
         dlg.add(timed)
+        lifted.addView(CheckBox(host).apply {
+            text = "Allow after Park & Close"
+            textSize = 14f
+            setTextColor(host.col(R.color.text_primary))
+            buttonTintList = android.content.res.ColorStateList(arrayOf(intArrayOf(android.R.attr.state_checked), intArrayOf()),
+                intArrayOf(host.col(R.color.accent_cyan), host.col(R.color.text_muted)))
+            minHeight = host.px(48)
+            isChecked = offDuty
+            setOnCheckedChangeListener { _, on -> offDuty = on }
+        })
+        lifted.addView(gap(Ui.text(host, "Unblocked from then until $reset, or until you go back to work.", TextType.Small, R.color.text_muted), host))
+        dlg.add(lifted)
         watch(mins) { if (limited && preset() != presets.selected) presets.select(preset(), false) }
         showTimed()
 
@@ -617,7 +663,7 @@ object Dialogs {
             }
             val n = LucentCore.nSaveCategoryRule(JSONObject().put("id", rule?.id ?: "").put("rules", editor.rules().toJson())
                 .put("name", ruleName.value).put("bucket", bucket).put("category", name.value)
-                .put("limit_min", limit).put("checkin_min", checkin).toString())
+                .put("limit_min", limit).put("checkin_min", checkin).put("allow_off_duty", offDuty).toString())
             dlg.dismiss()
             host.refresh()
             if (n > 0) host.toast("Recategorized " + Ui.count(n, "activity event", "activity events"))

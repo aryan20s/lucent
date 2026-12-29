@@ -1,5 +1,6 @@
 #include "lucent/decision_cache.hpp"
 #include "lucent/guard_engine.hpp"
+#include "lucent/scheduler.hpp"
 #include "lucent/sqlite_store.hpp"
 #include "lucent/text_util.hpp"
 
@@ -23,6 +24,7 @@ void DecisionCache::clear() {
     insertion_order_.clear();
     ++revision_;
     has_uncertain_ = false;
+    has_once_ = false;
     lookups_.store(0);
     hits_.store(0);
 }
@@ -62,6 +64,7 @@ void DecisionCache::put(const GuardEntry& entry, SqliteStore* db) {
     ++revision_;
     const bool uncertain = entry.category == GuardEngine::kUncertainCategory;
     has_uncertain_ = has_uncertain_ || uncertain;
+    has_once_ = has_once_ || !entry.once.empty();
     if (db && db->is_open() && !uncertain) {
         GuardEntry norm = entry;
         norm.context_cluster = to_lower_ascii(entry.context_cluster);
@@ -74,14 +77,27 @@ std::string DecisionCache::page_of(const std::string& target) {
     return target.find("://") == std::string::npos ? target : target.substr(0, target.find(' '));
 }
 
-void DecisionCache::pin_allow(const std::string& context_cluster, const std::string& target, const std::string& source, float confidence, SqliteStore* db) {
+void DecisionCache::pin_allow(const std::string& context_cluster, const std::string& target, const std::string& source, float confidence, SqliteStore* db, const std::string& once) {
     if (target.empty()) return;
-    GuardEntry pin{context_cluster.empty() ? "general" : context_cluster, target, GuardVerdict::Allow, confidence, source, "on_task_override", true};
+    GuardEntry pin{context_cluster.empty() ? "general" : context_cluster, target, GuardVerdict::Allow, confidence, source, "on_task_override", true, once};
     put(pin, db);
     if (const std::string page = page_of(target); page != target) {
         pin.target = page;
         put(pin, db);
     }
+}
+
+void DecisionCache::expire_once(const ActiveSession& session, const std::string& day_bucket, SqliteStore* db) {
+    if (!has_once_) return;
+    const std::string block = GuardEngine::once_scope(session, day_bucket), day = GuardEngine::once_scope(ActiveSession{}, day_bucket);
+    has_once_ = false;
+    std::vector<GuardEntry> over;
+    for (const auto& [key, e] : entries_) {
+        if (e.once.empty()) continue;
+        if (e.once == block || e.once == day) has_once_ = true;
+        else over.push_back(e);
+    }
+    for (const auto& e : over) remove(e.context_cluster, e.target, db);
 }
 
 void DecisionCache::forget_uncertain() {

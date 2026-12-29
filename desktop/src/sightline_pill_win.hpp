@@ -34,7 +34,6 @@ private:
     void repaint() override { render_layered(); }
     void remeasure_layout();
     void position_corner();
-    bool behind_normal_window() const noexcept;
     void step_animation();
     void render_layered();
     void draw_pill(ID2D1RenderTarget* rt);
