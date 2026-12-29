@@ -31,19 +31,19 @@ bool AppWindow::create_d2d_resources() {
         return true;
     };
 
-    if (!make_fmt(fmt_h1_, kPrimaryFont, DWRITE_FONT_WEIGHT_SEMI_BOLD, 21.0f)) return false;
-    if (!make_fmt(fmt_h2_, kPrimaryFont, DWRITE_FONT_WEIGHT_SEMI_BOLD, 14.5f)) return false;
-    if (!make_fmt(fmt_body_, kPrimaryFont, DWRITE_FONT_WEIGHT_NORMAL, 13.5f)) return false;
-    if (!make_fmt(fmt_body_bold_, kPrimaryFont, DWRITE_FONT_WEIGHT_SEMI_BOLD, 13.5f)) return false;
-    if (!make_fmt(fmt_small_, kPrimaryFont, DWRITE_FONT_WEIGHT_NORMAL, 12.0f)) return false;
-    if (!make_fmt(fmt_small_center_, kPrimaryFont, DWRITE_FONT_WEIGHT_SEMI_BOLD, 12.0f, DWRITE_TEXT_ALIGNMENT_CENTER)) return false;
-    if (!make_fmt(fmt_small_right_, kPrimaryFont, DWRITE_FONT_WEIGHT_NORMAL, 12.0f, DWRITE_TEXT_ALIGNMENT_TRAILING)) return false;
-    if (!make_fmt(fmt_mono_, kPrimaryFont, DWRITE_FONT_WEIGHT_SEMI_BOLD, 12.0f)) return false;
-    if (!make_fmt(fmt_mono_big_, kPrimaryFont, DWRITE_FONT_WEIGHT_SEMI_BOLD, 32.0f, DWRITE_TEXT_ALIGNMENT_TRAILING)) return false;
-    if (!make_fmt(fmt_mono_right_, kPrimaryFont, DWRITE_FONT_WEIGHT_NORMAL, 12.0f, DWRITE_TEXT_ALIGNMENT_TRAILING)) return false;
-    if (!make_fmt(fmt_h2_center_, kPrimaryFont, DWRITE_FONT_WEIGHT_SEMI_BOLD, 14.5f, DWRITE_TEXT_ALIGNMENT_CENTER)) return false;
-    if (!make_fmt(fmt_small_mid_, kPrimaryFont, DWRITE_FONT_WEIGHT_NORMAL, 12.0f, DWRITE_TEXT_ALIGNMENT_CENTER)) return false;
-    // Wrapping text for the block details and longer hints: top-aligned, measured with a text layout
+    // Four sizes: 28 page, 24 block or dialog title and big numbers, 18 card title, 15 rows, 13 details and buttons
+    constexpr auto kRegular = DWRITE_FONT_WEIGHT_NORMAL, kSemi = DWRITE_FONT_WEIGHT_SEMI_BOLD;
+    constexpr auto kCenter = DWRITE_TEXT_ALIGNMENT_CENTER, kRight = DWRITE_TEXT_ALIGNMENT_TRAILING;
+    if (!make_fmt(fmt_timer_, kPrimaryFont, kSemi, 54.0f) || !make_fmt(fmt_page_, kPrimaryFont, kSemi, 28.0f) ||
+        !make_fmt(fmt_h1_, kPrimaryFont, kSemi, 24.0f) || !make_fmt(fmt_h2_, kPrimaryFont, kSemi, 18.0f) ||
+        !make_fmt(fmt_h2_center_, kPrimaryFont, kSemi, 18.0f, kCenter) ||
+        !make_fmt(fmt_body_, kPrimaryFont, kRegular, 15.0f) || !make_fmt(fmt_body_bold_, kPrimaryFont, kSemi, 15.0f) ||
+        !make_fmt(fmt_body_right_, kPrimaryFont, kRegular, 15.0f, kRight) || !make_fmt(fmt_body_mid_, kPrimaryFont, kRegular, 15.0f, kCenter) ||
+        !make_fmt(fmt_body_bold_mid_, kPrimaryFont, kSemi, 15.0f, kCenter) ||
+        !make_fmt(fmt_small_, kPrimaryFont, kRegular, 13.0f) || !make_fmt(fmt_label_, kPrimaryFont, kSemi, 13.0f) ||
+        !make_fmt(fmt_small_center_, kPrimaryFont, kSemi, 13.0f, kCenter) || !make_fmt(fmt_small_mid_, kPrimaryFont, kRegular, 13.0f, kCenter) ||
+        !make_fmt(fmt_small_right_, kPrimaryFont, kRegular, 13.0f, kRight)) return false;
+    // Wrapping text: top-aligned, measured with a text layout
     auto make_wrap = [&](ComPtr<IDWriteTextFormat>& out, DWRITE_FONT_WEIGHT w, float sz) -> bool {
         if (FAILED(dwrite_->CreateTextFormat(kPrimaryFont, nullptr, w, DWRITE_FONT_STYLE_NORMAL,
                                              DWRITE_FONT_STRETCH_NORMAL, sz, L"en-US", out.GetAddressOf()))) return false;
@@ -51,51 +51,9 @@ bool AppWindow::create_d2d_resources() {
         out->SetWordWrapping(DWRITE_WORD_WRAPPING_EMERGENCY_BREAK);
         return true;
     };
-    if (!make_wrap(fmt_wrap_small_, DWRITE_FONT_WEIGHT_NORMAL, 12.0f)) return false;
-    if (!make_wrap(fmt_wrap_body_, DWRITE_FONT_WEIGHT_NORMAL, 13.5f)) return false;
-    if (!make_wrap(fmt_wrap_body_bold_, DWRITE_FONT_WEIGHT_SEMI_BOLD, 13.5f)) return false;
-    if (!make_wrap(fmt_wrap_h2_, DWRITE_FONT_WEIGHT_SEMI_BOLD, 14.5f)) return false;
-    return true;
+    return make_wrap(fmt_wrap_small_, kRegular, 13.0f) && make_wrap(fmt_wrap_body_, kRegular, 15.0f) &&
+           make_wrap(fmt_wrap_h2_, kSemi, 18.0f) && make_wrap(fmt_wrap_h1_, kSemi, 24.0f);
 }
-
-bool AppWindow::create_cached_brushes() {
-    if (!dc_) return false;
-    if (FAILED(dc_->CreateSolidColorBrush(kTextPrimary, brush_.GetAddressOf()))) return false;
-
-    auto make_vgrad = [&](ComPtr<ID2D1LinearGradientBrush>& out, D2D1_COLOR_F top, D2D1_COLOR_F bot) -> bool {
-        D2D1_GRADIENT_STOP stops[2] = {{0.0f, top}, {1.0f, bot}};
-        ComPtr<ID2D1GradientStopCollection> coll;
-        if (FAILED(dc_->CreateGradientStopCollection(stops, 2, coll.GetAddressOf()))) return false;
-        return SUCCEEDED(dc_->CreateLinearGradientBrush(
-            D2D1::LinearGradientBrushProperties(D2D1::Point2F(0, 0), D2D1::Point2F(0, 100)),
-            coll.Get(), out.GetAddressOf()));
-    };
-
-    // Smooth top-lit glass rim (bright top edge fading seamlessly around top rounded corners into kCardBorder)
-    {
-        D2D1_GRADIENT_STOP stops[3] = {
-            {0.00f, kCardHighlight},
-            {0.52f, kCardMidRim},
-            {1.00f, kCardBorder}
-        };
-        ComPtr<ID2D1GradientStopCollection> coll;
-        if (FAILED(dc_->CreateGradientStopCollection(stops, 3, coll.GetAddressOf())) ||
-            FAILED(dc_->CreateLinearGradientBrush(
-                D2D1::LinearGradientBrushProperties(D2D1::Point2F(0, 0), D2D1::Point2F(0, 16)),
-                coll.Get(), grad_card_rim_.GetAddressOf()))) {
-            return false;
-        }
-    }
-
-    return make_vgrad(grad_card_, kCardTop, kCardBottom) &&
-           make_vgrad(grad_jewel_, kJewelTop, kJewelBottom) &&
-           make_vgrad(grad_emerald_, kEmeraldTop, kEmeraldBottom) &&
-           make_vgrad(grad_crimson_, kCrimsonTop, kCrimsonBottom) &&
-           make_vgrad(grad_glass_, kGlassBtnTop, kGlassBtnBottom) &&
-           make_vgrad(grad_nav_, kNavActiveTop, kNavActiveBot) &&
-           make_vgrad(grad_modal_, rgba(22, 44, 78, 0.98f), rgba(9, 18, 36, 0.99f));
-}
-
 bool AppWindow::ensure_gpu_resources() {
     if (dc_ && swapchain_ && target_bmp_) return true;
     if (!hwnd_ || in_tray_) return false;
@@ -163,7 +121,7 @@ bool AppWindow::ensure_gpu_resources() {
         }
         factory2->MakeWindowAssociation(hwnd_, DXGI_MWA_NO_ALT_ENTER);
 
-        if (!create_cached_brushes()) return false;
+        if (FAILED(dc_->CreateSolidColorBrush(kTextPrimary, brush_.GetAddressOf()))) return false;
     }
 
     if (!target_bmp_) {
@@ -218,14 +176,6 @@ void AppWindow::discard_gpu_resources() {
     move_heat_dirty_ = true;
     click_heat_dirty_ = true;
     target_bmp_.Reset();
-    grad_card_.Reset();
-    grad_card_rim_.Reset();
-    grad_jewel_.Reset();
-    grad_emerald_.Reset();
-    grad_crimson_.Reset();
-    grad_glass_.Reset();
-    grad_nav_.Reset();
-    grad_modal_.Reset();
     brush_.Reset();
     swapchain_.Reset();
     dc_.Reset();
@@ -287,22 +237,9 @@ void AppWindow::rebuild_backdrop_bitmap(float w_dip, float h_dip) {
             dc_->FillEllipse(D2D1::Ellipse(D2D1::Point2F(cx, cy), rx, ry), rad.Get());
         }
     };
-    bake_bloom(w_dip * 0.24f, h_dip * 0.14f, 340.0f, 220.0f, settings_.off_duty ? rgba(44, 198, 166, 0.20f) : rgba(46, 134, 232, 0.19f));
-    bake_bloom(w_dip * 0.86f, h_dip * 0.24f, 290.0f, 200.0f, rgba(138, 96, 224, 0.13f));
-    bake_bloom(w_dip * 0.65f, h_dip * 0.88f, 310.0f, 190.0f, rgba(36, 168, 174, 0.12f));
-    // Pre-bake static sidebar backdrop tint, vertical divider, and footer separator into VRAM
-    if (brush_ && !plan_open_) {
-        const float sb_w = (w_dip < 860.0f) ? 148.0f : 182.0f;
-        brush_->SetColor(kSidebarBg);
-        dc_->FillRectangle(D2D1::RectF(0.0f, 0.0f, sb_w, h_dip), brush_.Get());
-        brush_->SetColor(kSidebarBorder);
-        dc_->DrawLine(D2D1::Point2F(sb_w, 0.0f), D2D1::Point2F(sb_w, h_dip), brush_.Get(), 1.0f);
-        const float exit_top = h_dip - 12.0f - kButtonH;
-        const float park_top = exit_top - kMediumSpacing - kButtonH;
-        const float bot = park_top - 12.0f;
-        dc_->DrawLine(D2D1::Point2F(12.0f, bot), D2D1::Point2F(sb_w - 12.0f, bot), brush_.Get(), 1.0f);
-    }
-
+    bake_bloom(w_dip * 0.24f, h_dip * 0.14f, 578.0f, 374.0f, settings_.off_duty ? rgba(44, 198, 166, 0.32f) : rgba(46, 134, 232, 0.32f));
+    bake_bloom(w_dip * 0.86f, h_dip * 0.24f, 493.0f, 340.0f, rgba(138, 96, 224, 0.22f));
+    bake_bloom(w_dip * 0.65f, h_dip * 0.88f, 527.0f, 323.0f, rgba(36, 168, 174, 0.20f));
     dc_->EndDraw();
     dc_->SetTarget(target_bmp_.Get());
     backdrop_w_ = w_dip;

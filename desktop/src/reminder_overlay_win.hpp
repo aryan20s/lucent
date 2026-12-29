@@ -90,7 +90,7 @@ private:
     Microsoft::WRL::ComPtr<IDWriteTextFormat> fmt_h1_;
     Microsoft::WRL::ComPtr<IDWriteTextFormat> fmt_body_;
     Microsoft::WRL::ComPtr<IDWriteTextFormat> fmt_small_center_;
-    Microsoft::WRL::ComPtr<IDWriteTextFormat> fmt_mono_;
+    Microsoft::WRL::ComPtr<IDWriteTextFormat> fmt_small_;
 
     ReminderEvent current_{};
     PromptCard card_{};

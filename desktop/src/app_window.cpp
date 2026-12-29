@@ -68,7 +68,7 @@ AppWindow::AppWindow(bool use_memory_db) : memory_db_(use_memory_db), sched_(db_
     buttons_.reserve(64);
     sliders_.reserve(12);
     fields_.reserve(12);
-    key_rects_.reserve(30);
+    key_rects_.reserve(SqliteStore::PersistedTelemetry::kKeys + 1);
 }
 
 std::wstring AppWindow::database_problem() const {
@@ -786,7 +786,7 @@ void AppWindow::switch_page(NavPage p) {
     mm_.open = false;
     page_ = p;
     page_anim_ = animations_enabled() ? 0.0f : 1.0f;
-    if (!animations_enabled()) nav_pill_y_ = 64.0f + static_cast<int>(page_) * 40.0f;
+    if (!animations_enabled()) nav_pill_y_ = ui::theme::kNavTop + static_cast<int>(page_) * ui::theme::kNavStep;
     scroll_y_ = 0.0f;
     scroll_target_ = 0.0f;
     focused_field_ = TextFieldId::None;
@@ -1113,7 +1113,7 @@ void AppWindow::on_one_second_tick() {
         if (d.total_keys > 0) {
             telemetry_.keystrokes_today += d.total_keys;
             telemetry_.keystrokes_total += d.total_keys;
-            for (size_t i = 0; i < 30; ++i) {
+            for (size_t i = 0; i < telemetry_.key_heat.size(); ++i) {
                 telemetry_.key_heat[i] += d.key_buckets[i];
             }
             telemetry_dirty_ = true;
@@ -1761,7 +1761,7 @@ bool AppWindow::step_animations(float dt) {
     bool active = false;
     const bool anim_on = animations_enabled();
 
-    const float target_nav_y = 64.0f + static_cast<int>(page_) * 40.0f;
+    const float target_nav_y = ui::theme::kNavTop + static_cast<int>(page_) * ui::theme::kNavStep;
     if (!anim_on) {
         nav_pill_y_ = target_nav_y;
         page_anim_ = 1.0f;

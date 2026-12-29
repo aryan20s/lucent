@@ -16,7 +16,9 @@ namespace {
 constexpr UINT_PTR kTimerTopmostId        = 101;
 constexpr UINT_PTR kTimerFsBreakthroughId = 102;
 
-constexpr float kOverlayDipW = 544.0f;
+constexpr float kOverlayDipW = 548.0f;
+constexpr float kPad         = 28.0f;
+constexpr float kUnderTitle  = 20.0f;
 constexpr float kCanvasPad   = 24.0f; // Transparent margin for unclipped spring overshoot + drop
 
 const wchar_t* strictness_badge_text(Strictness s) noexcept {
@@ -29,19 +31,6 @@ const wchar_t* strictness_badge_text(Strictness s) noexcept {
     return L"Focused";
 }
 
-// Vertical two- or three-stop gradient fill / stroke helpers
-ComPtr<ID2D1LinearGradientBrush> vertical_gradient(ID2D1RenderTarget* rt, const D2D1_GRADIENT_STOP* stops, UINT32 n,
-                                                   float y0, float y1) {
-    ComPtr<ID2D1GradientStopCollection> coll;
-    ComPtr<ID2D1LinearGradientBrush> grad;
-    if (SUCCEEDED(rt->CreateGradientStopCollection(stops, n, coll.GetAddressOf()))) {
-        rt->CreateLinearGradientBrush(
-            D2D1::LinearGradientBrushProperties(D2D1::Point2F(0, y0), D2D1::Point2F(0, y1)),
-            coll.Get(), grad.GetAddressOf());
-    }
-    return grad;
-}
-
 } // namespace
 
 ReminderOverlayWindow::~ReminderOverlayWindow() {
@@ -49,13 +38,8 @@ ReminderOverlayWindow::~ReminderOverlayWindow() {
 }
 
 float ReminderOverlayWindow::compute_panel_height_dip() const noexcept {
-    // Title ends at 86; details well (if any) at 96; actions 20 below the content, 38 tall, 20 above the edge
-    const bool has_step = !card_.line.empty();
-    const bool has_link = !card_.line2.empty();
-    const float content_bottom = (has_step && has_link) ? (96.0f + 70.0f)
-                               : (has_step || has_link) ? (96.0f + 40.0f)
-                                                        : 90.0f;
-    return content_bottom + 20.0f + 38.0f + 20.0f;
+    const bool one = !card_.line.empty() || !card_.line2.empty(), two = !card_.line.empty() && !card_.line2.empty();
+    return kPad + kPillH + kGapPart + kCap24 + (one ? kUnderTitle + kCap15 : 0.0f) + (two ? kGapItem + kCap13 : 0.0f) + kGapCard + kButtonH + kPad;
 }
 
 D2D1_RECT_F ReminderOverlayWindow::panel_rect_dip() const noexcept {
@@ -68,11 +52,11 @@ bool ReminderOverlayWindow::create(
     audio_ = audio;
     on_action_ = std::move(on_action);
 
-    fmt_h1_ = make_overlay_text_format(dwrite_, 21.0f, DWRITE_FONT_WEIGHT_SEMI_BOLD);
-    fmt_body_ = make_overlay_text_format(dwrite_, 13.5f, DWRITE_FONT_WEIGHT_NORMAL);
-    fmt_small_center_ = make_overlay_text_format(dwrite_, 12.0f, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_CENTER);
-    fmt_mono_ = make_overlay_text_format(dwrite_, 12.0f, DWRITE_FONT_WEIGHT_SEMI_BOLD);
-    if (!fmt_h1_ || !fmt_body_ || !fmt_small_center_ || !fmt_mono_) return false;
+    fmt_h1_ = make_overlay_text_format(dwrite_, 24.0f, DWRITE_FONT_WEIGHT_SEMI_BOLD);
+    fmt_body_ = make_overlay_text_format(dwrite_, 15.0f, DWRITE_FONT_WEIGHT_NORMAL);
+    fmt_small_ = make_overlay_text_format(dwrite_, 13.0f, DWRITE_FONT_WEIGHT_NORMAL);
+    fmt_small_center_ = make_overlay_text_format(dwrite_, 13.0f, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_CENTER);
+    if (!fmt_h1_ || !fmt_body_ || !fmt_small_ || !fmt_small_center_) return false;
 
     if (!create_window(hInstance, L"LucentUndismissableReminder", L"Reminder",
                        WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, px_w_, px_h_)) {
@@ -141,7 +125,7 @@ void ReminderOverlayWindow::show_reminder(const ReminderEvent& ev, bool fullscre
     card_.meta = PlatformWin::to_wide(ev.trigger_reason);
     card_.title = PlatformWin::to_wide(ev.title);
     if (!ev.tiny_action.empty()) card_.line = L"First 5 min: " + PlatformWin::to_wide(ev.tiny_action);
-    if (!ev.launch_target.empty()) card_.line2 = L"Opens: " + PlatformWin::to_wide(ev.launch_target);
+    if (!ev.launch_target.empty()) card_.line2 = L"Opens " + PlatformWin::to_wide(ev.launch_target);
     card_.buttons = {ev.launch_target.empty() ? L"Start Block" : L"Start & Open", L"Start 5 min", L"Delay 15 min"};
     card_.pad = ev.pad;
     card_.repeat_sec = 8;
@@ -316,27 +300,18 @@ LRESULT ReminderOverlayWindow::handle_message(UINT msg, WPARAM wp, LPARAM lp) {
 
 void ReminderOverlayWindow::draw_btn(D2D1_RECT_F r, const std::wstring& label, bool primary, std::function<void()> on_click) {
     const int idx = buttons_.count();
-    const bool hov = buttons_.hovered(idx);
-    const bool down = buttons_.pressed(idx);
-    const bool foc = buttons_.focused(idx);
-
-    D2D1_COLOR_F top = hov ? rgba(214, 238, 255, 0.22f) : kGlassBtnTop;
-    D2D1_COLOR_F bot = hov ? rgba(130, 184, 242, 0.14f) : kGlassBtnBottom;
-    D2D1_COLOR_F rim = foc ? kFocusRing : (hov ? rgba(210, 238, 255, 0.56f) : kGlassBtnBorder);
-    if (primary) {
-        top = down ? rgba(48, 128, 224, 0.85f) : (hov ? rgba(108, 192, 255, 0.84f) : kJewelTop);
-        bot = kJewelBottom;
-        rim = foc ? kFocusRing : (hov ? rgba(190, 228, 255, 0.72f) : kJewelRim);
+    const D2D1_ROUNDED_RECT shape = D2D1::RoundedRect(r, kCtlRadius, kCtlRadius);
+    brush_->SetColor(primary ? kPrimary : kButton);
+    dc_rt_->FillRoundedRectangle(shape, brush_.Get());
+    if (buttons_.pressed(idx) || buttons_.hovered(idx)) {
+        brush_->SetColor(buttons_.pressed(idx) ? rgba(0, 8, 22, 0.24f) : rgba(255, 255, 255, 0.07f));
+        dc_rt_->FillRoundedRectangle(shape, brush_.Get());
     }
-
-    const D2D1_GRADIENT_STOP stops[2] = {{0.0f, top}, {1.0f, bot}};
-    if (auto grad = vertical_gradient(dc_rt_.Get(), stops, 2, r.top, r.bottom)) {
-        dc_rt_->FillRoundedRectangle(D2D1::RoundedRect(r, kCornerRadius, kCornerRadius), grad.Get());
+    if (buttons_.focused(idx)) {
+        brush_->SetColor(kFocusRing);
+        dc_rt_->DrawRoundedRectangle(inset_rrect(r, kCtlRadius, 1.5f), brush_.Get(), 1.5f);
     }
-    const float sw = foc ? 1.5f : 1.0f;
-    brush_->SetColor(rim);
-    dc_rt_->DrawRoundedRectangle(inset_rrect(r, kCornerRadius, sw), brush_.Get(), sw);
-    brush_->SetColor(kTextPrimary);
+    brush_->SetColor(primary ? kKnob : kTextPrimary);
     dc_rt_->DrawTextW(label.c_str(), static_cast<UINT32>(label.size()), fmt_small_center_.Get(), r, brush_.Get());
     buttons_.add(r, std::move(on_click));
 }
@@ -347,8 +322,6 @@ void ReminderOverlayWindow::render_layered() {
 
 void ReminderOverlayWindow::draw_panel(ID2D1RenderTarget* rt) {
     const D2D1_RECT_F pr = panel_rect_dip();
-    const float rad = 16.0f;
-    const D2D1_ROUNDED_RECT outer = D2D1::RoundedRect(pr, rad, rad);
 
     // Scale Pop + Drop (entrance) / Dissolve Shrink (exit), center origin
     float ty = 0.0f, sc = 1.0f;
@@ -362,96 +335,32 @@ void ReminderOverlayWindow::draw_panel(ID2D1RenderTarget* rt) {
     const D2D1_POINT_2F center = D2D1::Point2F((pr.left + pr.right) * 0.5f, (pr.top + pr.bottom) * 0.5f);
     rt->SetTransform(D2D1::Matrix3x2F::Scale(sc, sc, center) * D2D1::Matrix3x2F::Translation(0.0f, ty));
 
-    // Frosted dark sapphire crystal panel
-    {
-        const D2D1_GRADIENT_STOP stops[2] = {{0.0f, rgba(22, 44, 78, 0.97f)}, {1.0f, rgba(9, 18, 36, 0.98f)}};
-        if (auto bg = vertical_gradient(rt, stops, 2, pr.top, pr.bottom)) rt->FillRoundedRectangle(outer, bg.Get());
-    }
-    // Smooth top-lit glass rim
-    {
-        const D2D1_GRADIENT_STOP stops[3] = {
-            {0.00f, rgba(224, 244, 255, 0.44f)},
-            {0.52f, rgba(196, 230, 255, 0.30f)},
-            {1.00f, rgba(182, 224, 255, 0.24f)}
-        };
-        if (auto rim = vertical_gradient(rt, stops, 3, pr.top, pr.top + 24.0f)) {
-            rt->DrawRoundedRectangle(inset_rrect(pr, rad, 1.25f), rim.Get(), 1.25f);
-        } else {
-            brush_->SetColor(rgba(182, 224, 255, 0.34f));
-            rt->DrawRoundedRectangle(inset_rrect(pr, rad, 1.25f), brush_.Get(), 1.25f);
-        }
-    }
+    brush_->SetColor(kPanel);
+    rt->FillRoundedRectangle(D2D1::RoundedRect(pr, kCardRadius, kCardRadius), brush_.Get());
 
-    const float l = pr.left + 22.0f;
-    const float r = pr.right - 22.0f;
-
-    // Clean header: Strictness badge + plain timing context
-    const std::wstring& badge = card_.badge;
-    const float badge_w = std::max(68.0f, static_cast<float>(badge.size()) * 7.0f + 22.0f);
-    const D2D1_RECT_F badge_rc = D2D1::RectF(l, pr.top + 20.0f, l + badge_w, pr.top + 42.0f);
-    brush_->SetColor(rgba(84, 174, 255, 0.20f));
-    rt->FillRoundedRectangle(D2D1::RoundedRect(badge_rc, 11.0f, 11.0f), brush_.Get());
+    // What kind of card this is and when; the name; its details
+    const float l = pr.left + kPad, r = pr.right - kPad;
+    float y = pr.top + kPad;
+    const D2D1_RECT_F badge = D2D1::RectF(l, y, l + overlay_text_w(dwrite_, fmt_small_center_.Get(), card_.badge) + 20.0f, y + kPillH);
+    brush_->SetColor(D2D1_COLOR_F{kAccentCyan.r, kAccentCyan.g, kAccentCyan.b, 0.17f});
+    rt->FillRoundedRectangle(D2D1::RoundedRect(badge, kCtlRadius, kCtlRadius), brush_.Get());
     brush_->SetColor(kAccentCyan);
-    rt->DrawTextW(badge.c_str(), static_cast<UINT32>(badge.size()), fmt_small_center_.Get(), badge_rc, brush_.Get());
+    rt->DrawTextW(card_.badge.c_str(), static_cast<UINT32>(card_.badge.size()), fmt_small_center_.Get(), badge, brush_.Get());
+    overlay_cap(rt, brush_.Get(), card_.meta, badge.right + kGapTight, y + (kPillH - kCap13) * 0.5f, r, fmt_small_.Get(), kTextSecondary);
+    y += kPillH + kGapPart;
+    y = overlay_cap(rt, brush_.Get(), card_.title, l, y, r, fmt_h1_.Get(), kTextPrimary) + kUnderTitle;
+    const std::wstring& first = card_.line.empty() ? card_.line2 : card_.line;
+    y = overlay_cap(rt, brush_.Get(), first, l, y, r, fmt_body_.Get(), kTextPrimary) + kGapItem;
+    if (!card_.line.empty()) overlay_cap(rt, brush_.Get(), card_.line2, l, y, r, fmt_small_.Get(), kTextSecondary);
 
-    if (!card_.meta.empty()) {
-        const std::wstring& timing = card_.meta;
-        brush_->SetColor(kTextSecondary);
-        rt->DrawTextW(timing.c_str(), static_cast<UINT32>(timing.size()), fmt_mono_.Get(),
-                      D2D1::RectF(badge_rc.right + 10.0f, pr.top + 20.0f, r - 104.0f, pr.top + 42.0f), brush_.Get());
-    }
-
-    draw_btn(D2D1::RectF(r - 96.0f, pr.top + 18.0f, r, pr.top + 44.0f), L"Play Sound", false, [this]() {
-        if (audio_) {
-            audio_->play_async(card_.pad);
-            last_pad_ms_ = GetTickCount64();
-        }
-    });
-
-    // Task Title
-    const std::wstring& title = card_.title;
-    brush_->SetColor(kTextPrimary);
-    rt->DrawTextW(title.c_str(), static_cast<UINT32>(title.size()), fmt_h1_.Get(),
-                  D2D1::RectF(l, pr.top + 54.0f, r, pr.top + 86.0f), brush_.Get());
-
-    // Details well: only render rows that actually have content
-    const bool has_step = !card_.line.empty();
-    const bool has_link = !card_.line2.empty();
-    if (has_step || has_link) {
-        const float well_h = (has_step && has_link) ? 70.0f : 40.0f;
-        const D2D1_RECT_F well = D2D1::RectF(l, pr.top + 96.0f, r, pr.top + 96.0f + well_h);
-        brush_->SetColor(kWellBg);
-        rt->FillRoundedRectangle(D2D1::RoundedRect(well, kCornerRadius, kCornerRadius), brush_.Get());
-        brush_->SetColor(kWellBorder);
-        rt->DrawRoundedRectangle(inset_rrect(well, kCornerRadius, 1.0f), brush_.Get(), 1.0f);
-
-        float wy = well.top + 8.0f;
-        if (has_step) {
-            const std::wstring& step_line = card_.line;
-            brush_->SetColor(kTextSecondary);
-            rt->DrawTextW(step_line.c_str(), static_cast<UINT32>(step_line.size()), fmt_body_.Get(),
-                          D2D1::RectF(well.left + 14.0f, wy, well.right - 14.0f, wy + 24.0f), brush_.Get());
-            wy += 30.0f; // 8 above, 6 between, 8 below
-        }
-        if (has_link) {
-            const std::wstring& target_line = card_.line2;
-            brush_->SetColor(kAccentCyan);
-            rt->DrawTextW(target_line.c_str(), static_cast<UINT32>(target_line.size()), fmt_mono_.Get(),
-                          D2D1::RectF(well.left + 14.0f, wy, well.right - 14.0f, wy + 24.0f), brush_.Get());
-        }
-    }
-
-    // Equal-width action buttons across [l..r]
-    const float by = pr.bottom - 58.0f;
-    const float bh = 38.0f;
-    const float gap = card_.buttons.size() > 3 ? 8.0f : kLargeSpacing;
-    const float n = static_cast<float>(card_.buttons.size());
-    const float bw = std::floor((r - l - gap * (n - 1.0f)) / std::max(1.0f, n));
+    // Equal buttons over the whole width
+    const float n = static_cast<float>(std::max<size_t>(1, card_.buttons.size())), by = pr.bottom - kPad - kButtonH;
+    const float bw = std::floor((r - l - kGapTight * (n - 1.0f)) / n);
     float x = l;
     for (size_t i = 0; i < card_.buttons.size(); ++i) {
         const float right = i + 1 == card_.buttons.size() ? r : x + bw;
-        draw_btn(D2D1::RectF(x, by, right, by + bh), card_.buttons[i], i == 0, [this, i]() { press(static_cast<int>(i)); });
-        x += bw + gap;
+        draw_btn(D2D1::RectF(x, by, right, by + kButtonH), card_.buttons[i], i == 0, [this, i]() { press(static_cast<int>(i)); });
+        x += bw + kGapTight;
     }
 }
 

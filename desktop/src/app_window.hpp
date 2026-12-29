@@ -179,7 +179,6 @@ private:
     bool ensure_gpu_resources();
     void discard_gpu_resources();
     bool resize_swapchain(UINT w_px, UINT h_px);
-    bool create_cached_brushes();
     void rebuild_backdrop_bitmap(float w_dip, float h_dip);
     void rebuild_heatmap_bitmap(bool clicks);
 
@@ -256,8 +255,8 @@ private:
     const Shelf* shelf_list(int id) const;
     int editing_shelf_list() const; // the id being edited, or -1 for a new one
     // One button per list, sharing the row while their names fit, else flowing onto more rows
-    std::vector<D2D1_RECT_F> shelf_choice_rects(float l, float y, float r, float h);
-    float draw_shelf_choices(float l, float y, float r, float h, int selected, const char* id_prefix, std::function<void(int)> on_select);
+    std::vector<D2D1_RECT_F> shelf_choice_rects(float l, float y, float r, bool fill);
+    float draw_shelf_choices(float l, float y, float r, bool fill, int selected, const char* id_prefix, std::function<void(int)> on_select);
     void open_edit_category_rule(const CategoryRule& r);
     // Categorizes one app or site from the activity lists: its own rule if there is one, else a new one.
     void open_quick_categorize(const std::string& label, bool is_site,
@@ -289,12 +288,14 @@ private:
     void draw_plan(float w, float h);
     float draw_plan_rows(float l, float y, float r);
     bool plan_key(WPARAM vk, bool shift);
-    float draw_capture(float l, float y, float r);
+    float capture_h() const;
+    void draw_capture(float l, float y, float r);
+    void draw_item_lines(float l, float mid, float r, const PlanItem& it, std::wstring_view no_step);
     void capture_enter(bool from_button = false);
     void scroll_into_view(float top, float bottom); // after the focus moved, once
     void drop_item(const PlanItem& item);
     void refresh_todo();
-    float draw_todo_card(D2D1_RECT_F view, float y);
+    float draw_todo_card(D2D1_RECT_F at); // `at`: its left, right and top; returns its bottom
 
     // Steps and the checklist (app_window_steps.cpp)
     static bool is_step_field(TextFieldId id) noexcept;
@@ -305,16 +306,17 @@ private:
     void focus_step(size_t i);
     void paste_steps(size_t at, const std::vector<std::string>& lines);
     bool steps_key(WPARAM vk, bool ctrl, bool shift);
-    float draw_steps_editor(float l, float y, float r, bool required);
-    void draw_glyph_button(D2D1_RECT_F r, std::wstring_view glyph, const std::string& id, D2D1_COLOR_F col, std::function<void()> on_click);
+    float draw_steps_editor(float l, float y, float r, bool required, bool heading);
     bool shows_checklist() const noexcept;
-    float check_row_height(const ChecklistItem& item, bool is_next, float w);
-    float checklist_height(float w);
-    void draw_checklist(float l, float y, float r);
+    float check_row_height(const ChecklistItem& item, float w);
+    float hero_field_h(float w);
+    float checklist_card_h(float w);
+    void draw_checklist_card(D2D1_RECT_F c);
     void add_hero_steps(const std::string& typed);
     float step_line_height(const std::string& step, float w);
     float step_lines_height(const std::vector<std::string>& steps, float w);
     void draw_step_lines(float l, float y, float r, const std::vector<std::string>& steps);
+    static float steps_button_w(bool narrow) noexcept { return narrow ? 40.0f : 72.0f; }
     void draw_steps_button(D2D1_RECT_F r, const std::string& id, size_t n, bool narrow);
     void edit_plan_item(const PlanItem& item);
     void start_item(const PlanItem& item, bool tiny);
@@ -353,10 +355,39 @@ private:
     void perform_undo();
     std::string build_real_coach_digest() const;
 
+    enum ButtonStyle : int {
+        kBtn = 0,
+        kBtnPrimary = 1,    // the main action, one at most
+        kBtnDelete = 3,     // carries out a deletion
+        kBtnOn = 5,         // the chosen segment
+        kBtnDeleteSoft = 6, // leads to a deletion
+        kBtnQuiet = 7,      // in list rows: no box
+        kBtnSeg = 8,        // a segment not chosen
+        kBtnAdd = 9         // "+ New Block…", at the end of its list
+    };
+    struct RowButton {
+        std::wstring label;
+        const char* id = "";
+        int style = kBtn;
+        std::function<void()> on_click;
+        bool enabled = true;
+    };
+
     void render(bool uncapped_present = false);
     void draw_sidebar(float sb_w, float h);
     void draw_nav_icon(NavPage p, float cx, float cy, D2D1_COLOR_F col);
+    float draw_page_title(D2D1_RECT_F view, float y, std::wstring_view title, std::wstring_view sub = {}, std::vector<RowButton> actions = {});
     float draw_page_today(D2D1_RECT_F view, float y);
+    void refresh_today();
+    static float card_pad(float w) noexcept { return w < 460.0f ? 16.0f : 28.0f; } // only the smallest window gets less
+    float draw_headline(float l, float y, float r, std::wstring_view above, std::wstring_view title, std::wstring_view below);
+    void now_buttons(std::vector<RowButton>& left, std::vector<RowButton>& right);
+    float now_card_h(float w);
+    void draw_now_card(D2D1_RECT_F c);
+    float suggestion_h(float w);
+    void draw_suggestion_card(D2D1_RECT_F c);
+    static std::string shelf_item_details(const ShelfItem& i, bool with_progress);
+    float draw_blocks_card(D2D1_RECT_F at);
     float draw_page_schedule(D2D1_RECT_F view, float y);
 
     // Schedule calendar (app_window_calendar.cpp): toolbar, Day/Week/Month grids, side panel,
@@ -367,7 +398,6 @@ private:
         bool done = false;     // completed on the logical day it starts
         int lane = 0;
         int lanes = 1;
-        bool cascade = false;  // overlapping starts far apart: indent instead of splitting the column
         std::wstring title_w;  // preformatted wide title (with " ✓" if done)
         std::wstring span_w;   // preformatted wide "HH:MM – HH:MM"
         std::wstring start_w;  // preformatted wide "HH:MM"
@@ -437,9 +467,10 @@ private:
     void bake_cal_month_cache();
     void draw_cal_empty(D2D1_RECT_F card);
     void draw_cal_panel(D2D1_RECT_F r, bool overlay, int64_t first, int n, int64_t today);
-    float draw_cal_planned_card(D2D1_RECT_F r, int64_t first, int n);
-    float draw_cal_habits_card(D2D1_RECT_F r);
-    float draw_cal_details_card(D2D1_RECT_F r, const CalItem& it, int64_t today);
+    // `bare`: inside the floating panel, which is a card already
+    float draw_cal_planned_card(D2D1_RECT_F r, int64_t first, int n, bool bare);
+    float draw_cal_habits_card(D2D1_RECT_F r, bool bare);
+    float draw_cal_details_card(D2D1_RECT_F r, const CalItem& it, int64_t today, bool bare);
     void draw_cal_popovers(float w, float h);
     void draw_mini_month(float w, float h);
     void open_mini_month(MiniMonthTarget target, int64_t selected, D2D1_RECT_F anchor);
@@ -467,7 +498,7 @@ private:
     float cal_minute_at(float y) const noexcept;
     float measure_text_w(std::wstring_view s, IDWriteTextFormat* fmt);
     // Right-aligned readout of separate facts, laid out as columns with a fixed gap (no "·" or space chaining)
-    void draw_segments_right(const std::vector<std::wstring>& parts, D2D1_RECT_F band, IDWriteTextFormat* fmt, D2D1_COLOR_F col);
+    void draw_segments_right(const std::vector<std::wstring>& parts, float l, float y, float r, D2D1_COLOR_F col);
     float draw_text_wrapped(std::wstring_view s, float x, float y, float w, IDWriteTextFormat* fmt, D2D1_COLOR_F col);
     float measure_text_wrapped(std::wstring_view s, float w, IDWriteTextFormat* fmt);
     float draw_page_shelves(D2D1_RECT_F view, float y);
@@ -475,71 +506,103 @@ private:
     float draw_page_settings(D2D1_RECT_F view, float y);
     float draw_stats_progress(D2D1_RECT_F view, float y);
     float draw_stats_activity(D2D1_RECT_F view, float y);
-    float draw_blocked_card(D2D1_RECT_F view, float y);
+    float draw_timeline_card(D2D1_RECT_F view, float y);
+    void draw_category_shares(D2D1_RECT_F c);
+    void draw_ranked_card(D2D1_RECT_F c, bool sites);
+    float blocked_h(float w) const;
+    void draw_blocked_card(D2D1_RECT_F c);
+    void draw_keyboard(float l, float y, float unit, float key_h);
+    void draw_mouse_map(D2D1_RECT_F r, bool clicks);
     // The Categories tab (app_window_categories.cpp)
     float draw_stats_categories(D2D1_RECT_F view, float y);
     void refresh_category_usage(); // time per rule, from the last 7 days; then the view
     void refresh_category_view();  // after a search, filter or sort change
     void refresh_last_window();    // what the last window counts toward
-    void draw_sort_header(D2D1_RECT_F r, std::wstring_view label, categories::Sort key, const char* id, bool trailing);
+    float draw_uncategorized_card(D2D1_RECT_F view, float y);
+    float draw_rules_table(D2D1_RECT_F view, float y);
+    void draw_sort_header(float l, float mid, float r, std::wstring_view label, categories::Sort key, const char* id, bool trailing);
     void show_category_rules();    // clears the search and filters
     void categorize_activity(const categories::Uncategorized& item, int bucket);
     void delete_category_rule(const CategoryRule& rule);
     float draw_stats_input(D2D1_RECT_F view, float y);
     // Progress statistics, one function per card (each returns the y below it)
     float draw_progress_kpis(D2D1_RECT_F view, float y);
-    float draw_momentum_card(D2D1_RECT_F view, float y);
+    float draw_momentum_card(D2D1_RECT_F c);
     std::vector<std::wstring> momentum_readout(bool& highlighted) const;
     void draw_consistency_strip(D2D1_RECT_F strip);
-    void draw_momentum_chart(D2D1_RECT_F chart, float label_top, float label_bottom);
+    void draw_momentum_chart(D2D1_RECT_F chart, float label_y);
     void draw_bar_segments(D2D1_RECT_F full_bar, float total_h, const std::array<int64_t, 3>& seg_v);
-    float draw_balance_card(D2D1_RECT_F view, float y);
-    float draw_highlights_card(D2D1_RECT_F view, float y);
+    struct LegendItem {
+        std::wstring_view name;
+        D2D1_COLOR_F col{};
+        std::wstring value;
+    };
+    static float legend_h(size_t n, float w);
+    void draw_legend(float l, float y, float r, std::span<const LegendItem> items);
+    static float balance_h(float w);
+    float draw_balance_card(D2D1_RECT_F c);
+    static float text_rows_h(size_t n, float w);
+    float draw_highlights_card(D2D1_RECT_F at); // `at`: its left, right and top
     float draw_recent_sessions_card(D2D1_RECT_F view, float y);
-    void draw_tune_panel(D2D1_RECT_F rect, PadConfig& target_cfg, bool is_composer);
     void draw_scrollbar(D2D1_RECT_F view);
     void draw_toast(float w, float h);
 
-    // Dialogs: draw_modal() lays out the frame, then dispatches to one function per ModalKind.
-    struct DialogFrame {
-        D2D1_RECT_F m{};      // dialog bounds
-        float ml = 0.0f;      // content left edge
-        float mr = 0.0f;      // content right edge
-        float top = 0.0f;     // first content row
-        bool compact = false; // short window: tighter rows and footer
-        bool show_err = false;
-        std::wstring err;     // validation message for the active dialog
+    // Dialogs: one function per ModalKind says what is in it; draw_modal() lays it out and scrolls it (app_window_modals.cpp).
+    struct DialogSpec {
+        std::wstring title;
+        const char* close_id = "";
+        bool brief = false;                                 // a short message, in a narrower box
+        std::function<void()> on_close = {};                // default: close_modal()
+        std::function<float(float l, float y, float r)> body = {}; // draws from y down, and returns its bottom
+        std::vector<RowButton> left = {}, right = {};       // at the bottom: right holds the main action, then Cancel
     };
-    struct DialogAction {
-        std::wstring label;
+    struct FormOption {
+        std::wstring name, details, button;
         const char* id = "";
-        int style = 0;
+        int style = kBtn;
         std::function<void()> on_click;
-        float width = 88.0f;
         bool enabled = true;
     };
     void draw_modal(float w, float h);
-    float modal_height(bool compact, float err_h);
-    void draw_dialog_title(const DialogFrame& f, float y, std::wstring_view title, const char* close_id,
-                           float h = 28.0f, std::function<void()> on_close = {});
-    D2D1_RECT_F dialog_footer_row(const DialogFrame& f) const noexcept;
-    float dialog_footer_top(const DialogFrame& f) const noexcept;
-    // Separator plus right-aligned actions, given left to right.
-    void draw_dialog_footer(const DialogFrame& f, std::initializer_list<DialogAction> actions);
-    DialogAction cancel_action(const char* id, const wchar_t* label = L"Cancel", float width = 88.0f);
-    // Clipped, scrollable dialog body. Returns the scrolled start y; body_right receives the
-    // content right edge (narrowed when a scrollbar is shown).
-    float begin_dialog_body(const DialogFrame& f, float top, float min_viewport, float& body_right);
-    void end_dialog_body(const DialogFrame& f, float start_y, float end_y, float bottom_pad);
-    void draw_modal_composer(const DialogFrame& f);
-    void draw_modal_habit(const DialogFrame& f);
-    void draw_strictness_help(const DialogFrame& f);
+    DialogSpec dialog_spec();
+    DialogSpec dialog_block();
+    DialogSpec dialog_habit();
+    DialogSpec dialog_shelf_item();
+    DialogSpec dialog_shelf_list();
+    DialogSpec dialog_pause();
+    DialogSpec dialog_adjust();
+    DialogSpec dialog_shutdown();
+    DialogSpec dialog_emergency_exit();
+    DialogSpec dialog_quit();
+    DialogSpec dialog_calibrate_mouse();
+    DialogSpec dialog_confirm_clear();
+    DialogSpec dialog_category_rule();
+    DialogSpec dialog_progress_goals();
+    DialogSpec dialog_guard_appeal();
+    RowButton cancel_button(const char* id);
+    float form_label(float l, float y, float r, std::wstring_view text, std::wstring_view aside = {});
+    float form_heading(float l, float y, float r, std::wstring_view text, std::wstring_view aside = {});
+    float form_note(float l, float y, float r, std::wstring_view text);
+    float form_text(float l, float y, float r, std::wstring_view text);
+    float form_error(float l, float y, float r, std::wstring_view text, float gap = 12.0f); // nothing when there is none
+    float form_field(float l, float y, float r, std::wstring_view label, TextFieldId id, const std::wstring& value, std::wstring_view placeholder);
+    float form_choice(float l, float y, float r, std::wstring_view label, std::initializer_list<std::wstring_view> labels, int selected, const char* id_prefix, std::function<void(int)> on_select);
+    float form_target(float l, float y, float r, TextFieldId id, std::wstring& value, std::wstring_view placeholder, const char* browse_id);
+    float form_sound(float l, float y, float r);
+    float form_options(float l, float y, float r, std::initializer_list<FormOption> options);
+    float draw_block_form(float l, float y, float r);
+    float draw_block_days(float l, float y, float r);
+    float draw_block_time(float l, float y, float r);
+    float draw_block_options(float l, float y, float r);
+    float draw_shelf_item_form(float l, float y, float r);
+    float draw_rule_form(float l, float y, float r);
+    void draw_strictness_help();
     // Block composer state: the repeat rule, dates and length it describes, and its live hints.
     RepeatRule composer_rule() const;
     int composer_start_min() const;   // -1 when the start time is not HH:MM
     int composer_duration() const;    // -1 when not 5 to 480 min
     void set_composer_duration(int minutes);
-    void draw_duration_choices(float l, float y, float r, float h); // the usual lengths, or one typed
+    void draw_duration_choices(float l, float y, float r); // the usual lengths, or one typed
     TaskBlock composer_preview() const;
     void set_composer_repeat_kind(int kind);
     void open_new_block(int64_t day, int start_min, int dur, int bucket, const std::wstring& title);
@@ -550,14 +613,7 @@ private:
     void draw_dropdown_button(D2D1_RECT_F r, std::wstring_view label, const char* id, std::function<void()> on_click);
     // A numeric input shown as a selected segment, with a unit after the number ("10 times").
     void draw_suffix_field(D2D1_RECT_F r, TextFieldId id, std::wstring_view value, std::wstring_view suffix);
-    // Inline message that wraps; returns its height.
-    float draw_inline_message_wrapped(float x, float y, float w, std::wstring_view msg, int severity);
-    void draw_modal_shelf_item(const DialogFrame& f);
-    void draw_modal_shelf_list(const DialogFrame& f);
     // Match rules, shared by the limit, block and category dialogs (app_window_rules.cpp)
-    struct FormRhythm {
-        float label_h, label_step, field_h, choice_h, gap;
-    };
     static bool is_rule_field(TextFieldId id) noexcept;
     static bool is_app_rule_field(TextFieldId id) noexcept;
     std::wstring* rule_field_buffer(TextFieldId id);
@@ -568,7 +624,7 @@ private:
     RulesProblem rule_fields_problem(TextFieldId* field = nullptr) const;
     void load_rule_activity();
     void refresh_rules_state();                        // problem and preview, when a field changed
-    float draw_rules_editor(float l, float y, float r, const FormRhythm& m); // returns the next y
+    float draw_rules_editor(float l, float y, float r);
     float draw_rules_preview(float l, float y, float r);
     void draw_rule_input(D2D1_RECT_F r, TextFieldId id, const wchar_t* placeholder);
     void show_add_rule_menu(D2D1_RECT_F anchor);
@@ -592,11 +648,6 @@ private:
     bool app_suggestions_press(float x, float y);
     bool app_suggestions_wheel(int delta);
     void draw_app_suggestions(float h);
-    // Dialogs whose body scrolls (wheel, Page Up/Down, scrollbar)
-    bool modal_scrolls() const noexcept {
-        return modal_ == ModalKind::NewBlock || modal_ == ModalKind::NewHabit ||
-               modal_ == ModalKind::EditCategoryRule || modal_ == ModalKind::NewShelfItem;
-    }
     struct FieldLayout {
         std::wstring text;
         float room = 0.0f;
@@ -619,24 +670,14 @@ private:
     float rule_field_trail(TextFieldId id) const; // room for the recent-apps chevron
     std::wstring reset_time_label() const;
     bool over_text_field(float x, float y) const;
-    void draw_modal_pause(const DialogFrame& f);
-    void draw_modal_barrier_triage(const DialogFrame& f);
-    void draw_modal_shutdown(const DialogFrame& f);
-    void draw_modal_emergency_exit(const DialogFrame& f);
-    void draw_modal_quit(const DialogFrame& f);
-    void draw_modal_calibrate_mouse(const DialogFrame& f);
-    void draw_modal_confirm_clear(const DialogFrame& f);
-    void draw_modal_edit_category_rule(const DialogFrame& f);
-    void draw_modal_progress_goals(const DialogFrame& f);
-    void draw_modal_guard_appeal(const DialogFrame& f);
-
-    // Segmented control: options laid out left to right inside row. widths: empty = equal
-    // shares; a value <= 0 takes an equal share of the space left by the fixed ones.
-    // Button ids are id_prefix + index. Defined in app_window_internal.hpp.
-    template <class OnSelect>
-    void draw_segmented(D2D1_RECT_F row, std::initializer_list<std::wstring_view> labels, int selected,
-                        const char* id_prefix, OnSelect on_select, float gap = 6.0f,
-                        std::initializer_list<float> widths = {});
+    // Segmented control: equal shares of `row`, or as wide as each label needs when a label would not fit one.
+    // Button ids are id_prefix + index.
+    void draw_segmented(D2D1_RECT_F row, std::span<const std::wstring_view> labels, int selected, const char* id_prefix, std::function<void(int)> on_select);
+    void draw_segmented(D2D1_RECT_F row, std::initializer_list<std::wstring_view> labels, int selected, const char* id_prefix, std::function<void(int)> on_select) {
+        draw_segmented(row, std::span<const std::wstring_view>(labels.begin(), labels.size()), selected, id_prefix, std::move(on_select));
+    }
+    float segmented_w(std::span<const std::wstring_view> labels);
+    float segmented_w(std::initializer_list<std::wstring_view> labels) { return segmented_w(std::span<const std::wstring_view>(labels.begin(), labels.size())); }
 
     struct KpiCard {
         std::wstring label;
@@ -656,22 +697,41 @@ private:
     void delete_with_undo(const std::wstring& toast, std::function<void()> do_delete,
                           std::function<void()> restore);
 
-    // Zero-allocation drawing primitives
-    void fill_cached_grad_rrect(D2D1_RECT_F r, float rad, ID2D1LinearGradientBrush* grad);
-    void draw_glass_card(D2D1_RECT_F r, float rad = 12.0f);
-    void draw_glass_well(D2D1_RECT_F r, bool highlight = false, float rad = 8.0f);
-    void draw_pill(D2D1_RECT_F r, std::wstring_view txt, D2D1_COLOR_F bg, D2D1_COLOR_F fg);
-    void draw_inline_message(D2D1_RECT_F r, std::wstring_view msg, int severity); // 0=info, 1=warn, 2=error, 3=positive
-    void draw_placeholder_message(D2D1_RECT_F r, std::wstring_view title, std::wstring_view desc,
-                                  std::wstring_view action_label, const char* action_id, std::function<void()> on_action);
+    // Drawing primitives. Lengths are measured to what one sees: draw_cap and friends place capitals, not line boxes.
+    void fill_rrect(D2D1_RECT_F r, float rad, D2D1_COLOR_F col);
+    void draw_card(D2D1_RECT_F r);
+    void draw_panel(D2D1_RECT_F r);
+    void draw_field_box(D2D1_RECT_F r, bool focus = false);
+    void draw_line(float l, float r, float y);
+    void draw_dot(float l, float mid, D2D1_COLOR_F col);
+    void draw_bar(D2D1_RECT_F r, float ratio, D2D1_COLOR_F col);
+    void draw_pill(D2D1_RECT_F r, std::wstring_view txt, D2D1_COLOR_F col);
+    float pill_w(std::wstring_view txt);
+    void draw_text(std::wstring_view s, D2D1_RECT_F r, IDWriteTextFormat* fmt, D2D1_COLOR_F col);
+    float draw_cap(std::wstring_view s, float l, float y, float r, IDWriteTextFormat* fmt, D2D1_COLOR_F col);
+    void draw_mid(std::wstring_view s, float l, float mid, float r, IDWriteTextFormat* fmt, D2D1_COLOR_F col);
+    float draw_wrapped_cap(std::wstring_view s, float l, float y, float r, IDWriteTextFormat* fmt, D2D1_COLOR_F col);
+    float wrapped_cap_h(std::wstring_view s, float w, IDWriteTextFormat* fmt);
+    void draw_two_lines(float l, float mid, float r, std::wstring_view name, std::wstring_view lead, D2D1_COLOR_F lead_col, std::wstring_view details);
+    float draw_message(float l, float y, float r, std::wstring_view msg, int severity); // 0=info, 1=warn, 2=error, 3=positive
+    float message_h(std::wstring_view msg, float w);
+    float draw_empty(float l, float y, float r, std::wstring_view title, std::wstring_view desc,
+                     std::wstring_view action = {}, const char* id = "", std::function<void()> on_action = {});
+    static constexpr float kEmptyTextH = 32.0f, kEmptyH = kEmptyTextH + 28.0f + 32.0f; // without and with its button
+    float button_w(std::wstring_view label);
     void draw_button(D2D1_RECT_F r, std::wstring_view label, const char* id, int style, std::function<void()> on_click, bool enabled = true);
     void draw_button_dyn(D2D1_RECT_F r, std::wstring_view label, const std::string& id, int style, std::function<void()> on_click, bool enabled = true);
+    float button_row(float l, float y, float r, std::vector<RowButton> left, std::vector<RowButton> right, bool draw = true);
+    void draw_remove(float right, float mid, const std::string& id, std::function<void()> on_click);
     // `trail` keeps that much of the right end free for a control of its own.
     void draw_text_input(D2D1_RECT_F r, TextFieldId id, const std::wstring& value, std::wstring_view placeholder, float trail = 0.0f);
-    void draw_toggle_row(D2D1_RECT_F r, std::wstring_view label, std::wstring_view sub, bool on, const char* id, std::function<void()> on_click);
-    void draw_single_slider(D2D1_RECT_F r, SliderId id, std::wstring_view label, std::wstring_view value_str, float val, float lo, float hi);
-    void draw_dual_pitch_slider(D2D1_RECT_F r, const PadConfig& cfg);
-    void draw_text(std::wstring_view s, D2D1_RECT_F r, IDWriteTextFormat* fmt, D2D1_COLOR_F col);
+    void draw_switch(float right, float mid, bool on, const std::string& id, std::function<void()> on_click);
+    static constexpr float kSliderH = 35.0f, kTuneH = 32.0f + 4.0f * (20.0f + kSliderH);
+    void draw_slider_track(float l, float cy, float r, float from, float to);
+    void draw_slider_knob(float x, float cy);
+    void draw_single_slider(float l, float y, float r, SliderId id, std::wstring_view label, std::wstring_view value_str, float val, float lo, float hi);
+    void draw_dual_pitch_slider(float l, float y, float r, const PadConfig& cfg);
+    void draw_tune(float l, float y, float r, PadConfig& cfg);
 
     void on_mouse_move(float x, float y);
     void on_mouse_down(float x, float y);
@@ -739,16 +799,7 @@ private:
     UINT swap_w_ = 0;
     UINT swap_h_ = 0;
 
-    // Cached static brushes + pre-baked GPU backdrop bitmap (ZERO per-frame allocations!)
-    Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> brush_;
-    Microsoft::WRL::ComPtr<ID2D1LinearGradientBrush> grad_card_;
-    Microsoft::WRL::ComPtr<ID2D1LinearGradientBrush> grad_card_rim_;
-    Microsoft::WRL::ComPtr<ID2D1LinearGradientBrush> grad_jewel_;
-    Microsoft::WRL::ComPtr<ID2D1LinearGradientBrush> grad_emerald_;
-    Microsoft::WRL::ComPtr<ID2D1LinearGradientBrush> grad_crimson_;
-    Microsoft::WRL::ComPtr<ID2D1LinearGradientBrush> grad_glass_;
-    Microsoft::WRL::ComPtr<ID2D1LinearGradientBrush> grad_nav_;
-    Microsoft::WRL::ComPtr<ID2D1LinearGradientBrush> grad_modal_;
+    Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> brush_; // every surface is one flat colour
     Microsoft::WRL::ComPtr<ID2D1Bitmap1> backdrop_bmp_;
     Microsoft::WRL::ComPtr<ID2D1Bitmap1> modal_page_bmp_;
     struct ModalPageKey {
@@ -804,21 +855,12 @@ private:
     bool move_heat_dirty_ = true;
     bool click_heat_dirty_ = true;
 
-    Microsoft::WRL::ComPtr<IDWriteTextFormat> fmt_h1_;
-    Microsoft::WRL::ComPtr<IDWriteTextFormat> fmt_h2_;
-    Microsoft::WRL::ComPtr<IDWriteTextFormat> fmt_body_;
-    Microsoft::WRL::ComPtr<IDWriteTextFormat> fmt_body_bold_;
-    Microsoft::WRL::ComPtr<IDWriteTextFormat> fmt_small_;
-    Microsoft::WRL::ComPtr<IDWriteTextFormat> fmt_small_center_;
-    Microsoft::WRL::ComPtr<IDWriteTextFormat> fmt_small_right_;
-    Microsoft::WRL::ComPtr<IDWriteTextFormat> fmt_mono_;
-    Microsoft::WRL::ComPtr<IDWriteTextFormat> fmt_mono_big_;
-    Microsoft::WRL::ComPtr<IDWriteTextFormat> fmt_mono_right_;
-    Microsoft::WRL::ComPtr<IDWriteTextFormat> fmt_h2_center_;
-    Microsoft::WRL::ComPtr<IDWriteTextFormat> fmt_small_mid_;   // 12 regular, centered
-    Microsoft::WRL::ComPtr<IDWriteTextFormat> fmt_wrap_small_;  // 12 regular, wraps, top-aligned
-    Microsoft::WRL::ComPtr<IDWriteTextFormat> fmt_wrap_body_, fmt_wrap_body_bold_; // 13.5, wraps, top-aligned
-    Microsoft::WRL::ComPtr<IDWriteTextFormat> fmt_wrap_h2_;     // 14.5 semibold, wraps, top-aligned
+    // By role; sizes are set in create_d2d_resources
+    Microsoft::WRL::ComPtr<IDWriteTextFormat> fmt_timer_, fmt_page_, fmt_h1_, fmt_h2_, fmt_h2_center_;
+    Microsoft::WRL::ComPtr<IDWriteTextFormat> fmt_body_, fmt_body_bold_, fmt_body_right_, fmt_body_mid_, fmt_body_bold_mid_;
+    Microsoft::WRL::ComPtr<IDWriteTextFormat> fmt_small_, fmt_small_right_, fmt_small_mid_;
+    Microsoft::WRL::ComPtr<IDWriteTextFormat> fmt_label_, fmt_small_center_; // 13 semibold: labels and buttons
+    Microsoft::WRL::ComPtr<IDWriteTextFormat> fmt_wrap_small_, fmt_wrap_body_, fmt_wrap_h2_, fmt_wrap_h1_;
     TextRunCache text_cache_;
 
     // Real engines
@@ -912,13 +954,14 @@ private:
     // High-FPS animation & dirty-driven idle state
     NavPage page_ = NavPage::Today;
     ModalKind modal_ = ModalKind::None;
-    float nav_pill_y_ = 64.0f;
+    float nav_pill_y_ = 80.0f;
     float page_anim_ = 1.0f;
     float modal_anim_ = 0.0f;
     float tune_modal_anim_ = 0.0f;
     float modal_scroll_y_ = 0.0f;
     float modal_scroll_target_ = 0.0f;
-    float modal_content_h_ = 0.0f;
+    float modal_content_h_ = 0.0f; // of the open dialog; 0 until it is measured
+    std::wstring dialog_err_;      // its problem, when it is time to tell it
     float modal_viewport_h_ = 0.0f;
     float prog_anim_ = 0.0f;
     float scroll_y_ = 0.0f;
@@ -1059,14 +1102,13 @@ private:
     uint64_t cal_planned_gen_ = ~0ull;
     std::wstring cal_planned_sum_w_;
     std::wstring cal_planned_w_[3];
-    float cal_wd_w_[3][7] = {};         // measured weekday names: short, full, two letters
-    float cal_num_w_[2] = {};           // measured one- and two-digit dates
 
     // Cached Today page queries (zero SQLite in render!)
     uint64_t today_cache_gen_ = ~0ull;
     int64_t today_cache_min_ = -1;
     bool today_cache_sess_active_ = false;
     std::string today_cache_bucket_;
+    std::wstring today_date_w_;
     std::vector<size_t> today_task_indices_;
     uint64_t today_sugg_gen_ = ~0ull;
     bool today_sugg_off_duty_ = false;
@@ -1133,7 +1175,7 @@ private:
 
     int stats_mode_ = 0;  // 0 = Progress, 1 = Activity, 2 = Categories, 3 = Input (Keyboard & Mouse)
     int stats_range_ = 0; // 0 = Today, 1 = 7 Days, 2 = 30 Days, 3 = All
-    int stats_tab_ = 0;   // Input sub-tab: 0 = Keyboard, 1 = Mouse Move, 2 = Mouse Clicks
+    int stats_tab_ = 0;   // Input sub-tab: 0 = Keyboard, 1 = Mouse
     int hovered_key_idx_ = -1;
     std::wstring in_activity_filter_;
     struct TimelineHit {
@@ -1159,7 +1201,7 @@ private:
 
     // Categories tab: search, filters, and the rows as finished text
     struct CategoryRowText {
-        std::wstring name, matches, exclusions, category, time;
+        std::wstring name, matches, category, time;
     };
     std::wstring in_category_search_;
     int category_bucket_ = 0; // 0 = All, 1 = Work, 2 = Hobby, 3 = Fun, 4 = Mindless Drift
@@ -1229,7 +1271,7 @@ private:
     std::vector<HitButton> buttons_;
     std::vector<HitSlider> sliders_;
     std::vector<HitField> fields_;
-    std::vector<D2D1_RECT_F> key_rects_;
+    std::vector<D2D1_RECT_F> key_rects_; // one per key, then the right Shift
     D2D1_RECT_F content_clip_{};
     float mouse_x_ = -1.0f;
     float mouse_y_ = -1.0f;

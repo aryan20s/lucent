@@ -610,13 +610,11 @@ D2D1_RECT_F AppWindow::clip_hit_rect(D2D1_RECT_F r) const noexcept {
 void AppWindow::on_mouse_wheel(int delta) {
     if (modal_ != ModalKind::None) {
         if (app_suggestions_wheel(delta)) return;
-        if (modal_scrolls()) {
-            modal_scroll_target_ -= static_cast<float>(delta) * 0.45f;
-            const float max_ms = std::max(0.0f, modal_content_h_ - modal_viewport_h_);
-            modal_scroll_target_ = std::clamp(modal_scroll_target_, 0.0f, max_ms);
-            animating_ = animations_enabled();
-            request_redraw();
-        }
+        modal_scroll_target_ -= static_cast<float>(delta) * 0.45f;
+        const float max_ms = std::max(0.0f, modal_content_h_ - modal_viewport_h_);
+        modal_scroll_target_ = std::clamp(modal_scroll_target_, 0.0f, max_ms);
+        animating_ = animations_enabled();
+        request_redraw();
         return;
     }
     if (cal_wheel(delta)) return;
@@ -742,7 +740,7 @@ void AppWindow::on_key_down(WPARAM vk) {
     if (modal_ != ModalKind::None) {
         if (vk == VK_TAB) { cycle_modal_field(shift); request_redraw(); }
         else if (vk == VK_RETURN) { submit_active_modal(); }
-        else if (modal_scrolls()) {
+        else {
             const float max_ms = std::max(0.0f, modal_content_h_ - modal_viewport_h_);
             if (vk == VK_NEXT) { modal_scroll_target_ = std::clamp(modal_scroll_target_ + modal_viewport_h_ * 0.8f, 0.0f, max_ms); animating_ = animations_enabled(); request_redraw(); }
             else if (vk == VK_PRIOR) { modal_scroll_target_ = std::clamp(modal_scroll_target_ - modal_viewport_h_ * 0.8f, 0.0f, max_ms); animating_ = animations_enabled(); request_redraw(); }
@@ -1052,7 +1050,7 @@ void AppWindow::on_mouse_move(float x, float y) {
     if (page_ == NavPage::Stats && stats_mode_ == 3 && stats_tab_ == 0 && modal_ == ModalKind::None) {
         int nh = -1;
         for (size_t i = 0; i < key_rects_.size(); ++i) {
-            if (pt_in_rect(x, y, key_rects_[i])) { nh = static_cast<int>(i); break; }
+            if (pt_in_rect(x, y, key_rects_[i])) { nh = i == keyboard::kKeys.size() ? keyboard::kShift : static_cast<int>(i); break; }
         }
         if (nh != hovered_key_idx_) { hovered_key_idx_ = nh; hover_changed = true; }
     } else if (hovered_key_idx_ != -1) {
@@ -1120,7 +1118,7 @@ void AppWindow::on_mouse_down(float x, float y) {
     if (cal_mouse_down(x, y)) return;
 
     // Modal scrollbar thumb drag
-    if (modal_scrolls() && modal_content_h_ > modal_viewport_h_ + 2.0f) {
+    if (modal_ != ModalKind::None && modal_content_h_ > modal_viewport_h_ + 2.0f) {
         D2D1_RECT_F sb_hit{modal_scrollbar_track_.left - 6.0f, modal_scrollbar_track_.top, modal_scrollbar_track_.right + 6.0f, modal_scrollbar_track_.bottom};
         if (pt_in_rect(x, y, sb_hit)) {
             const float track_h = std::max(1.0f, modal_scrollbar_track_.bottom - modal_scrollbar_track_.top);

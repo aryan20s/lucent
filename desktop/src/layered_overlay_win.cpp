@@ -341,6 +341,27 @@ LRESULT CALLBACK LayeredOverlay::wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM
     return self ? self->handle_message(msg, wp, lp) : DefWindowProcW(hwnd, msg, wp, lp);
 }
 
+float overlay_cap(ID2D1RenderTarget* rt, ID2D1SolidColorBrush* br, const std::wstring& s, float l, float y, float r,
+                  IDWriteTextFormat* fmt, D2D1_COLOR_F col) {
+    using namespace lucent::ui::theme;
+    const float size = fmt->GetFontSize(), base = y + std::round(size * 0.7f), top = base - size * kAscent;
+    if (!s.empty() && r > l) {
+        br->SetColor(col);
+        rt->DrawTextW(s.c_str(), static_cast<UINT32>(s.size()), fmt, D2D1::RectF(l, top, r, top + size * kLineBox), br);
+    }
+    return base;
+}
+
+float overlay_text_w(IDWriteFactory* dwrite, IDWriteTextFormat* fmt, const std::wstring& s) {
+    Microsoft::WRL::ComPtr<IDWriteTextLayout> layout;
+    DWRITE_TEXT_METRICS m{};
+    if (!dwrite || !fmt || s.empty()) return 0.0f;
+    if (FAILED(dwrite->CreateTextLayout(s.c_str(), static_cast<UINT32>(s.size()), fmt, 4096.0f, 64.0f, layout.GetAddressOf())) || FAILED(layout->GetMetrics(&m))) {
+        return static_cast<float>(s.size()) * 7.5f;
+    }
+    return std::ceil(m.widthIncludingTrailingWhitespace);
+}
+
 Microsoft::WRL::ComPtr<IDWriteTextFormat> make_overlay_text_format(
     IDWriteFactory* dwrite, float size, DWRITE_FONT_WEIGHT weight, DWRITE_TEXT_ALIGNMENT align, bool single_line) {
     Microsoft::WRL::ComPtr<IDWriteTextFormat> fmt;

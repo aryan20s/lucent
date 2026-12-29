@@ -26,14 +26,14 @@ bool AppWindow::run_gpu_benchmark(const std::wstring& out_file) {
         modal_ = m;
         page_anim_ = 1.0f;
         modal_anim_ = (m != ModalKind::None) ? 1.0f : 0.0f;
-        nav_pill_y_ = 64.0f + static_cast<int>(p) * 40.0f;
+        nav_pill_y_ = ui::theme::kNavTop + static_cast<int>(p) * ui::theme::kNavStep;
         render(true);
         if (d3d_ctx_) d3d_ctx_->Flush();
 
         const int64_t t0 = qpc_now();
         for (int i = 0; i < frames; ++i) {
             // Vary nav_pill_y slightly so each frame executes real dynamic draw work
-            nav_pill_y_ = 64.0f + static_cast<int>(p) * 40.0f + std::sin(static_cast<float>(i) * 0.05f) * 0.25f;
+            nav_pill_y_ = ui::theme::kNavTop + static_cast<int>(p) * ui::theme::kNavStep + std::sin(static_cast<float>(i) * 0.05f) * 0.25f;
             render(/*uncapped_present=*/true);
         }
         if (d3d_ctx_) d3d_ctx_->Flush();
@@ -186,7 +186,7 @@ bool AppWindow::run_visual_qa(const std::wstring& out_dir) {
         page_anim_ = 1.0f;
         modal_anim_ = (modal_ != ModalKind::None) ? 1.0f : 0.0f;
         tune_modal_anim_ = tune_open_modal_ ? 1.0f : 0.0f;
-        nav_pill_y_ = 64.0f + static_cast<int>(page_) * 40.0f;
+        nav_pill_y_ = ui::theme::kNavTop + static_cast<int>(page_) * ui::theme::kNavStep;
         if (reset_scroll) {
             scroll_y_ = 0.0f;
             scroll_target_ = 0.0f;
@@ -933,6 +933,10 @@ bool AppWindow::run_visual_qa(const std::wstring& out_dir) {
         settle_and_snap(L"23f_todo_steps", /*reset_scroll=*/false);
         steps_open_ = "qa_t1";
         settle_and_snap(L"23g_block_steps");
+        steps_open_ = "qa_yday";
+        resize_win(1920, 1040);
+        settle_and_snap(L"20d_today_todo_wide");
+        resize_win(1060, 700);
         steps_open_.clear();
         in_capture_ = L"Return library books by Friday";
         focused_field_ = TextFieldId::CaptureStep;
@@ -1304,6 +1308,21 @@ bool AppWindow::run_visual_qa(const std::wstring& out_dir) {
     cal_select("qa_t1", local_day_of(now_epoch()), local_day_of(now_epoch()));
     settle_and_snap(L"15c_schedule_maximized_selected");
     cal_clear_selection();
+    for (const auto& [view, name] : {std::pair{0, L"15e_day_maximized"}, std::pair{2, L"15f_month_maximized"}}) {
+        cal_set_view(view);
+        settle_and_snap(name);
+    }
+    cal_set_view(1);
+    page_ = NavPage::Shelves;
+    settle_and_snap(L"15g_shelves_maximized");
+    page_ = NavPage::Settings;
+    settle_and_snap(L"15h_settings_maximized");
+    page_ = NavPage::Stats;
+    for (const auto& [mode, name] : {std::pair{0, L"15i_progress_maximized"}, std::pair{1, L"15j_activity_maximized"}, std::pair{2, L"15k_categories_maximized"}, std::pair{3, L"15l_input_maximized"}}) {
+        stats_mode_ = mode;
+        settle_and_snap(name);
+    }
+    page_ = NavPage::Schedule;
     resize_win(740, 540);
     settle_and_snap(L"15d_schedule_small");
 
@@ -1342,9 +1361,7 @@ bool AppWindow::run_visual_qa(const std::wstring& out_dir) {
     stats_tab_ = 0;
     settle_and_snap(L"16a_heatmap_keyboard");
     stats_tab_ = 1;
-    settle_and_snap(L"16_heatmap_move");
-    stats_tab_ = 2;
-    settle_and_snap(L"17_heatmap_clicks");
+    settle_and_snap(L"16_heatmap_mouse");
     stats_tab_ = 0;
 
     sightline_.update_content(L"Study Physics, Ch.4 Dynamics", L"45:00", true, true);
@@ -1400,10 +1417,10 @@ bool AppWindow::run_visual_qa(const std::wstring& out_dir) {
                 static_cast<LONG>(std::ceil(pr_dip.right * rscale)) + 10,
                 static_cast<LONG>(std::ceil(pr_dip.bottom * rscale)) + 10};
             reminder_win_.save_last_frame_bmp(out_dir + L"\\11_reminder_overlay.bmp", crop);
-            // Actually simulate physical-pixel click on Button [2] ("Just 5 Min")!
-            if (rects.size() >= 4) {
-                const int px = static_cast<int>(std::round(((rects[2].left + rects[2].right) * 0.5f) * rscale));
-                const int py = static_cast<int>(std::round(((rects[2].top + rects[2].bottom) * 0.5f) * rscale));
+            // Actually simulate physical-pixel click on Button [1] ("Start 5 min")!
+            if (rects.size() >= 3) {
+                const int px = static_cast<int>(std::round(((rects[1].left + rects[1].right) * 0.5f) * rscale));
+                const int py = static_cast<int>(std::round(((rects[1].top + rects[1].bottom) * 0.5f) * rscale));
                 const LPARAM lpt = MAKELPARAM(px, py);
                 SendMessageW(rh, WM_MOUSEMOVE, 0, lpt);
                 SendMessageW(rh, WM_LBUTTONDOWN, MK_LBUTTON, lpt);

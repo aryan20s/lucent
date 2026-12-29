@@ -46,7 +46,7 @@ std::string MatchRules::* const kRuleMembers[8] = {
     &MatchRules::url, &MatchRules::not_url, &MatchRules::package, &MatchRules::not_package};
 
 constexpr int kSuggestRows = 7;
-constexpr float kSuggestRowH = 28.0f;
+constexpr float kSuggestRowH = 32.0f;
 
 // What is being typed: the entry the cursor is in, between commas.
 std::pair<size_t, size_t> entry_at(const std::wstring& list, size_t caret) {
@@ -135,72 +135,70 @@ void AppWindow::refresh_rules_state() {
         ? rule_match::preview(rule_fields(), rule_windows_, 4) : MatchPreview{};
 }
 
-float AppWindow::draw_rules_editor(float l, float y, float r, const FormRhythm& m) {
+// One field per kind of match, each with its exceptions. Returns the bottom of the last.
+float AppWindow::draw_rules_editor(float l, float y, float r) {
     refresh_rules_state();
     const bool whitelist = modal_ == ModalKind::NewBlock;
     // An app name still being typed, with suggestions showing, is not told off yet
     const bool typing_app = suggest_.open && suggest_.typing && !app_suggestions().empty();
-    const auto problem_box = [&]() {
-        y += draw_inline_message_wrapped(l, y, r - l, to_wide(rules_problem_.message), 2) + m.gap;
-    };
-
+    const std::wstring problem = to_wide(rules_problem_.message);
+    constexpr float kExceptW = 60.0f;
+    bool first = true;
     for (int k = 0; k < 4; ++k) {
         if (!(rule_rows_ & (1u << k))) continue;
         const RuleKindRow& row = kRuleKinds[k];
-        draw_text(whitelist ? row.allowed_label : row.label, D2D1::RectF(l, y, r - 28.0f, y + m.label_h), fmt_small_.Get(), kTextSecondary);
-        draw_button(D2D1::RectF(r - 20.0f, y - 2.0f, r, y + m.label_h + 1.0f), L"×", row.remove_id, 0, [this, k]() {
+        if (!first) y += kGapCard;
+        first = false;
+        draw_remove(r, y + kCap13 * 0.5f, row.remove_id, [this, k]() {
             rule_rows_ = static_cast<uint8_t>(rule_rows_ & ~(1u << k));
             in_rules_[static_cast<size_t>(k * 2)].clear();
             in_rules_[static_cast<size_t>(k * 2 + 1)].clear();
             close_app_suggestions();
         });
-        y += m.label_step;
-        const float fh = rule_field_height(rule_field(k, false), r - l, m.field_h);
+        y = form_label(l, y, r - 28.0f, whitelist ? row.allowed_label : row.label);
+        const float fh = rule_field_height(rule_field(k, false), r - l, kButtonH);
         draw_rule_input(D2D1::RectF(l, y, r, y + fh), rule_field(k, false), row.placeholder);
-        y += fh + 6.0f;
-        draw_text(L"except", D2D1::RectF(l + 16.0f, y, l + 80.0f, y + m.field_h), fmt_small_.Get(), kTextMuted);
-        const float xh = rule_field_height(rule_field(k, true), r - l - 80.0f, m.field_h);
-        draw_rule_input(D2D1::RectF(l + 80.0f, y, r, y + xh), rule_field(k, true), L"None");
-        y += xh + m.gap;
-        if (!rules_problem_.message.empty() && rules_problem_.field == row.kind && !(typing_app && row.kind == MatchKind::Exe)) problem_box();
+        y += fh + kGapItem;
+        const float xh = rule_field_height(rule_field(k, true), r - l - kExceptW, kButtonH);
+        draw_mid(L"except", l, y + kButtonH * 0.5f, l + kExceptW - kGapTight, fmt_small_right_.Get(), kTextSecondary);
+        draw_rule_input(D2D1::RectF(l + kExceptW, y, r, y + xh), rule_field(k, true), L"None");
+        y += xh;
+        if (rules_problem_.field == row.kind && !(typing_app && row.kind == MatchKind::Exe)) y = form_error(l, y, r, problem);
     }
     if (rule_rows_ != 0b1111) {
-        if (whitelist && rule_rows_ == 0) {
-            draw_text(L"Allowed apps and sites", D2D1::RectF(l, y, r, y + m.label_h), fmt_small_.Get(), kTextSecondary);
-            y += m.label_step;
-        }
-        const D2D1_RECT_F ar = D2D1::RectF(l, y, l + 124.0f, y + m.choice_h);
-        draw_button(ar, L"Add Match ▾", "mr_add", 0, [this, ar]() { show_add_rule_menu(ar); });
-        y += m.choice_h + m.gap;
+        if (!first) y += kGapCard;
+        else if (whitelist) y = form_label(l, y, r, L"Allowed apps and sites");
+        const D2D1_RECT_F ar = D2D1::RectF(l, y, l + button_w(L"Add Match ▾"), y + kButtonH);
+        draw_button(ar, L"Add Match ▾", "mr_add", kBtn, [this, ar]() { show_add_rule_menu(ar); });
+        y += kButtonH;
     }
     // An optional whitelist with only exclusions: told here, since nothing else in the dialog would
-    if (whitelist && !rules_problem_.message.empty() && rules_problem_.field == MatchKind::None) problem_box();
-    return y;
+    return whitelist && rules_problem_.field == MatchKind::None ? form_error(l, y, r, problem) : y;
 }
 
 // What the rules would have counted in the last 7 days, and what the exclusions kept out.
 float AppWindow::draw_rules_preview(float l, float y, float r) {
     if (!rules_problem_.message.empty()) return y;
+    constexpr float kSpare = (kRowLineH - kCap15) * 0.5f;
     const auto section = [&](const wchar_t* title, int64_t seconds, const std::vector<MatchPreviewRow>& rows) {
-        draw_text(title, D2D1::RectF(l, y, r - 120.0f, y + 17.0f), fmt_small_.Get(), kTextSecondary);
-        draw_text(seconds > 0 ? format_duration_hm(seconds) : L"", D2D1::RectF(r - 120.0f, y, r, y + 17.0f), fmt_small_right_.Get(), kTextSecondary);
-        y += 21.0f;
+        y = form_label(l, y + kGapCard, r, title, seconds > 0 ? format_duration_hm(seconds) : std::wstring());
         if (rows.empty()) {
-            draw_text(L"Nothing matched.", D2D1::RectF(l, y, r, y + 18.0f), fmt_small_.Get(), kTextMuted);
-            y += 20.0f;
+            y = draw_cap(L"Nothing matched.", l, y, r, fmt_small_.Get(), kTextSecondary);
+            return;
         }
-        for (const auto& row : rows) {
-            draw_text(to_wide(rule_match::describe(row.kind, row.app, row.text)), D2D1::RectF(l, y, r - 96.0f, y + 18.0f), fmt_small_.Get(), kTextPrimary);
-            draw_text(format_duration_hm(row.seconds), D2D1::RectF(r - 96.0f, y, r, y + 18.0f), fmt_small_right_.Get(), kTextMuted);
-            y += 20.0f;
+        y += 8.0f - kSpare;
+        for (size_t i = 0; i < rows.size(); ++i) {
+            const float mid = y + kRowLineH * 0.5f;
+            if (i > 0) draw_line(l, r, y);
+            draw_mid(to_wide(rule_match::describe(rows[i].kind, rows[i].app, rows[i].text)), l, mid, r - 96.0f, fmt_body_.Get(), kTextPrimary);
+            draw_mid(format_duration_hm(rows[i].seconds), r - 90.0f, mid, r, fmt_body_right_.Get(), kTextSecondary);
+            y += kRowLineH;
         }
+        y -= kSpare;
     };
     section(L"Last 7 days", rules_preview_.total_seconds, rules_preview_.rows);
-    if (rules_preview_.excluded_seconds > 0) {
-        y += 4.0f;
-        section(L"Excluded", rules_preview_.excluded_seconds, rules_preview_.excluded_rows);
-    }
-    return y + 10.0f;
+    if (rules_preview_.excluded_seconds > 0) section(L"Excluded", rules_preview_.excluded_seconds, rules_preview_.excluded_rows);
+    return y;
 }
 
 float AppWindow::rule_field_trail(TextFieldId id) const {
@@ -217,12 +215,9 @@ void AppWindow::draw_rule_input(D2D1_RECT_F r, TextFieldId id, const wchar_t* pl
     const char* bid = id == TextFieldId::RuleExe ? "mr_c0" : "mr_c1";
     const uint64_t hk = hash_cstr(bid);
     const float hv = hover_amount(hk);
-    const D2D1_RECT_F c = D2D1::RectF(r.right - kChevronW, r.top + 3.0f, r.right - 3.0f, std::min(r.bottom, r.top + 34.0f) - 3.0f);
-    if (hv > 0.01f) {
-        brush_->SetColor(rgba(214, 238, 255, 0.10f * hv));
-        dc_->FillRoundedRectangle(D2D1::RoundedRect(c, 6.0f, 6.0f), brush_.Get());
-    }
-    draw_text(L"▾", c, fmt_small_center_.Get(), lerp_col(kTextMuted, kTextPrimary, hv));
+    const D2D1_RECT_F c = D2D1::RectF(r.right - kChevronW, r.top + 2.0f, r.right - 2.0f, r.top + kButtonH - 2.0f);
+    if (hv > 0.01f) fill_rrect(c, kCtlRadius, rgba(255, 255, 255, 0.08f * hv));
+    draw_text(L"▾", c, fmt_small_mid_.Get(), lerp_col(kTextSecondary, kTextPrimary, hv));
     const D2D1_RECT_F hr = clip_hit_rect(c);
     if (hr.right <= hr.left) return;
     buttons_.push_back(HitButton{hr, hk, [this, id]() {
@@ -393,7 +388,7 @@ void AppWindow::draw_app_suggestions(float h) {
     const int n = static_cast<int>(list.size());
     if (n == 0) return;
 
-    constexpr float kPad = 6.0f, kHead = 24.0f;
+    constexpr float kPad = 6.0f, kHead = 30.0f;
     const int shown = std::min(n, kSuggestRows);
     suggest_.first = std::clamp(suggest_.first, 0, n - shown);
     const float ph = kPad + kHead + kSuggestRowH * static_cast<float>(shown) + kPad;
@@ -402,17 +397,13 @@ void AppWindow::draw_app_suggestions(float h) {
     const D2D1_RECT_F p = D2D1::RectF(a.left, std::floor(top), a.right, std::floor(top + ph));
     suggest_.rect = p;
 
-    brush_->SetColor(rgba(2, 6, 14, 0.50f));
-    dc_->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(p.left + 2.0f, p.top + 6.0f, p.right + 2.0f, p.bottom + 8.0f), 10.0f, 10.0f), brush_.Get());
-    fill_cached_grad_rrect(p, 10.0f, grad_modal_.Get());
-    brush_->SetColor(rgba(186, 224, 255, 0.34f));
-    dc_->DrawRoundedRectangle(inset_rrect(p, 10.0f, 1.1f), brush_.Get(), 1.1f);
+    fill_rrect(p, kCardRadius, kPopup);
     buttons_.push_back(HitButton{p, hash_id("sg_eat", 6), []() {}, true});
 
     const float l = p.left + kPad, r = p.right - kPad;
     float y = p.top + kPad;
-    draw_text(L"Recent apps", D2D1::RectF(l + 8.0f, y, r - 100.0f, y + kHead), fmt_small_.Get(), kTextMuted);
-    draw_text(L"Last 7 days", D2D1::RectF(r - 100.0f, y, r - 8.0f, y + kHead), fmt_small_right_.Get(), kTextMuted);
+    draw_mid(L"Recent apps", l + 8.0f, y + kHead * 0.5f, r - 100.0f, fmt_small_.Get(), kTextSecondary);
+    draw_mid(L"Last 7 days", r - 100.0f, y + kHead * 0.5f, r - 8.0f, fmt_small_right_.Get(), kTextSecondary);
     y += kHead;
 
     const std::vector<std::string> added = rule_match::exe_names(PlatformWin::to_utf8(*rule_field_buffer(suggest_.field)));
@@ -423,15 +414,12 @@ void AppWindow::draw_app_suggestions(float h) {
         std::snprintf(id, sizeof(id), "sg_%d", i);
         const uint64_t hk = hash_cstr(id);
         const float hv = hover_amount(hk);
-        if (i == suggest_.highlighted || hv > 0.01f) {
-            brush_->SetColor(i == suggest_.highlighted ? kSegActiveBg : rgba(214, 238, 255, 0.10f * hv));
-            dc_->FillRoundedRectangle(D2D1::RoundedRect(row, 6.0f, 6.0f), brush_.Get());
-        }
-        if (std::find(added.begin(), added.end(), app.app) != added.end()) {
-            draw_text(L"✓", D2D1::RectF(l + 8.0f, y, l + 26.0f, row.bottom), fmt_small_.Get(), kAccentMint);
-        }
-        draw_text(to_wide(app.app), D2D1::RectF(l + 28.0f, y, r - 96.0f, row.bottom), fmt_small_.Get(), kTextPrimary);
-        draw_text(format_duration_hm(app.seconds), D2D1::RectF(r - 92.0f, y, r - 8.0f, row.bottom), fmt_small_right_.Get(), kTextMuted);
+        const float mid = y + kSuggestRowH * 0.5f;
+        if (i == suggest_.highlighted) fill_rrect(row, kCtlRadius, kSegOn);
+        else if (hv > 0.01f) fill_rrect(row, kCtlRadius, rgba(255, 255, 255, 0.08f * hv));
+        if (std::find(added.begin(), added.end(), app.app) != added.end()) draw_mid(L"✓", l + 8.0f, mid, l + 26.0f, fmt_small_.Get(), kAccentCyan);
+        draw_mid(to_wide(app.app), l + 28.0f, mid, r - 96.0f, fmt_body_.Get(), kTextPrimary);
+        draw_mid(format_duration_hm(app.seconds), r - 92.0f, mid, r - 8.0f, fmt_small_right_.Get(), kTextSecondary);
         buttons_.push_back(HitButton{row, hk, [this, name = app.app]() { pick_app_suggestion(name); }, true});
         y += kSuggestRowH;
     }

@@ -24,7 +24,7 @@ bool contains_any(const std::string& haystack, std::initializer_list<const char*
 std::string format_min_ratio(int64_t used_s, int64_t limit_s) {
     const int64_t um = used_s / 60;
     const int64_t lm = std::max<int64_t>(1, limit_s / 60);
-    return std::to_string(um) + " / " + std::to_string(lm) + " min";
+    return std::to_string(um) + " of " + std::to_string(lm) + " min";
 }
 
 // Whether one of `words` stands in `s` on its own: "bus" is in "Bus times", not in "business".

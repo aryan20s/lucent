@@ -1,4 +1,5 @@
 #include "telemetry_win.hpp"
+#include "keyboard.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -7,19 +8,6 @@ namespace lucent::win {
 
 WindowsTelemetry::~WindowsTelemetry() {
     stop();
-}
-
-int WindowsTelemetry::vk_to_bucket(uint32_t vk) noexcept {
-    static constexpr uint32_t kMap[30] = {
-        'Q','W','E','R','T','Y','U','I','O','P', VK_BACK,
-        'A','S','D','F','G','H','J','K','L', VK_RETURN,
-        VK_LSHIFT,'Z','X','C','V','B','N','M', VK_SPACE
-    };
-    if (vk == VK_RSHIFT) return 21;
-    for (int i = 0; i < 30; ++i) {
-        if (kMap[i] == vk) return i;
-    }
-    return -1;
 }
 
 void WindowsTelemetry::set_mouse_cpi(double cpi) noexcept {
@@ -197,8 +185,8 @@ void WindowsTelemetry::handle_raw_input(HRAWINPUT hraw) {
         }
         if (fresh) {
             total_keys_.fetch_add(1);
-            const int b = vk_to_bucket(k.VKey);
-            if (b >= 0 && b < 30) {
+            const int b = keyboard::index_of(k.VKey, (k.Flags & RI_KEY_E0) != 0);
+            if (b >= 0) {
                 key_buckets_[static_cast<size_t>(b)].fetch_add(1);
             }
         }
@@ -211,7 +199,7 @@ TelemetryDelta WindowsTelemetry::drain() {
     out.mouse_meters = static_cast<double>(um) / 1000000.0;
     out.clicks = clicks_.exchange(0);
     out.total_keys = total_keys_.exchange(0);
-    for (size_t i = 0; i < 30; ++i) {
+    for (size_t i = 0; i < key_buckets_.size(); ++i) {
         out.key_buckets[i] = key_buckets_[i].exchange(0);
     }
     if (dirty_move_.exchange(false)) {

@@ -1,6 +1,7 @@
 #pragma once
 
 #include "app_window.hpp"
+#include "keyboard.hpp"
 #include "lucent/pad_synth.hpp"
 #include "theme.hpp"
 
@@ -26,23 +27,6 @@ constexpr UINT kCmdTraySight     = 2003;
 constexpr UINT kCmdTrayQuit      = 2004;
 constexpr UINT kCmdTrayRestart   = 2005;
 
-constexpr const wchar_t* kKeyLabels[30] = {
-    L"Q", L"W", L"E", L"R", L"T", L"Y", L"U", L"I", L"O", L"P", L"Bksp",
-    L"A", L"S", L"D", L"F", L"G", L"H", L"J", L"K", L"L", L"Enter",
-    L"Shift", L"Z", L"X", L"C", L"V", L"B", L"N", L"M", L"Space"
-};
-
-// The rhythm shared by every form
-constexpr float kDlgTitleStep = 40.0f; // title row (28) + 12
-constexpr float kLabelH       = 17.0f;
-constexpr float kLabelStep    = 19.0f; // label + 2
-constexpr float kFieldH       = 34.0f; // text inputs and in-form buttons
-constexpr float kChoiceH      = 28.0f; // segmented choices
-constexpr float kFormGap      = 12.0f;
-constexpr float kHintGap      = 4.0f;  // control to its help line
-constexpr float kHintH        = 18.0f;
-constexpr float kErrH         = 32.0f;
-
 inline bool pt_in_rect(float x, float y, D2D1_RECT_F r) noexcept {
     return x >= r.left && x <= r.right && y >= r.top && y <= r.bottom;
 }
@@ -66,25 +50,6 @@ inline D2D1_COLOR_F category_color(const std::string& cat, LifeBucket b, bool af
     if (cat == "Communication") return kAccentAmber;
     if (cat == "System" || b == LifeBucket::Rest) return rgba(154, 186, 224, 0.72f);
     return bucket_color(b);
-}
-
-// Card title band from `left` to `right`, at the shared title offset of card `c`.
-inline D2D1_RECT_F card_title_band(D2D1_RECT_F c, float left, float right) noexcept {
-    using namespace lucent::ui::theme;
-    return D2D1::RectF(left, c.top + kCardTitleTop, right, c.top + kCardTitleTop + kCardTitleH);
-}
-
-// Height of a titled card holding `n` stacked rows of `row_h`.
-inline float list_card_height(size_t n, float row_h) noexcept {
-    using namespace lucent::ui::theme;
-    const float rows = static_cast<float>(n);
-    return kCardHeaderH + rows * (row_h + kRowGap) - kRowGap + kCardPadding;
-}
-
-// A control of width `w` and height `h`, right-aligned at `right` and vertically centered in `row`.
-inline D2D1_RECT_F centered_in_row(D2D1_RECT_F row, float right, float w, float h) noexcept {
-    const float top = std::floor((row.top + row.bottom - h) * 0.5f);
-    return D2D1::RectF(right - w, top, right, top + h);
 }
 
 inline int64_t now_epoch() noexcept {
@@ -164,35 +129,3 @@ inline std::wstring format_duration_hm(int64_t secs) {
 }
 
 } // namespace lucent::win::detail
-
-namespace lucent::win {
-
-template <class OnSelect>
-void AppWindow::draw_segmented(D2D1_RECT_F row, std::initializer_list<std::wstring_view> labels, int selected,
-                               const char* id_prefix, OnSelect on_select, float gap,
-                               std::initializer_list<float> widths) {
-    const int n = static_cast<int>(labels.size());
-    if (n <= 0) return;
-    float fixed = 0.0f;
-    int flex = 0;
-    for (int i = 0; i < n; ++i) {
-        const float wi = (i < static_cast<int>(widths.size())) ? widths.begin()[i] : 0.0f;
-        if (wi > 0.0f) fixed += wi; else ++flex;
-    }
-    const float avail = (row.right - row.left) - gap * static_cast<float>(n - 1);
-    const float flex_w = flex > 0 ? std::max(0.0f, (avail - fixed) / static_cast<float>(flex)) : 0.0f;
-
-    char id[32]{};
-    float x = row.left;
-    int i = 0;
-    for (std::wstring_view label : labels) {
-        const float wi = (i < static_cast<int>(widths.size()) && widths.begin()[i] > 0.0f) ? widths.begin()[i] : flex_w;
-        std::snprintf(id, sizeof(id), "%s%d", id_prefix, i);
-        draw_button(D2D1::RectF(x, row.top, x + wi, row.bottom), label, id, selected == i ? 5 : 0,
-                    [on_select, i]() { on_select(i); });
-        x += wi + gap;
-        ++i;
-    }
-}
-
-} // namespace lucent::win

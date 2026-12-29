@@ -1431,7 +1431,7 @@ int main() {
         const GuardPrompt cp = GuardEngine::checkin_prompt(disc, 1200);
         CHECK(cp.checkin);
         CHECK(cp.title == "Discord");
-        CHECK(cp.meta == "20 / 60 min");
+        CHECK(cp.meta == "20 of 60 min");
         CHECK(cp.message == "40 minutes left today.");
         CHECK(cp.meter_used_sec == 1200 && cp.meter_limit_sec == 3600 && cp.meter_step_sec == 600);
         CHECK(GuardEngine::checkin_prompt(disc, 3540).message == "1 minute left today.");
@@ -1445,7 +1445,7 @@ int main() {
         CHECK(at_limit.verdict == GuardVerdict::Block);
         const GuardPrompt bp = GuardEngine::block_prompt(at_limit, "Discord", idle, 600, "Sound is muted.");
         CHECK(!bp.checkin);
-        CHECK(bp.meta == "60 / 60 min");
+        CHECK(bp.meta == "60 of 60 min");
         CHECK(bp.message == "Daily limit reached. Sound is muted.");
         CHECK(bp.meter_used_sec == 3600 && bp.meter_step_sec == 600);
 
@@ -1564,6 +1564,15 @@ int main() {
             CHECK(old_db.open(uri, /*seed_if_empty=*/false));
             const auto mt = old_db.load_telemetry("2026-12-21");
             CHECK(mt.clicks_total == 37 && mt.clicks_today == 5);
+
+            // Key counts from when only 30 keys were counted stay theirs; the others start at zero and are kept
+            CHECK(sqlite3_exec(raw, "UPDATE telemetry_state SET key_heat_csv='7,0,9,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,140';",
+                               nullptr, nullptr, nullptr) == SQLITE_OK);
+            auto keys = old_db.load_telemetry("2026-12-21");
+            CHECK(keys.key_heat[0] == 7 && keys.key_heat[2] == 9 && keys.key_heat[29] == 140 && keys.key_heat[30] == 0 && keys.key_heat.back() == 0);
+            keys.key_heat.back() = 5;
+            CHECK(old_db.save_telemetry(keys));
+            CHECK(old_db.load_telemetry("2026-12-21").key_heat == keys.key_heat);
         }
         sqlite3_close(raw);
     }

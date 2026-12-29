@@ -154,6 +154,11 @@ private:
 };
 
 // Creates a Segoe UI text format with vertical centering and optional single-line ellipsis trimming.
+// Text in the cards that open over other apps, placed by its capitals like AppWindow::draw_cap; returns its baseline.
+float overlay_cap(ID2D1RenderTarget* rt, ID2D1SolidColorBrush* br, const std::wstring& s, float l, float y, float r,
+                  IDWriteTextFormat* fmt, D2D1_COLOR_F col);
+float overlay_text_w(IDWriteFactory* dwrite, IDWriteTextFormat* fmt, const std::wstring& s);
+
 Microsoft::WRL::ComPtr<IDWriteTextFormat> make_overlay_text_format(
     IDWriteFactory* dwrite, float size, DWRITE_FONT_WEIGHT weight,
     DWRITE_TEXT_ALIGNMENT align = DWRITE_TEXT_ALIGNMENT_LEADING, bool single_line = true);

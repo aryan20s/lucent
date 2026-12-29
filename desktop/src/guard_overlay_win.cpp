@@ -43,9 +43,9 @@ bool GuardOverlayWindow::create(HINSTANCE hInstance, ID2D1Factory* d2d_factory, 
     on_action_ = std::move(on_action);
 
     // Title and meta are one line each (ellipsis); the message may take two lines
-    fmt_title_ = make_overlay_text_format(dwrite_, 20.0f, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_LEADING, true);
-    fmt_meta_ = make_overlay_text_format(dwrite_, 13.5f, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_TRAILING, true);
-    fmt_body_ = make_overlay_text_format(dwrite_, 13.5f, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_LEADING, false);
+    fmt_title_ = make_overlay_text_format(dwrite_, 24.0f, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_LEADING, true);
+    fmt_meta_ = make_overlay_text_format(dwrite_, 13.0f, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_TRAILING, true);
+    fmt_body_ = make_overlay_text_format(dwrite_, 15.0f, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_LEADING, false);
     if (fmt_body_) fmt_body_->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_NEAR);
     fmt_btn_ = make_overlay_text_format(dwrite_, 13.0f, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_CENTER, true);
 
@@ -299,17 +299,6 @@ void GuardOverlayWindow::update_shield(const GuardShieldEvent& ev) {
     paint_layered();
 }
 
-float GuardOverlayWindow::text_width(IDWriteTextFormat* fmt, const std::wstring& s) const {
-    if (!dwrite_ || !fmt || s.empty()) return 0.0f;
-    ComPtr<IDWriteTextLayout> layout;
-    if (FAILED(dwrite_->CreateTextLayout(s.c_str(), static_cast<UINT32>(s.size()), fmt, 4096.0f, 64.0f, &layout)) || !layout) {
-        return static_cast<float>(s.size()) * 7.5f;
-    }
-    DWRITE_TEXT_METRICS m{};
-    layout->GetMetrics(&m);
-    return std::ceil(m.widthIncludingTrailingWhitespace);
-}
-
 float GuardOverlayWindow::text_height(IDWriteTextFormat* fmt, const std::wstring& s, float max_w) const {
     if (!dwrite_ || !fmt || s.empty()) return 0.0f;
     ComPtr<IDWriteTextLayout> layout;
@@ -329,21 +318,21 @@ void GuardOverlayWindow::layout_card() {
     message_w_ = PlatformWin::to_wide(p.message);
 
     // Message: under the title, beside the icon, at most two lines
-    const float text_w = kCardW - kPad * 2.0f - kIcon - 14.0f;
-    message_h_ = std::clamp(text_height(fmt_body_.Get(), message_w_, text_w), 18.0f, 40.0f);
-    const float header_h = std::max(kIcon, 28.0f + message_h_);
-    const bool meter = p.meter_limit_sec > 0;
-    card_h_ = kPad + header_h + (meter ? 18.0f + 6.0f : 0.0f) + kPad + kFooterH;
+    const float used_w = meta_w_.empty() ? 0.0f : std::min(160.0f, overlay_text_w(dwrite_, fmt_meta_.Get(), meta_w_)) + kGapItem;
+    const float text_w = kCardW - kPad * 2.0f - kIcon - 14.0f - used_w;
+    const float one_line = 15.0f * kLineBox;
+    message_h_ = std::clamp(text_height(fmt_body_.Get(), message_w_, text_w), one_line, one_line * 2.0f);
+    card_h_ = kPad + header_h() + (p.meter_limit_sec > 0 ? kGapPart + 6.0f : 0.0f) + kGapCard + kButtonH + kPad;
 
     card_buttons_.clear();
     const auto add = [&](std::wstring label, bool primary, GuardShieldAction act) {
-        const float w = std::max(96.0f, text_width(fmt_btn_.Get(), label) + 36.0f);
+        const float w = overlay_text_w(dwrite_, fmt_btn_.Get(), label) + 28.0f;
         card_buttons_.push_back(CardButton{std::move(label), w, primary, act});
     };
     if (p.checkin) {
         // Long names would crowd the footer: "Close" alone says the same
         std::wstring close = L"Close " + title_w_;
-        if (text_width(fmt_btn_.Get(), close) > 180.0f) close = L"Close";
+        if (overlay_text_w(dwrite_, fmt_btn_.Get(), close) > 180.0f) close = L"Close";
         add(std::move(close), true, GuardShieldAction::CheckinClose);
         add(L"Keep Using", false, GuardShieldAction::CheckinKeepUsing);
     } else {
@@ -352,6 +341,9 @@ void GuardOverlayWindow::layout_card() {
         add(L"Emergency Exit\u2026", false, GuardShieldAction::EmergencyExit);
     }
 }
+
+// The icon, beside the title over a message of one or two lines
+float GuardOverlayWindow::header_h() const noexcept { return kIcon + message_h_ - 15.0f * kLineBox; }
 
 void GuardOverlayWindow::bring_to_front() {
     if (!visible_ || !hwnd_) return;
@@ -437,11 +429,9 @@ void GuardOverlayWindow::render_into(ID2D1RenderTarget* rt, float w_dip, float h
         rt->FillRectangle(full, br.Get());
     }
 
-    // Subtle dark sapphire frosted tint + crisp edge rim over the blurred app
+    // A dark tint over the blurred app
     br->SetColor(rgba(6, 13, 26, 0.42f));
     rt->FillRectangle(full, br.Get());
-    br->SetColor(rgba(164, 206, 255, 0.22f));
-    rt->DrawRectangle(D2D1::RectF(0.5f, 0.5f, w_dip - 0.5f, h_dip - 0.5f), br.Get(), 1.0f);
 
     // Layer 2: Existing Guard Shield dialog floating cleanly centered above the blur!
     const float cx = w_dip * 0.5f;
@@ -454,74 +444,49 @@ void GuardOverlayWindow::render_into(ID2D1RenderTarget* rt, float w_dip, float h
         std::floor(cx - kCardW * 0.5f), std::floor(cy - card_h_ * 0.5f),
         std::floor(cx + kCardW * 0.5f), std::floor(cy - card_h_ * 0.5f) + card_h_);
 
-    // Soft elevation shadow
-    for (int i = 3; i >= 1; --i) {
-        const float exp = static_cast<float>(i) * 4.0f;
-        D2D1_RECT_F sh = D2D1::RectF(card.left - exp, card.top - exp + 6.0f, card.right + exp, card.bottom + exp + 6.0f);
-        br->SetColor(rgba(2, 6, 14, 0.18f));
-        rt->FillRoundedRectangle(D2D1::RoundedRect(sh, 16.0f + exp * 0.5f, 16.0f + exp * 0.5f), br.Get());
-    }
+    br->SetColor(kPanel);
+    rt->FillRoundedRectangle(D2D1::RoundedRect(card, kCardRadius, kCardRadius), br.Get());
 
-    // Dark sapphire modal surface
-    br->SetColor(rgba(14, 24, 42, 0.96f));
-    rt->FillRoundedRectangle(D2D1::RoundedRect(card, 14.0f, 14.0f), br.Get());
-    br->SetColor(rgba(164, 206, 255, 0.36f));
-    rt->DrawRoundedRectangle(inset_rrect(card, 14.0f, 1.2f), br.Get(), 1.2f);
-
-    // Header: icon, then the title with its meta on one line and the message under them
-    const D2D1_RECT_F icon_box = D2D1::RectF(card.left + kPad, card.top + kPad, card.left + kPad + kIcon, card.top + kPad + kIcon);
+    // The icon, then the title over the message, with how much is used at the right
+    const float top = card.top + kPad;
+    const D2D1_RECT_F icon_box = D2D1::RectF(card.left + kPad, top, card.left + kPad + kIcon, top + kIcon);
     draw_icon(rt, br.Get(), icon_box);
-
-    const float tl = icon_box.right + 14.0f;
-    const float tr = card.right - kPad;
-    const float meta_w = meta_w_.empty() ? 0.0f : std::min(160.0f, text_width(fmt_meta_.Get(), meta_w_));
-    if (!meta_w_.empty()) {
-        br->SetColor(rgba(188, 214, 242, 0.90f));
-        rt->DrawText(meta_w_.c_str(), static_cast<UINT32>(meta_w_.size()), fmt_meta_.Get(),
-                     D2D1::RectF(tr - meta_w, card.top + kPad + 2.0f, tr, card.top + kPad + 26.0f), br.Get());
-    }
+    const float tl = icon_box.right + 14.0f, tr = card.right - kPad;
+    const float meta_w = meta_w_.empty() ? 0.0f : std::min(160.0f, overlay_text_w(dwrite_, fmt_meta_.Get(), meta_w_));
+    overlay_cap(rt, br.Get(), meta_w_, tr - meta_w, top + (kIcon - kCap13) * 0.5f, tr, fmt_meta_.Get(), kTextSecondary);
+    const float base = overlay_cap(rt, br.Get(), title_w_, tl, top, tr - (meta_w > 0.0f ? meta_w + kGapItem : 0.0f), fmt_title_.Get(), kTextPrimary);
+    const float my = base + kGapItem + kCap15 - 15.0f * kAscent;
     br->SetColor(kTextPrimary);
-    rt->DrawText(title_w_.c_str(), static_cast<UINT32>(title_w_.size()), fmt_title_.Get(),
-                 D2D1::RectF(tl, card.top + kPad, tr - (meta_w > 0.0f ? meta_w + 12.0f : 0.0f), card.top + kPad + 26.0f), br.Get());
-    br->SetColor(kTextSecondary);
     rt->DrawText(message_w_.c_str(), static_cast<UINT32>(message_w_.size()), fmt_body_.Get(),
-                 D2D1::RectF(tl, card.top + kPad + 28.0f, tr, card.top + kPad + 28.0f + message_h_), br.Get());
+                 D2D1::RectF(tl, my, tr - (meta_w > 0.0f ? meta_w + kGapItem : 0.0f), my + message_h_ + 1.0f), br.Get());
 
-    // Meter under the header, full card width
     if (current_.prompt.meter_limit_sec > 0) {
-        const float header_h = std::max(kIcon, 28.0f + message_h_);
-        const float my = card.top + kPad + header_h + 18.0f;
-        draw_meter(rt, br.Get(), D2D1::RectF(card.left + kPad, my, card.right - kPad, my + 6.0f));
+        const float bar = top + header_h() + kGapPart;
+        draw_meter(rt, br.Get(), D2D1::RectF(card.left + kPad, bar, card.right - kPad, bar + 6.0f));
     }
 
-    // Footer divider: edge to edge, like the app's dialog footers
-    const float fy = card.bottom - kFooterH;
-    br->SetColor(rgba(164, 206, 255, 0.14f));
-    rt->DrawLine(D2D1::Point2F(card.left + 1.0f, fy), D2D1::Point2F(card.right - 1.0f, fy), br.Get(), 1.0f);
-
-    // Buttons (KDE HIG trailing alignment, primary first), on the same 22 right edge as the text
-    const float by1 = card.bottom - 47.0f;
-    const float by2 = card.bottom - 13.0f;
-    float total = 0.0f;
-    for (const auto& b : card_buttons_) total += b.width;
-    total += 8.0f * static_cast<float>(card_buttons_.empty() ? 0 : card_buttons_.size() - 1);
+    // Buttons at the right, the main one first
+    const float by = card.bottom - kPad - kButtonH;
+    float total = -kGapTight;
+    for (const auto& b : card_buttons_) total += b.width + kGapTight;
     float bx = card.right - kPad - total;
     // Registration order = keyboard focus order
     for (const auto& b : card_buttons_) {
-        const D2D1_RECT_F r = D2D1::RectF(bx, by1, bx + b.width, by2);
-        bx += b.width + 8.0f;
+        const D2D1_RECT_F r = D2D1::RectF(bx, by, bx + b.width, by + kButtonH);
+        const D2D1_ROUNDED_RECT shape = D2D1::RoundedRect(r, kCtlRadius, kCtlRadius);
+        bx += b.width + kGapTight;
         const int i = buttons_.count();
-        const bool hov = buttons_.hovered(i);
-        const bool foc = buttons_.focused(i);
-        if (b.primary) {
-            br->SetColor(hov ? rgba(74, 152, 238, 0.96f) : rgba(52, 128, 218, 0.92f));
-        } else {
-            br->SetColor(hov ? rgba(54, 78, 114, 0.85f) : rgba(34, 52, 80, 0.72f));
+        br->SetColor(b.primary ? kPrimary : kButton);
+        rt->FillRoundedRectangle(shape, br.Get());
+        if (buttons_.hovered(i)) {
+            br->SetColor(rgba(255, 255, 255, 0.07f));
+            rt->FillRoundedRectangle(shape, br.Get());
         }
-        rt->FillRoundedRectangle(D2D1::RoundedRect(r, 8.0f, 8.0f), br.Get());
-        br->SetColor(foc ? kAccentCyan : (b.primary ? rgba(164, 218, 255, 0.55f) : rgba(164, 206, 255, 0.24f)));
-        rt->DrawRoundedRectangle(inset_rrect(r, 8.0f, foc ? 1.5f : 1.0f), br.Get(), foc ? 1.5f : 1.0f);
-        br->SetColor(kTextPrimary);
+        if (buttons_.focused(i)) {
+            br->SetColor(kFocusRing);
+            rt->DrawRoundedRectangle(inset_rrect(r, kCtlRadius, 1.5f), br.Get(), 1.5f);
+        }
+        br->SetColor(b.primary ? kKnob : kTextPrimary);
         rt->DrawText(b.label.c_str(), static_cast<UINT32>(b.label.size()), fmt_btn_.Get(), r, br.Get());
         // Hit rects live in window space, so undo the card's animation transform
         D2D1::Matrix3x2F m;
@@ -538,7 +503,7 @@ void GuardOverlayWindow::render_into(ID2D1RenderTarget* rt, float w_dip, float h
 void GuardOverlayWindow::draw_icon(ID2D1RenderTarget* rt, ID2D1SolidColorBrush* br, D2D1_RECT_F box) {
     const bool checkin = current_.prompt.checkin;
     br->SetColor(checkin ? rgba(255, 210, 122, 0.12f) : rgba(244, 108, 138, 0.14f));
-    rt->FillRoundedRectangle(D2D1::RoundedRect(box, 10.0f, 10.0f), br);
+    rt->FillRoundedRectangle(D2D1::RoundedRect(box, kCtlRadius, kCtlRadius), br);
 
     // 22 DIP glyph from a 24-unit drawing, centred in the box
     D2D1::Matrix3x2F base;

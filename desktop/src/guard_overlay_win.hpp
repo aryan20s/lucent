@@ -79,7 +79,7 @@ private:
 
     void capture_and_blur_rect(RECT screen_rc);
     void layout_card();
-    float text_width(IDWriteTextFormat* fmt, const std::wstring& s) const;
+    float header_h() const noexcept;
     float text_height(IDWriteTextFormat* fmt, const std::wstring& s, float max_w) const;
     void step_animation();
     void paint_layered();
@@ -111,10 +111,9 @@ private:
     POINT pos_{0, 0};
     float overlay_w_dip_ = 520.0f;
     float overlay_h_dip_ = 280.0f;
-    static constexpr float kCardW = 468.0f;
-    static constexpr float kPad = 22.0f;
+    static constexpr float kCardW = 548.0f;
+    static constexpr float kPad = 28.0f;
     static constexpr float kIcon = 40.0f;
-    static constexpr float kFooterH = 60.0f;
 
     // 8x downscaled + 4px Gaussian blurred backdrop (premultiplied BGRA)
     int blur_w_ = 0;

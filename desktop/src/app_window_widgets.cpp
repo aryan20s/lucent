@@ -7,44 +7,50 @@ namespace lucent::win {
 using namespace lucent::ui::theme;
 using namespace lucent::win::detail;
 // ============================================================================
-// ZERO-ALLOCATION DRAWING PRIMITIVES
+// DRAWING PRIMITIVES
 // ============================================================================
 
-void AppWindow::fill_cached_grad_rrect(D2D1_RECT_F r, float rad, ID2D1LinearGradientBrush* grad) {
-    if (!grad) return;
-    grad->SetStartPoint(D2D1::Point2F(0.0f, r.top));
-    grad->SetEndPoint(D2D1::Point2F(0.0f, r.bottom));
-    dc_->FillRoundedRectangle(D2D1::RoundedRect(r, rad, rad), grad);
-}
-
-void AppWindow::draw_glass_card(D2D1_RECT_F r, float rad) {
-    fill_cached_grad_rrect(r, rad, grad_card_.Get());
-    const D2D1_ROUNDED_RECT rim = inset_rrect(r, rad, 1.0f);
-    if (grad_card_rim_) {
-        const float falloff = std::max(rad * 1.35f, 12.0f);
-        grad_card_rim_->SetStartPoint(D2D1::Point2F(0.0f, r.top));
-        grad_card_rim_->SetEndPoint(D2D1::Point2F(0.0f, r.top + falloff));
-        dc_->DrawRoundedRectangle(rim, grad_card_rim_.Get(), 1.0f);
-    } else {
-        brush_->SetColor(kCardBorder);
-        dc_->DrawRoundedRectangle(rim, brush_.Get(), 1.0f);
-    }
-}
-
-void AppWindow::draw_glass_well(D2D1_RECT_F r, bool highlight, float rad) {
-    brush_->SetColor(kWellBg);
+void AppWindow::fill_rrect(D2D1_RECT_F r, float rad, D2D1_COLOR_F col) {
+    brush_->SetColor(col);
     dc_->FillRoundedRectangle(D2D1::RoundedRect(r, rad, rad), brush_.Get());
-    const float sw = highlight ? 1.4f : 1.0f;
-    brush_->SetColor(highlight ? kWellFocus : kWellBorder);
-    dc_->DrawRoundedRectangle(inset_rrect(r, rad, sw), brush_.Get(), sw);
 }
 
-void AppWindow::draw_pill(D2D1_RECT_F r, std::wstring_view txt, D2D1_COLOR_F bg, D2D1_COLOR_F fg) {
+void AppWindow::draw_card(D2D1_RECT_F r) { fill_rrect(r, kCardRadius, kCard); }
+
+// Something that opens over the page: opaque.
+void AppWindow::draw_panel(D2D1_RECT_F r) { fill_rrect(r, kCardRadius, kPanel); }
+
+void AppWindow::draw_field_box(D2D1_RECT_F r, bool focus) {
+    fill_rrect(r, kCtlRadius, kFieldFill);
+    if (!focus) return;
+    brush_->SetColor(kFocusRing);
+    dc_->DrawRoundedRectangle(inset_rrect(r, kCtlRadius, 1.5f), brush_.Get(), 1.5f);
+}
+
+// A one-pixel line between two rows of a list.
+void AppWindow::draw_line(float l, float r, float y) {
+    const float px = 96.0f / dpi_, top = std::floor(y * dpi_ / 96.0f) * px;
+    brush_->SetColor(kLine);
+    dc_->FillRectangle(D2D1::RectF(l, top, r, top + px), brush_.Get());
+}
+
+void AppWindow::draw_dot(float l, float mid, D2D1_COLOR_F col) {
+    fill_rrect(D2D1::RectF(l, mid - 5.0f, l + 10.0f, mid + 5.0f), 3.0f, col);
+}
+
+void AppWindow::draw_bar(D2D1_RECT_F r, float ratio, D2D1_COLOR_F col) {
     const float rad = (r.bottom - r.top) * 0.5f;
-    brush_->SetColor(bg);
-    dc_->FillRoundedRectangle(D2D1::RoundedRect(r, rad, rad), brush_.Get());
-    draw_text(txt, r, fmt_small_center_.Get(), fg);
+    fill_rrect(r, rad, kTrack);
+    if (ratio > 0.005f) fill_rrect(D2D1::RectF(r.left, r.top, r.left + std::max(rad * 2.0f, (r.right - r.left) * std::min(ratio, 1.0f)), r.bottom), rad, col);
 }
+
+// A small label for a state, like Partial or Due Today. Its colour is the text's, at 17% behind it.
+void AppWindow::draw_pill(D2D1_RECT_F r, std::wstring_view txt, D2D1_COLOR_F col) {
+    fill_rrect(r, kCtlRadius, D2D1_COLOR_F{col.r, col.g, col.b, 0.17f});
+    draw_text(txt, r, fmt_small_center_.Get(), col);
+}
+
+float AppWindow::pill_w(std::wstring_view txt) { return std::ceil(measure_text_w(txt, fmt_small_center_.Get())) + 20.0f; }
 
 void AppWindow::draw_text(std::wstring_view s, D2D1_RECT_F r, IDWriteTextFormat* fmt, D2D1_COLOR_F col) {
     if (s.empty()) return;
@@ -56,37 +62,73 @@ void AppWindow::draw_text(std::wstring_view s, D2D1_RECT_F r, IDWriteTextFormat*
     }
 }
 
-void AppWindow::draw_inline_message(D2D1_RECT_F r, std::wstring_view msg, int severity) {
-    D2D1_COLOR_F bg = rgba(68, 160, 255, 0.14f);
-    D2D1_COLOR_F rim = rgba(130, 206, 255, 0.45f);
-    if (severity == 1) { bg = kWarnBg; rim = kWarnRim; }
-    else if (severity == 2) { bg = kNegBg; rim = kNegRim; }
-    else if (severity == 3) { bg = kPosBg; rim = kPosRim; }
-
-    brush_->SetColor(bg);
-    dc_->FillRoundedRectangle(D2D1::RoundedRect(r, kCornerRadius, kCornerRadius), brush_.Get());
-    brush_->SetColor(rim);
-    dc_->DrawRoundedRectangle(inset_rrect(r, kCornerRadius, 1.0f), brush_.Get(), 1.0f);
-    draw_text(msg, D2D1::RectF(r.left + 12.0f, r.top, r.right - 12.0f, r.bottom), fmt_small_.Get(), kTextPrimary);
+// One line of text whose capitals begin at `y`, so a gap above or below it is the gap one sees. Returns its baseline.
+float AppWindow::draw_cap(std::wstring_view s, float l, float y, float r, IDWriteTextFormat* fmt, D2D1_COLOR_F col) {
+    const float size = fmt->GetFontSize(), base = y + std::round(size * 0.7f), top = base - size * kAscent;
+    if (r > l) draw_text(s, D2D1::RectF(l, top, r, top + size * kLineBox), fmt, col);
+    return base;
 }
 
-void AppWindow::draw_placeholder_message(
-    D2D1_RECT_F r, std::wstring_view title, std::wstring_view desc,
-    std::wstring_view action_label, const char* action_id, std::function<void()> on_action) {
-    const float cx = (r.left + r.right) * 0.5f;
-    const float cy = r.top + (r.bottom - r.top) * 0.5f;
-    const bool has_btn = (!action_label.empty() && action_id && on_action);
-    const float top_y = std::floor(cy - (has_btn ? 40.0f : 20.0f));
+// The same, centered on `mid`: for a row's name, value or time.
+void AppWindow::draw_mid(std::wstring_view s, float l, float mid, float r, IDWriteTextFormat* fmt, D2D1_COLOR_F col) {
+    draw_cap(s, l, mid - std::round(fmt->GetFontSize() * 0.7f) * 0.5f, r, fmt, col);
+}
 
-    draw_text(title, D2D1::RectF(r.left + 20.0f, top_y, r.right - 20.0f, top_y + 22.0f), fmt_small_center_.Get(), kTextPrimary);
-    draw_text(desc, D2D1::RectF(r.left + 24.0f, top_y + 22.0f, r.right - 24.0f, top_y + 42.0f), fmt_small_center_.Get(), kTextMuted);
-    if (has_btn) {
-        const float bw = std::clamp(static_cast<float>(action_label.size()) * 7.8f + 34.0f, 128.0f, 220.0f);
-        draw_button(D2D1::RectF(std::floor(cx - bw * 0.5f), top_y + 48.0f, std::floor(cx + bw * 0.5f), top_y + 48.0f + kButtonH),
-                    action_label, action_id, 0, std::move(on_action));
+// Text over several lines, from its first capitals to its last baseline. Returns that baseline.
+float AppWindow::draw_wrapped_cap(std::wstring_view s, float l, float y, float r, IDWriteTextFormat* fmt, D2D1_COLOR_F col) {
+    if (s.empty()) return y;
+    const float size = fmt->GetFontSize();
+    return y + std::round(size * 0.7f) - size * kAscent + draw_text_wrapped(s, l, y + std::round(size * 0.7f) - size * kAscent, r - l, fmt, col) - size * (kLineBox - kAscent);
+}
+
+float AppWindow::wrapped_cap_h(std::wstring_view s, float w, IDWriteTextFormat* fmt) {
+    if (s.empty()) return 0.0f;
+    const float size = fmt->GetFontSize();
+    return std::round(size * 0.7f) - size * kAscent + measure_text_wrapped(s, w, fmt) - size * (kLineBox - kAscent);
+}
+
+// A row's name over its details, 32 high in all and centered on `mid`. Details may begin with an amber or pink part.
+void AppWindow::draw_two_lines(float l, float mid, float r, std::wstring_view name, std::wstring_view lead, D2D1_COLOR_F lead_col, std::wstring_view details) {
+    const float y = mid - kTwoLines * 0.5f;
+    draw_cap(name, l, y, r, fmt_body_.Get(), kTextPrimary);
+    const float dy = y + kCap15 + kGapItem;
+    if (!lead.empty()) {
+        draw_cap(lead, l, dy, r, fmt_small_.Get(), lead_col);
+        l += std::ceil(measure_text_w(lead, fmt_small_.Get())) + 10.0f;
     }
+    if (l < r - 8.0f) draw_cap(details, l, dy, r, fmt_small_.Get(), kTextSecondary);
 }
 
+namespace {
+
+D2D1_COLOR_F message_color(int severity) {
+    return severity == 1 ? kWarnBg : severity == 2 ? kNegBg : severity == 3 ? kPosBg : kInfoBg;
+}
+
+} // namespace
+
+// Inline message that wraps; returns its height.
+float AppWindow::draw_message(float l, float y, float r, std::wstring_view msg, int severity) {
+    const float h = message_h(msg, r - l);
+    fill_rrect(D2D1::RectF(l, y, r, y + h), kCtlRadius, message_color(severity));
+    draw_wrapped_cap(msg, l + 14.0f, y + 16.0f, r - 14.0f, fmt_wrap_body_.Get(), kTextPrimary);
+    return h;
+}
+
+float AppWindow::message_h(std::wstring_view msg, float w) { return std::round(wrapped_cap_h(msg, w - 28.0f, fmt_wrap_body_.Get())) + 32.0f; }
+
+// An empty list: what is missing, what to do about it, and the one button for it. Returns the y below.
+float AppWindow::draw_empty(float l, float y, float r, std::wstring_view title, std::wstring_view desc,
+                            std::wstring_view action, const char* id, std::function<void()> on_action) {
+    draw_cap(title, l, y, r, fmt_body_.Get(), kTextPrimary);
+    y += kCap15 + kGapItem;
+    draw_cap(desc, l, y, r, fmt_small_.Get(), kTextSecondary);
+    y += kCap13;
+    if (action.empty()) return y;
+    y += kGapCard;
+    draw_button(D2D1::RectF(l, y, l + button_w(action), y + kButtonH), action, id, kBtn, std::move(on_action));
+    return y + kButtonH;
+}
 AppWindow::FieldLayout& AppWindow::field_layout(TextFieldId id, const std::wstring& value, float room) {
     FieldLayout& fl = field_layouts_[static_cast<int>(id)];
     if (fl.layout && fl.text == value && std::abs(fl.room - room) < 0.5f) return fl;
@@ -115,7 +157,7 @@ D2D1_RECT_F field_text_rect(const D2D1_RECT_F& r, float trail) {
 
 // Match patterns run long, so their fields wrap and grow: all of a pattern can be read and edited.
 float AppWindow::rule_field_height(TextFieldId id, float width, float one_line_h) {
-    return wrapped_field_height(id, *rule_field_buffer(id), width, one_line_h, 16.0f, rule_field_trail(id));
+    return wrapped_field_height(id, *rule_field_buffer(id), width, one_line_h, 12.0f, rule_field_trail(id));
 }
 
 bool AppWindow::field_wraps(TextFieldId id) noexcept {
@@ -133,7 +175,7 @@ void AppWindow::draw_text_input(D2D1_RECT_F r, TextFieldId id, const std::wstrin
     const D2D1_RECT_F tr = field_text_rect(r, trail);
     const float room = tr.right - tr.left;
     FieldLayout& fl = field_layout(id, value, room);
-    if (!field_bare_ || foc) draw_glass_well(r, foc, kCornerRadius);
+    if (!field_bare_ || foc) draw_field_box(r, foc);
 
     // The cursor, in the text's own coordinates
     DWRITE_HIT_TEST_METRICS cm{};
@@ -154,7 +196,8 @@ void AppWindow::draw_text_input(D2D1_RECT_F r, TextFieldId id, const std::wstrin
         reveal_focus_ = false;
         const float line_top = fl.y + cy;
         const float above = modal_body_clip_.top - (std::min(line_top, line_top - fl.y + r.top) - 24.0f);
-        const float below = (line_top + cm.height + 16.0f) - modal_body_clip_.bottom;
+        const float under = modal_submit_attempted_ ? 100.0f : 16.0f; // with what is wrong with it
+        const float below = (line_top + cm.height + under) - modal_body_clip_.bottom;
         if (above > 0.0f || below > 0.0f) {
             modal_scroll_target_ = std::max(0.0f, modal_scroll_y_ + (above > 0.0f ? -above : below));
             animating_ = animations_enabled();
@@ -174,7 +217,7 @@ void AppWindow::draw_text_input(D2D1_RECT_F r, TextFieldId id, const std::wstrin
             fl.layout->HitTestTextRange(from, len, fl.x, fl.y, nullptr, 0, &n);
             std::vector<DWRITE_HIT_TEST_METRICS> parts(n);
             if (n > 0 && SUCCEEDED(fl.layout->HitTestTextRange(from, len, fl.x, fl.y, parts.data(), n, &n))) {
-                brush_->SetColor(rgba(84, 174, 255, 0.36f));
+                brush_->SetColor(kSelection);
                 for (const auto& p : parts) dc_->FillRectangle(D2D1::RectF(p.left, p.top, p.left + p.width, p.top + p.height), brush_.Get());
             }
         }
@@ -195,162 +238,168 @@ void AppWindow::draw_button_dyn(D2D1_RECT_F r, std::wstring_view label, const st
     draw_button(r, label, id.c_str(), style, std::move(on_click), enabled);
 }
 
+float AppWindow::button_w(std::wstring_view label) { return std::ceil(measure_text_w(label, fmt_small_center_.Get())) + 28.0f; }
+
 void AppWindow::draw_button(D2D1_RECT_F r, std::wstring_view label, const char* id, int style, std::function<void()> on_click, bool enabled) {
     const uint64_t hk = hash_cstr(id);
     const float h = enabled ? hover_amount(hk) : 0.0f;
     const bool down = enabled && (pressed_btn_hash_ == hk) && pt_in_rect(mouse_x_, mouse_y_, r);
-    const float rad = kCornerRadius;
 
-    if (!enabled) {
-        brush_->SetColor(rgba(120, 150, 190, 0.08f));
-        dc_->FillRoundedRectangle(D2D1::RoundedRect(r, rad, rad), brush_.Get());
-        brush_->SetColor(rgba(160, 196, 232, 0.14f));
-        dc_->DrawRoundedRectangle(inset_rrect(r, rad, 1.0f), brush_.Get(), 1.0f);
-        draw_text(label, r, fmt_small_center_.Get(), kTextMuted);
-        D2D1_RECT_F hr = clip_hit_rect(r);
-        if (hr.right > hr.left) buttons_.push_back(HitButton{hr, hk, std::move(on_click), false});
-        return;
+    D2D1_COLOR_F bg = kButton, fg = kTextPrimary;
+    bool bold = true;
+    switch (style) {
+    case kBtnPrimary:    bg = kPrimary; fg = kKnob; break;
+    case kBtnDelete:     bg = kDelete; fg = kKnob; break;
+    case kBtnDeleteSoft: bg = kDeleteSoft; fg = kDeleteText; break;
+    case kBtnOn:         bg = kSegOn; break;
+    case kBtnQuiet:
+    case kBtnSeg:        bg = rgba(255, 255, 255, 0.0f); fg = lerp_col(kTextSecondary, kTextPrimary, h); bold = false; break;
+    default: break;
     }
+    if (!enabled) { if (bg.a > 0.0f) bg = kButtonOff; fg = kTextMuted; }
+    if (bg.a > 0.0f) fill_rrect(r, kCtlRadius, bg);
+    if (down) fill_rrect(r, kCtlRadius, rgba(0, 8, 22, 0.24f));
+    else if (h > 0.01f) fill_rrect(r, kCtlRadius, rgba(255, 255, 255, 0.07f * h));
 
-    if (style == 1) {
-        fill_cached_grad_rrect(r, rad, grad_jewel_.Get());
-        if (down) { brush_->SetColor(rgba(0, 12, 32, 0.22f)); dc_->FillRoundedRectangle(D2D1::RoundedRect(r, rad, rad), brush_.Get()); }
-        else if (h > 0.01f) { brush_->SetColor(rgba(220, 244, 255, 0.14f * h)); dc_->FillRoundedRectangle(D2D1::RoundedRect(r, rad, rad), brush_.Get()); }
-        brush_->SetColor(lerp_col(kJewelRim, rgba(226, 246, 255, 0.88f), h));
-        dc_->DrawRoundedRectangle(inset_rrect(r, rad, 1.0f), brush_.Get(), 1.0f);
-    } else if (style == 2) {
-        fill_cached_grad_rrect(r, rad, grad_emerald_.Get());
-        if (down) { brush_->SetColor(rgba(0, 24, 18, 0.22f)); dc_->FillRoundedRectangle(D2D1::RoundedRect(r, rad, rad), brush_.Get()); }
-        else if (h > 0.01f) { brush_->SetColor(rgba(210, 255, 242, 0.14f * h)); dc_->FillRoundedRectangle(D2D1::RoundedRect(r, rad, rad), brush_.Get()); }
-        brush_->SetColor(lerp_col(kEmeraldRim, rgba(206, 255, 242, 0.88f), h));
-        dc_->DrawRoundedRectangle(inset_rrect(r, rad, 1.0f), brush_.Get(), 1.0f);
-    } else if (style == 3) {
-        fill_cached_grad_rrect(r, rad, grad_crimson_.Get());
-        if (down) { brush_->SetColor(rgba(24, 0, 8, 0.22f)); dc_->FillRoundedRectangle(D2D1::RoundedRect(r, rad, rad), brush_.Get()); }
-        else if (h > 0.01f) { brush_->SetColor(rgba(255, 210, 220, 0.12f * h)); dc_->FillRoundedRectangle(D2D1::RoundedRect(r, rad, rad), brush_.Get()); }
-        brush_->SetColor(kCrimsonRim);
-        dc_->DrawRoundedRectangle(inset_rrect(r, rad, 1.0f), brush_.Get(), 1.0f);
-    } else if (style == 4) {
-        if (h > 0.01f) { brush_->SetColor(rgba(210, 236, 255, 0.09f * h)); dc_->FillRoundedRectangle(D2D1::RoundedRect(r, rad, rad), brush_.Get()); }
-    } else if (style == 5) {
-        // Cohesive segmented active option (KDE HIG: reserve loud primary fill for commit actions)
-        brush_->SetColor(kSegActiveBg);
-        dc_->FillRoundedRectangle(D2D1::RoundedRect(r, rad, rad), brush_.Get());
-        if (h > 0.01f) { brush_->SetColor(rgba(214, 238, 255, 0.08f * h)); dc_->FillRoundedRectangle(D2D1::RoundedRect(r, rad, rad), brush_.Get()); }
-        brush_->SetColor(kSegActiveRim);
-        dc_->DrawRoundedRectangle(inset_rrect(r, rad, 1.1f), brush_.Get(), 1.1f);
-    } else if (style == 6) {
-        // Subtle red destructive action (KDE HIG: Icons for destructive actions)
-        brush_->SetColor(lerp_col(rgba(232, 76, 108, 0.08f), rgba(232, 76, 108, 0.24f), h));
-        dc_->FillRoundedRectangle(D2D1::RoundedRect(r, rad, rad), brush_.Get());
-        brush_->SetColor(lerp_col(rgba(255, 132, 156, 0.28f), rgba(255, 152, 174, 0.65f), h));
-        dc_->DrawRoundedRectangle(inset_rrect(r, rad, 1.0f), brush_.Get(), 1.0f);
+    if (style == kBtnAdd) { // last in a list, at its full width
+        const float mid = (r.top + r.bottom) * 0.5f, cx = r.left + 18.0f;
+        brush_->SetColor(fg);
+        dc_->DrawLine(D2D1::Point2F(cx - 5.0f, mid), D2D1::Point2F(cx + 5.0f, mid), brush_.Get(), 1.5f);
+        dc_->DrawLine(D2D1::Point2F(cx, mid - 5.0f), D2D1::Point2F(cx, mid + 5.0f), brush_.Get(), 1.5f);
+        draw_text(label, D2D1::RectF(r.left + 34.0f, r.top, r.right - 8.0f, r.bottom), fmt_label_.Get(), fg);
     } else {
-        fill_cached_grad_rrect(r, rad, grad_glass_.Get());
-        if (down) { brush_->SetColor(rgba(0, 12, 28, 0.24f)); dc_->FillRoundedRectangle(D2D1::RoundedRect(r, rad, rad), brush_.Get()); }
-        else if (h > 0.01f) { brush_->SetColor(rgba(214, 238, 255, 0.11f * h)); dc_->FillRoundedRectangle(D2D1::RoundedRect(r, rad, rad), brush_.Get()); }
-        brush_->SetColor(lerp_col(kGlassBtnBorder, rgba(210, 238, 255, 0.44f), h));
-        dc_->DrawRoundedRectangle(inset_rrect(r, rad, 1.0f), brush_.Get(), 1.0f);
+        draw_text(label, r, bold ? fmt_small_center_.Get() : fmt_small_mid_.Get(), fg);
     }
-
-    D2D1_COLOR_F tc = kTextPrimary;
-    if (style == 4) tc = lerp_col(kTextSecondary, kTextPrimary, h);
-    else if (style == 6) tc = lerp_col(kAccentPink, kTextPrimary, h * 0.4f);
-
-    if (style == 4) {
-        draw_text(label, D2D1::RectF(r.left + 36.0f, r.top, r.right - 8.0f, r.bottom), fmt_body_.Get(), tc);
-    } else {
-        draw_text(label, r, fmt_small_center_.Get(), tc);
-    }
-    if (focused_btn_hash_ != 0 && focused_btn_hash_ == hk) {
-        // Keyboard focus ring, 2 px outside the button
+    if (enabled && focused_btn_hash_ != 0 && focused_btn_hash_ == hk) { // keyboard focus, 2 px outside
         brush_->SetColor(kFocusRing);
         dc_->DrawRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(r.left - 2.5f, r.top - 2.5f, r.right + 2.5f, r.bottom + 2.5f),
-                                                    rad + 2.5f, rad + 2.5f), brush_.Get(), 2.0f);
+                                                    kCtlRadius + 2.5f, kCtlRadius + 2.5f), brush_.Get(), 2.0f);
     }
-    D2D1_RECT_F hr = clip_hit_rect(r);
+    const D2D1_RECT_F hr = clip_hit_rect(r);
+    if (hr.right > hr.left) buttons_.push_back(HitButton{hr, hk, std::move(on_click), enabled});
+}
+
+// The × that ends a row, or closes a dialog: its cross ends at `right`.
+void AppWindow::draw_remove(float right, float mid, const std::string& id, std::function<void()> on_click) {
+    const uint64_t hk = hash_cstr(id.c_str());
+    const float h = hover_amount(hk), cx = right - 5.0f;
+    const D2D1_RECT_F r = D2D1::RectF(cx - 14.0f, mid - 16.0f, cx + 14.0f, mid + 16.0f);
+    if (h > 0.01f) fill_rrect(r, kCtlRadius, rgba(255, 255, 255, 0.08f * h));
+    brush_->SetColor(lerp_col(kTextSecondary, kTextPrimary, h));
+    dc_->DrawLine(D2D1::Point2F(cx - 4.5f, mid - 4.5f), D2D1::Point2F(cx + 4.5f, mid + 4.5f), brush_.Get(), 1.4f);
+    dc_->DrawLine(D2D1::Point2F(cx + 4.5f, mid - 4.5f), D2D1::Point2F(cx - 4.5f, mid + 4.5f), brush_.Get(), 1.4f);
+    if (focused_btn_hash_ != 0 && focused_btn_hash_ == hk) {
+        brush_->SetColor(kFocusRing);
+        dc_->DrawRoundedRectangle(inset_rrect(r, kCtlRadius, 2.0f), brush_.Get(), 2.0f);
+    }
+    const D2D1_RECT_F hr = clip_hit_rect(r);
     if (hr.right > hr.left) buttons_.push_back(HitButton{hr, hk, std::move(on_click), true});
 }
 
-void AppWindow::draw_toggle_row(D2D1_RECT_F r, std::wstring_view label, std::wstring_view sub, bool on, const char* id, std::function<void()> on_click) {
-    draw_glass_well(r, false, kCornerRadius);
-    if (sub.empty()) {
-        // One-line switch row: the label is centered on the row, level with the switch
-        draw_text(label, D2D1::RectF(r.left + kRowPadX, r.top, r.right - 80.0f, r.bottom), fmt_body_.Get(), kTextPrimary);
-    } else {
-        draw_text(label, D2D1::RectF(r.left + kRowPadX, r.top + 7.0f, r.right - 80.0f, r.top + 27.0f), fmt_body_.Get(), kTextPrimary);
-        draw_text(sub, D2D1::RectF(r.left + kRowPadX, r.top + 27.0f, r.right - 80.0f, r.bottom - 6.0f), fmt_small_.Get(), kTextMuted);
+// Buttons at the two ends of a line; when they do not fit side by side, they flow from the left onto more lines.
+// Returns the height used. With `draw` off it only measures.
+float AppWindow::button_row(float l, float y, float r, std::vector<RowButton> left, std::vector<RowButton> right, bool draw) {
+    const auto total = [&](const std::vector<RowButton>& v) {
+        float w = 0.0f;
+        for (const auto& b : v) w += button_w(b.label) + kGapTight;
+        return w;
+    };
+    const auto put = [&](RowButton& b, float x, float w, float at) {
+        if (draw) draw_button(D2D1::RectF(x, at, x + w, at + kButtonH), b.label, b.id, b.style, std::move(b.on_click), b.enabled);
+    };
+    const float rw = total(right);
+    if (total(left) + rw - kGapTight <= r - l + 0.5f) {
+        float x = l;
+        for (auto& b : left) { const float w = button_w(b.label); put(b, x, w, y); x += w + kGapTight; }
+        x = r - rw + kGapTight;
+        for (auto& b : right) { const float w = button_w(b.label); put(b, x, w, y); x += w + kGapTight; }
+        return kButtonH;
     }
+    const float top = y;
+    float x = l;
+    std::reverse(right.begin(), right.end()); // the main action first
+    for (auto* v : {&right, &left}) {
+        for (auto& b : *v) {
+            const float w = std::min(button_w(b.label), r - l);
+            if (x > l && x + w > r + 0.5f) { x = l; y += kButtonH + kGapTight; }
+            put(b, x, w, y);
+            x += w + kGapTight;
+        }
+    }
+    return y + kButtonH - top;
+}
 
-    // True KDE HIG Switch control (instant-apply pill track + sliding circular thumb; state clear via position + fill)
-    const uint64_t hk = hash_cstr(id);
+float AppWindow::segmented_w(std::span<const std::wstring_view> labels) {
+    float w = 0.0f;
+    for (const std::wstring_view s : labels) w += button_w(s);
+    return w;
+}
+
+void AppWindow::draw_segmented(D2D1_RECT_F row, std::span<const std::wstring_view> labels, int selected, const char* id_prefix, std::function<void(int)> on_select) {
+    if (labels.empty()) return;
+    fill_rrect(row, kCtlRadius, kSegTrack);
+    float need = 0.0f, widest = 0.0f;
+    for (const std::wstring_view s : labels) { const float w = button_w(s); need += w; widest = std::max(widest, w); }
+    const float n = static_cast<float>(labels.size()), avail = row.right - row.left, share = avail / n;
+    const bool equal = widest <= share + 12.0f;
+    char id[32]{};
+    float x = row.left;
+    int i = 0;
+    for (const std::wstring_view s : labels) {
+        const float w = equal ? share : button_w(s) + (avail - need) / n;
+        std::snprintf(id, sizeof(id), "%s%d", id_prefix, i);
+        draw_button(D2D1::RectF(x, row.top, x + w, row.bottom), s, id, selected == i ? kBtnOn : kBtnSeg, [on_select, i]() { on_select(i); });
+        x += w;
+        ++i;
+    }
+}
+
+void AppWindow::draw_switch(float right, float mid, bool on, const std::string& id, std::function<void()> on_click) {
+    const uint64_t hk = hash_cstr(id.c_str());
     const float h = hover_amount(hk);
-    const float sw = 44.0f, sh = 24.0f;
-    const float cy = (r.top + r.bottom) * 0.5f;
-    D2D1_RECT_F tr = D2D1::RectF(r.right - sw - kRowPadX, cy - sh * 0.5f, r.right - kRowPadX, cy + sh * 0.5f);
-    const float rad = sh * 0.5f;
-
-    brush_->SetColor(on ? lerp_col(rgba(48, 148, 240, 0.86f), rgba(74, 174, 255, 0.94f), h)
-                        : lerp_col(rgba(120, 156, 198, 0.22f), rgba(154, 192, 232, 0.32f), h));
-    dc_->FillRoundedRectangle(D2D1::RoundedRect(tr, rad, rad), brush_.Get());
-    brush_->SetColor(on ? kJewelRim : lerp_col(kWellBorder, rgba(190, 224, 255, 0.50f), h));
-    dc_->DrawRoundedRectangle(inset_rrect(tr, rad, 1.1f), brush_.Get(), 1.1f);
-
-    const float thumb_r = 8.5f;
-    const float kx = on ? (tr.right - rad) : (tr.left + rad);
-    brush_->SetColor(kTextPrimary);
-    dc_->FillEllipse(D2D1::Ellipse(D2D1::Point2F(kx, cy), thumb_r, thumb_r), brush_.Get());
-
-    D2D1_RECT_F hit = clip_hit_rect(D2D1::RectF(tr.left - 6.0f, r.top + 4.0f, r.right - 6.0f, r.bottom - 4.0f));
+    const D2D1_RECT_F tr = D2D1::RectF(right - 44.0f, mid - 12.0f, right, mid + 12.0f);
+    fill_rrect(tr, 12.0f, on ? kPrimary : kSwitchOff);
+    if (h > 0.01f) fill_rrect(tr, 12.0f, rgba(255, 255, 255, 0.08f * h));
+    brush_->SetColor(on ? kKnob : kTextSecondary);
+    dc_->FillEllipse(D2D1::Ellipse(D2D1::Point2F(on ? tr.right - 12.0f : tr.left + 12.0f, mid), 9.0f, 9.0f), brush_.Get());
+    const D2D1_RECT_F hit = clip_hit_rect(D2D1::RectF(tr.left - 8.0f, mid - 20.0f, tr.right + 8.0f, mid + 20.0f));
     if (hit.right > hit.left) buttons_.push_back(HitButton{hit, hk, std::move(on_click), true});
 }
 
-void AppWindow::draw_single_slider(D2D1_RECT_F r, SliderId id, std::wstring_view label, std::wstring_view value_str, float val, float lo, float hi) {
-    draw_text(label, D2D1::RectF(r.left, r.top, r.right, r.top + 16.0f), fmt_small_.Get(), kTextMuted);
-    draw_text(value_str, D2D1::RectF(r.left, r.top, r.right, r.top + 16.0f), fmt_mono_right_.Get(), kTextPrimary);
+void AppWindow::draw_slider_track(float l, float cy, float r, float from, float to) {
+    fill_rrect(D2D1::RectF(l, cy - 3.0f, r, cy + 3.0f), 3.0f, kTrack);
+    fill_rrect(D2D1::RectF(from, cy - 3.0f, std::max(from, to), cy + 3.0f), 3.0f, kAccentCyan);
+}
 
-    const float cy = r.top + 26.0f;
-    D2D1_RECT_F track = D2D1::RectF(r.left, cy - 2.0f, r.right, cy + 2.0f);
-    brush_->SetColor(rgba(160, 206, 255, 0.20f));
-    dc_->FillRoundedRectangle(D2D1::RoundedRect(track, 2.0f, 2.0f), brush_.Get());
+void AppWindow::draw_slider_knob(float x, float cy) {
+    brush_->SetColor(kKnob);
+    dc_->FillEllipse(D2D1::Ellipse(D2D1::Point2F(x, cy), 7.0f, 7.0f), brush_.Get());
+}
 
-    const float t = std::clamp((val - lo) / std::max(0.0001f, hi - lo), 0.0f, 1.0f);
-    const float kx = r.left + t * (r.right - r.left);
-    brush_->SetColor(kAccentCyan);
-    dc_->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(r.left, cy - 2.0f, kx, cy + 2.0f), 2.0f, 2.0f), brush_.Get());
-    dc_->FillEllipse(D2D1::Ellipse(D2D1::Point2F(kx, cy), 6.0f, 6.0f), brush_.Get());
-    brush_->SetColor(kTextPrimary);
-    dc_->DrawEllipse(D2D1::Ellipse(D2D1::Point2F(kx, cy), 6.0f, 6.0f), brush_.Get(), 1.1f);
-    D2D1_RECT_F hr = clip_hit_rect(track);
+// A label and its value over a track: kSliderH in all.
+void AppWindow::draw_single_slider(float l, float y, float r, SliderId id, std::wstring_view label, std::wstring_view value_str, float val, float lo, float hi) {
+    draw_cap(label, l, y, r, fmt_small_.Get(), kTextSecondary);
+    draw_cap(value_str, l, y, r, fmt_small_right_.Get(), kTextPrimary);
+    const float cy = y + kSliderH - 7.0f;
+    const float kx = l + 7.0f + std::clamp((val - lo) / std::max(0.0001f, hi - lo), 0.0f, 1.0f) * (r - l - 14.0f);
+    draw_slider_track(l, cy, r, l, kx);
+    draw_slider_knob(kx, cy);
+    const D2D1_RECT_F track = D2D1::RectF(l + 7.0f, cy - 3.0f, r - 7.0f, cy + 3.0f), hr = clip_hit_rect(track);
     if (hr.right > hr.left) sliders_.push_back(HitSlider{track, id, lo, hi, false});
 }
 
-void AppWindow::draw_dual_pitch_slider(D2D1_RECT_F r, const PadConfig& cfg) {
-    const std::wstring vbuf = std::format(L"{}\u2013{} Hz", static_cast<int>(cfg.min_hz), static_cast<int>(cfg.max_hz));
-    draw_text(L"Pitch range", D2D1::RectF(r.left, r.top, r.right, r.top + 16.0f), fmt_small_.Get(), kTextMuted);
-    draw_text(vbuf, D2D1::RectF(r.left, r.top, r.right, r.top + 16.0f), fmt_mono_right_.Get(), kAccentCyan);
-
-    const float cy = r.top + 26.0f;
-    const float lo = 120.0f, hi = 1100.0f;
-    D2D1_RECT_F track = D2D1::RectF(r.left, cy - 2.0f, r.right, cy + 2.0f);
-    brush_->SetColor(rgba(160, 206, 255, 0.20f));
-    dc_->FillRoundedRectangle(D2D1::RoundedRect(track, 2.0f, 2.0f), brush_.Get());
-
-    const float w = r.right - r.left;
-    const float x1 = r.left + ((cfg.min_hz - lo) / (hi - lo)) * w;
-    const float x2 = r.left + ((cfg.max_hz - lo) / (hi - lo)) * w;
-    brush_->SetColor(kAccentMint);
-    dc_->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(x1, cy - 2.0f, x2, cy + 2.0f), 2.0f, 2.0f), brush_.Get());
-    for (float kx : {x1, x2}) {
-        brush_->SetColor(kAccentCyan);
-        dc_->FillEllipse(D2D1::Ellipse(D2D1::Point2F(kx, cy), 6.2f, 6.2f), brush_.Get());
-        brush_->SetColor(kTextPrimary);
-        dc_->DrawEllipse(D2D1::Ellipse(D2D1::Point2F(kx, cy), 6.2f, 6.2f), brush_.Get(), 1.2f);
-    }
-    D2D1_RECT_F hr = clip_hit_rect(track);
+void AppWindow::draw_dual_pitch_slider(float l, float y, float r, const PadConfig& cfg) {
+    draw_cap(L"Pitch range", l, y, r, fmt_small_.Get(), kTextSecondary);
+    draw_cap(std::format(L"{} – {} Hz", static_cast<int>(cfg.min_hz), static_cast<int>(cfg.max_hz)), l, y, r, fmt_small_right_.Get(), kTextPrimary);
+    constexpr float lo = 120.0f, hi = 1100.0f;
+    const float cy = y + kSliderH - 7.0f, w = r - l - 14.0f;
+    const float x1 = l + 7.0f + ((cfg.min_hz - lo) / (hi - lo)) * w, x2 = l + 7.0f + ((cfg.max_hz - lo) / (hi - lo)) * w;
+    draw_slider_track(l, cy, r, x1, x2);
+    draw_slider_knob(x1, cy);
+    draw_slider_knob(x2, cy);
+    const D2D1_RECT_F track = D2D1::RectF(l + 7.0f, cy - 3.0f, r - 7.0f, cy + 3.0f), hr = clip_hit_rect(track);
     if (hr.right > hr.left) sliders_.push_back(HitSlider{track, SliderId::PitchMin, lo, hi, true});
 }
-
 // ============================================================================
 // MAIN RENDER (Zero-Allocation GPU Fast Path)
 // ============================================================================
@@ -365,7 +414,7 @@ void AppWindow::render(bool uncapped_present) {
 
     const D2D1_SIZE_F sz = dc_->GetSize();
     const float w = sz.width, h = sz.height;
-    const float sb_w = (w < 860.0f) ? 148.0f : 182.0f;
+    const float sb_w = sidebar_width(w);
 
     // Pre-bake backdrop + blooms ONCE per resize into VRAM!
     rebuild_backdrop_bitmap(w, h);
@@ -385,35 +434,33 @@ void AppWindow::render(bool uncapped_present) {
         cal_month_pending_bake_ = false;
     }
 
-    const float pad_x = (w < 860.0f) ? 16.0f : 28.0f;
-    const float avail_w = std::max(200.0f, (w - sb_w) - pad_x * 2.0f);
-    // The calendar uses the width it is given; reading pages keep a comfortable measure
-    const float col_w = std::min(avail_w, page_ == NavPage::Schedule ? 1680.0f : 1020.0f);
-    const float col_l = std::floor(sb_w + pad_x + (avail_w - col_w) * 0.5f);
-    content_clip_ = D2D1::RectF(col_l, 18.0f, col_l + col_w, h - 18.0f);
-    viewport_height_ = std::max(100.0f, content_clip_.bottom - content_clip_.top);
-
+    // Every page has the same edges. The page scrolls behind the whole height of the window.
+    const bool narrow = w < 860.0f;
+    const float left = sb_w + (narrow ? 8.0f : 12.0f), avail_w = std::max(200.0f, w - left - (narrow ? 16.0f : 24.0f));
+    const float col_w = std::min(avail_w, 1680.0f);
+    const float col_l = std::floor(left + (avail_w - col_w) * 0.5f);
+    const D2D1_RECT_F view = D2D1::RectF(col_l, kPageTop, col_l + col_w, h - kPageTop);
+    content_clip_ = D2D1::RectF(col_l, 0.0f, col_l + col_w, h);
+    viewport_height_ = std::max(100.0f, h);
     const float ease = 1.0f - (1.0f - page_anim_) * (1.0f - page_anim_);
     const float slide_y = (1.0f - ease) * 10.0f;
-    const float start_y = content_clip_.top - scroll_y_ + slide_y;
+    const float start_y = view.top - scroll_y_ + slide_y;
 
-    // Pad visual clip beyond layout bounds so flush card/button borders and AA fringes are never sliced off
-    const D2D1_RECT_F visual_clip = D2D1::RectF(
-        content_clip_.left - 3.0f, content_clip_.top - 2.0f,
-        content_clip_.right + 3.0f, content_clip_.bottom + 2.0f);
+    // A little wider than the page, for focus rings
+    const D2D1_RECT_F visual_clip = D2D1::RectF(content_clip_.left - 4.0f, 0.0f, content_clip_.right + 4.0f, h);
 
     auto draw_active_page = [&]() {
         dc_->PushAxisAlignedClip(visual_clip, D2D1_ANTIALIAS_MODE_ALIASED);
         clipping_hits_ = true;
         float end_y = start_y;
         switch (page_) {
-        case NavPage::Today:    end_y = draw_page_today(content_clip_, start_y); break;
-        case NavPage::Schedule: end_y = draw_page_schedule(content_clip_, start_y); break;
-        case NavPage::Shelves:  end_y = draw_page_shelves(content_clip_, start_y); break;
-        case NavPage::Stats:    end_y = draw_page_stats(content_clip_, start_y); break;
-        case NavPage::Settings: end_y = draw_page_settings(content_clip_, start_y); break;
+        case NavPage::Today:    end_y = draw_page_today(view, start_y); break;
+        case NavPage::Schedule: end_y = draw_page_schedule(view, start_y); break;
+        case NavPage::Shelves:  end_y = draw_page_shelves(view, start_y); break;
+        case NavPage::Stats:    end_y = draw_page_stats(view, start_y); break;
+        case NavPage::Settings: end_y = draw_page_settings(view, start_y); break;
         }
-        content_height_ = std::max(0.0f, (end_y - start_y) + 16.0f);
+        content_height_ = std::max(0.0f, (end_y - start_y) + kPageTop * 2.0f);
         clipping_hits_ = false;
         dc_->PopAxisAlignedClip();
         draw_scrollbar(content_clip_);
@@ -467,7 +514,7 @@ void AppWindow::render(bool uncapped_present) {
                 draw_active_page();
                 if (bake_scrim) {
                     dc_->SetAntialiasMode(D2D1_ANTIALIAS_MODE_ALIASED);
-                    brush_->SetColor(rgba(2, 6, 14, 0.74f));
+                    brush_->SetColor(kScrim);
                     dc_->FillRectangle(D2D1::RectF(split_x, 0.0f, w, h), brush_.Get());
                     dc_->SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
                 }
@@ -536,7 +583,7 @@ void AppWindow::draw_scroll_thumb(D2D1_RECT_F track, float scroll, float content
     const float thumb_h = std::max(min_thumb, track_h * (viewport / std::max(1.0f, content)));
     const float ratio = std::clamp(scroll / std::max(1.0f, content - viewport), 0.0f, 1.0f);
     const float ty = track.top + ratio * (track_h - thumb_h);
-    brush_->SetColor(dragging ? rgba(180, 224, 255, 0.55f) : rgba(180, 220, 255, 0.30f));
+    brush_->SetColor(dragging ? rgba(150, 190, 240, 0.60f) : rgba(150, 190, 240, 0.40f));
     dc_->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(track.left, ty, track.right, ty + thumb_h), 2.5f, 2.5f), brush_.Get());
 }
 
@@ -545,60 +592,43 @@ void AppWindow::draw_scrollbar(D2D1_RECT_F view) {
         scrollbar_track_ = D2D1::RectF(0, 0, 0, 0);
         return;
     }
-    scrollbar_track_ = D2D1::RectF(view.right + 5.0f, view.top, view.right + 10.0f, view.bottom);
+    scrollbar_track_ = D2D1::RectF(view.right + 6.0f, view.top + 8.0f, view.right + 11.0f, view.bottom - 8.0f);
     draw_scroll_thumb(scrollbar_track_, scroll_y_, content_height_, viewport_height_, 28.0f, dragging_scrollbar_);
 }
 
+// Figures in one row of cards, or two columns below `wrap_below_w`. All cards share a height. Returns the y after them.
 float AppWindow::draw_kpi_grid(D2D1_RECT_F view, float y, std::span<const KpiCard> cards, float wrap_below_w) {
     const float w = view.right - view.left;
     const int n = static_cast<int>(cards.size());
     if (n == 0) return y;
-    // One row, or two columns below wrap_below_w
     const int cols = (w < wrap_below_w) ? std::min(2, n) : n;
     const int rows = (n + cols - 1) / cols;
-    constexpr float kGap = kSectionSpacing;
-    constexpr float kCardH = 72.0f;
-    const float cw = (w - kGap * static_cast<float>(cols - 1)) / static_cast<float>(cols);
+    const bool notes = std::any_of(cards.begin(), cards.end(), [](const KpiCard& k) { return !k.meta.empty(); });
+    const bool bars = std::any_of(cards.begin(), cards.end(), [](const KpiCard& k) { return k.bar_ratio >= 0.0f; });
+    const float pad = w / static_cast<float>(cols) < 180.0f ? 16.0f : kGapCard;
+    const float card_h = pad * 2.0f + kCap13 + kGapItem + kCap24 + (notes ? kGapItem + kCap13 : 0.0f) + (bars ? 16.0f + 6.0f : 0.0f);
+    const float cw = (w - kGapCard * static_cast<float>(cols - 1)) / static_cast<float>(cols);
     for (int i = 0; i < n; ++i) {
-        const int col = i % cols;
-        const int row = i / cols;
-        const float cx = view.left + static_cast<float>(col) * (cw + kGap);
-        const float cy = y + static_cast<float>(row) * (kCardH + kGap);
-        const D2D1_RECT_F c = D2D1::RectF(cx, cy, cx + cw, cy + kCardH);
+        const float cx = view.left + static_cast<float>(i % cols) * (cw + kGapCard);
+        const float cy = y + static_cast<float>(i / cols) * (card_h + kGapCard);
+        const D2D1_RECT_F c = D2D1::RectF(cx, cy, cx + cw, cy + card_h);
         const KpiCard& k = cards[static_cast<size_t>(i)];
-
-        draw_glass_card(c, 12.0f);
-        const float meta_w = k.meta.empty() ? 0.0f : 84.0f;
-        draw_text(k.label, D2D1::RectF(c.left + 14.0f, c.top + 10.0f, c.right - 14.0f - meta_w, c.top + 27.0f),
-                  fmt_small_.Get(), kTextMuted);
-        if (!k.meta.empty()) {
-            draw_text(k.meta, D2D1::RectF(c.right - 14.0f - meta_w, c.top + 10.0f, c.right - 14.0f, c.top + 27.0f),
-                      fmt_small_right_.Get(), k.meta_col);
-        }
-        // Values share one baseline across a row, whether or not a card carries a bar
-        const bool has_bar = (k.bar_ratio >= 0.0f);
-        const float val_top = c.top + 27.0f;
-        draw_text(k.value, D2D1::RectF(c.left + 14.0f, val_top, c.right - 14.0f, val_top + 28.0f), fmt_h1_.Get(), k.value_col);
-        if (!has_bar) continue;
-
-        const D2D1_RECT_F tr = D2D1::RectF(c.left + 14.0f, c.bottom - 11.0f, c.right - 14.0f, c.bottom - 7.0f);
-        brush_->SetColor(rgba(255, 255, 255, 0.08f));
-        dc_->FillRoundedRectangle(D2D1::RoundedRect(tr, 2.0f, 2.0f), brush_.Get());
-        const float tw = tr.right - tr.left;
-        const float fw = tw * std::clamp(k.bar_ratio, 0.0f, 1.0f);
-        if (fw > 1.0f) {
-            brush_->SetColor(k.bar_col);
-            dc_->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(tr.left, tr.top, tr.left + std::max(4.0f, fw), tr.bottom), 2.0f, 2.0f), brush_.Get());
-        }
+        draw_card(c);
+        const float l = c.left + pad, r = c.right - pad;
+        float ty = draw_cap(k.label, l, c.top + pad, r, fmt_small_.Get(), kTextSecondary) + kGapItem;
+        ty = draw_cap(k.value, l, ty, r, fmt_h1_.Get(), k.value_col) + kGapItem;
+        if (!k.meta.empty()) draw_cap(k.meta, l, ty, r, fmt_small_.Get(), k.meta_col);
+        if (k.bar_ratio < 0.0f) continue;
+        const D2D1_RECT_F tr = D2D1::RectF(l, c.bottom - pad - 6.0f, r, c.bottom - pad);
+        draw_bar(tr, k.bar_ratio, k.bar_col);
         if (k.target_tick > 0.01f && k.target_tick < 0.99f) {
-            const float tx = std::floor(tr.left + tw * k.target_tick) + 0.5f;
-            brush_->SetColor(rgba(246, 251, 255, 0.68f));
-            dc_->DrawLine(D2D1::Point2F(tx, tr.top - 2.0f), D2D1::Point2F(tx, tr.bottom + 2.0f), brush_.Get(), 1.5f);
+            const float tx = std::floor(l + (r - l) * k.target_tick);
+            brush_->SetColor(kTextPrimary);
+            dc_->FillRectangle(D2D1::RectF(tx, tr.top - 3.0f, tx + 2.0f, tr.bottom + 3.0f), brush_.Get());
         }
     }
-    return y + static_cast<float>(rows) * (kCardH + kGap);
+    return y + static_cast<float>(rows) * (card_h + kGapCard);
 }
-
 void AppWindow::draw_nav_icon(NavPage p, float cx, float cy, D2D1_COLOR_F col) {
     brush_->SetColor(col);
     switch (p) {
@@ -637,19 +667,6 @@ void AppWindow::draw_nav_icon(NavPage p, float cx, float cy, D2D1_COLOR_F col) {
 }
 
 void AppWindow::draw_sidebar(float sb_w, float h) {
-    if (!backdrop_bmp_) {
-        brush_->SetColor(kSidebarBg);
-        dc_->FillRectangle(D2D1::RectF(0, 0, sb_w, h), brush_.Get());
-        brush_->SetColor(kSidebarBorder);
-        dc_->DrawLine(D2D1::Point2F(sb_w, 0), D2D1::Point2F(sb_w, h), brush_.Get(), 1.0f);
-    }
-
-    // Smoothly gliding active nav pill (cached gradient!)
-    D2D1_RECT_F pill = D2D1::RectF(12.0f, nav_pill_y_, sb_w - 12.0f, nav_pill_y_ + 34.0f);
-    fill_cached_grad_rrect(pill, kCornerRadius, grad_nav_.Get());
-    brush_->SetColor(kNavActiveRim);
-    dc_->DrawRoundedRectangle(inset_rrect(pill, kCornerRadius, 1.0f), brush_.Get(), 1.0f);
-
     struct NavDef { const wchar_t* name; NavPage p; const char* id; };
     static constexpr NavDef navs[5] = {
         {L"Today",      NavPage::Today,    "n0"},
@@ -658,125 +675,93 @@ void AppWindow::draw_sidebar(float sb_w, float h) {
         {L"Statistics", NavPage::Stats,    "n3"},
         {L"Settings",   NavPage::Settings, "n4"}
     };
-
-    // Pass 1: all nav hover highlights + icons + footer button chrome (no text interleaving!)
-    float nav_hov[5]{};
+    constexpr float kInset = 12.0f;
+    draw_mid(L"Lucent", kInset * 2.0f, 40.0f, sb_w - kInset, fmt_h2_.Get(), kTextPrimary);
+    fill_rrect(D2D1::RectF(kInset, nav_pill_y_, sb_w - kInset, nav_pill_y_ + kNavH), kCtlRadius, kButton); // glides to the open page
     for (int i = 0; i < 5; ++i) {
-        const float y = 64.0f + static_cast<float>(i) * 40.0f;
-        const D2D1_RECT_F r = D2D1::RectF(12.0f, y, sb_w - 12.0f, y + 34.0f);
+        const float y = kNavTop + static_cast<float>(i) * kNavStep, mid = y + kNavH * 0.5f;
+        const D2D1_RECT_F r = D2D1::RectF(kInset, y, sb_w - kInset, y + kNavH);
         const uint64_t hk = hash_cstr(navs[i].id);
         const float hv = hover_amount(hk);
-        nav_hov[i] = hv;
-        if (hv > 0.01f) {
-            brush_->SetColor(rgba(210, 236, 255, 0.09f * hv));
-            dc_->FillRoundedRectangle(D2D1::RoundedRect(r, kCornerRadius, kCornerRadius), brush_.Get());
-        }
         const bool is_cur = (page_ == navs[i].p);
-        draw_nav_icon(navs[i].p, r.left + 17.0f, (r.top + r.bottom) * 0.5f, is_cur ? kAccentCyan : kTextSecondary);
+        if (hv > 0.01f) fill_rrect(r, kCtlRadius, rgba(190, 220, 255, 0.10f * hv));
+        draw_nav_icon(navs[i].p, r.left + 20.0f, mid, is_cur ? kAccentCyan : kTextSecondary);
+        draw_mid(navs[i].name, r.left + 40.0f, mid, r.right - 8.0f, is_cur ? fmt_body_bold_.Get() : fmt_body_.Get(),
+                 is_cur ? kTextPrimary : lerp_col(kTextSecondary, kTextPrimary, hv));
         buttons_.push_back(HitButton{r, hk, [this, p = navs[i].p]() { switch_page(p); }, true});
     }
 
-    // Pass 2: all sidebar nav/brand text labels consecutively
-    draw_text(L"Lucent", D2D1::RectF(18.0f, 16.0f, sb_w - 12.0f, 44.0f), fmt_h2_.Get(), kTextPrimary);
-    for (int i = 0; i < 5; ++i) {
-        const float y = 64.0f + static_cast<float>(i) * 40.0f;
-        const D2D1_RECT_F r = D2D1::RectF(12.0f, y, sb_w - 12.0f, y + 34.0f);
-        const bool is_cur = (page_ == navs[i].p);
-        draw_text(navs[i].name, D2D1::RectF(r.left + 36.0f, r.top, r.right - 8.0f, r.bottom),
-                  is_cur ? fmt_body_bold_.Get() : fmt_body_.Get(),
-                  is_cur ? kTextPrimary : lerp_col(kTextSecondary, kTextPrimary, nav_hov[i]));
-    }
-
-    // Calm secondary sidebar footer actions (KDE HIG Color rule: don't pull attention with bright permanent badges)
-    // Equal-height footer buttons, inset 12 like the nav items
-    const float exit_top = h - 12.0f - kButtonH;
-    const float park_top = exit_top - kMediumSpacing - kButtonH;
-    if (!backdrop_bmp_) {
-        const float bot = park_top - 12.0f;
-        brush_->SetColor(kSidebarBorder);
-        dc_->DrawLine(D2D1::Point2F(12.0f, bot), D2D1::Point2F(sb_w - 12.0f, bot), brush_.Get(), 1.0f);
-    }
-
+    const float exit_top = h - kPageTop - kButtonH, park_top = exit_top - kGapTight - kButtonH;
     // A new version was put in place while this one runs; the running block goes on in it
     if (new_version_.ready()) {
-        const float up_top = park_top - 24.0f - kButtonH;
-        draw_button(D2D1::RectF(12.0f, up_top, sb_w - 12.0f, up_top + kButtonH), L"Restart to Update", "sb_update", 5, [this]() { restart(); });
+        const float up_top = park_top - kGapPart - kButtonH;
+        draw_button(D2D1::RectF(kInset, up_top, sb_w - kInset, up_top + kButtonH), L"Restart to Update", "sb_update", kBtnOn, [this]() { restart(); });
     }
-    draw_button(D2D1::RectF(12.0f, park_top, sb_w - 12.0f, park_top + kButtonH), L"Park & Close…", "sb_park", 0, [this]() {
+    draw_button(D2D1::RectF(kInset, park_top, sb_w - kInset, park_top + kButtonH), L"Park & Close…", "sb_park", kBtn, [this]() {
         when_unlocked([this]() {
             shutdown_show_sugg_ = false;
             park_count_gen_ = ~0ULL;
             open_modal(ModalKind::ShutdownRitual);
         });
     });
-    draw_button(D2D1::RectF(12.0f, exit_top, sb_w - 12.0f, exit_top + kButtonH), L"Emergency Exit…", "sb_exit", 0, [this]() {
+    draw_button(D2D1::RectF(kInset, exit_top, sb_w - kInset, exit_top + kButtonH), L"Emergency Exit…", "sb_exit", kBtn, [this]() {
         open_modal(ModalKind::EmergencyExit);
     });
 }
 
-void AppWindow::draw_tune_panel(D2D1_RECT_F r, PadConfig& target_cfg, bool is_composer) {
-    draw_glass_well(r, false, 10.0f);
-    const float pad = 12.0f, l = r.left + pad, rr = r.right - pad, mid = (l + rr) * 0.5f;
-
-    draw_text(L"Warm Pad Tuning", D2D1::RectF(l, r.top + 8.0f, mid, r.top + 26.0f), fmt_small_.Get(), kTextSecondary);
-    draw_button(D2D1::RectF(rr - 180.0f, r.top + 6.0f, rr - 60.0f, r.top + 28.0f), L"↻ Randomize", "t_rand", 0, [this, &target_cfg, is_composer]() {
-        target_cfg.seed = PadSynth::random_seed();
-        if (!is_composer) {
-            if (sched_.session().active) sched_.session().pad.seed = target_cfg.seed;
-            persist_settings();
-        }
-        play_pad_preview(target_cfg);
-    });
-    draw_button(D2D1::RectF(rr - 54.0f, r.top + 6.0f, rr, r.top + 28.0f), L"Reset", "t_rst", 0, [this, &target_cfg, is_composer]() {
-        const std::string keep = target_cfg.seed;
-        target_cfg = PadConfig{};
-        target_cfg.seed = keep;
-        if (!is_composer) persist_settings();
-        play_pad_preview(target_cfg);
-    });
-
-    draw_dual_pitch_slider(D2D1::RectF(l, r.top + 34.0f, rr, r.top + 68.0f), target_cfg);
-    draw_single_slider(D2D1::RectF(l, r.top + 72.0f, mid - 8.0f, r.top + 106.0f), SliderId::Speed, L"Note spacing", std::format(L"{:.2f} s", target_cfg.step_sec), target_cfg.step_sec, 0.14f, 0.85f);
-    draw_single_slider(D2D1::RectF(mid + 8.0f, r.top + 72.0f, rr, r.top + 106.0f), SliderId::Notes, L"Notes", std::format(L"{}", target_cfg.note_count), static_cast<float>(target_cfg.note_count), 2.0f, 7.0f);
-    draw_single_slider(D2D1::RectF(l, r.top + 110.0f, mid - 8.0f, r.top + 144.0f), SliderId::Attack, L"Attack", std::format(L"{:.2f} s", target_cfg.attack_sec), target_cfg.attack_sec, 0.03f, 0.55f);
-    draw_single_slider(D2D1::RectF(mid + 8.0f, r.top + 110.0f, rr, r.top + 144.0f), SliderId::Tail, L"Tail", std::format(L"{:.1f} s", target_cfg.release_sec), target_cfg.release_sec, 0.6f, 3.5f);
-    draw_single_slider(D2D1::RectF(l, r.top + 148.0f, rr, r.top + 182.0f), SliderId::Warmth, L"Warmth filter", std::format(L"{} Hz", static_cast<int>(target_cfg.warmth_hz)), target_cfg.warmth_hz, 300.0f, 3200.0f);
+// The sound's settings, kTuneH in all: in the block and habit dialogs only.
+void AppWindow::draw_tune(float l, float y, float r, PadConfig& cfg) {
+    constexpr float kGap = 20.0f;
+    const float half = (r - l - kGapPart) * 0.5f;
+    draw_mid(L"Warm pad tuning", l, y + kButtonH * 0.5f, r, fmt_label_.Get(), kTextPrimary);
+    button_row(l + 130.0f, y, r, {}, {
+        {L"Randomize", "t_rand", kBtn, [this, &cfg]() { cfg.seed = PadSynth::random_seed(); play_pad_preview(cfg); }},
+        {L"Reset", "t_rst", kBtn, [this, &cfg]() {
+            std::string keep = cfg.seed;
+            cfg = PadConfig{};
+            cfg.seed = std::move(keep);
+            play_pad_preview(cfg);
+        }}});
+    y += kButtonH + kGap;
+    draw_dual_pitch_slider(l, y, r, cfg);
+    y += kSliderH + kGap;
+    draw_single_slider(l, y, l + half, SliderId::Speed, L"Note spacing", std::format(L"{:.2f} s", cfg.step_sec), cfg.step_sec, 0.14f, 0.85f);
+    draw_single_slider(r - half, y, r, SliderId::Notes, L"Notes", std::format(L"{}", cfg.note_count), static_cast<float>(cfg.note_count), 2.0f, 7.0f);
+    y += kSliderH + kGap;
+    draw_single_slider(l, y, l + half, SliderId::Attack, L"Attack", std::format(L"{:.2f} s", cfg.attack_sec), cfg.attack_sec, 0.03f, 0.55f);
+    draw_single_slider(r - half, y, r, SliderId::Tail, L"Tail", std::format(L"{:.1f} s", cfg.release_sec), cfg.release_sec, 0.6f, 3.5f);
+    y += kSliderH + kGap;
+    draw_single_slider(l, y, r, SliderId::Warmth, L"Warmth filter", std::format(L"{} Hz", static_cast<int>(cfg.warmth_hz)), cfg.warmth_hz, 300.0f, 3200.0f);
 }
 
-void AppWindow::draw_segments_right(const std::vector<std::wstring>& parts, D2D1_RECT_F band, IDWriteTextFormat* fmt, D2D1_COLOR_F col) {
-    constexpr float kSegGap = 18.0f;
-    float x = band.right;
-    for (auto it = parts.rbegin(); it != parts.rend(); ++it) {
+// Separate facts at the right end of a line, each in a column of its own.
+void AppWindow::draw_segments_right(const std::vector<std::wstring>& parts, float l, float y, float r, D2D1_COLOR_F col) {
+    for (auto it = parts.rbegin(); it != parts.rend() && r > l; ++it) {
         if (it->empty()) continue;
-        const float tw = std::ceil(measure_text_w(*it, fmt));
-        const float left = std::max(band.left, x - tw);
-        if (left >= x) break;
-        draw_text(*it, D2D1::RectF(left, band.top, x, band.bottom), fmt, col);
-        x = left - kSegGap;
-        if (x <= band.left) break;
+        const float left = std::max(l, r - std::ceil(measure_text_w(*it, fmt_small_.Get())) - 1.0f);
+        draw_cap(*it, left, y, r, fmt_small_.Get(), col);
+        r = left - 18.0f;
     }
 }
 
 void AppWindow::draw_toast(float w, float h) {
-    const float extra_undo = toast_has_undo_ ? 74.0f : 0.0f;
-    const float tw = std::min(460.0f, std::max(210.0f, static_cast<float>(toast_msg_.size()) * 7.6f + 40.0f + extra_undo));
-    constexpr float kToastH = 36.0f;
-    float top = h - 54.0f;
+    constexpr float kToastH = 52.0f, kPad = 20.0f;
+    const float undo_w = toast_has_undo_ ? button_w(L"Undo") : 0.0f;
+    const float tail = toast_has_undo_ ? kPad + undo_w + 10.0f : kPad;
+    const float tw = std::min(w - 32.0f - (plan_open_ ? 0.0f : sidebar_width(w)), std::ceil(measure_text_w(toast_msg_, fmt_body_.Get())) + 2.0f + kPad + tail);
+    float top = h - kPageTop - kToastH;
     if (modal_ != ModalKind::None && top < modal_rect_.bottom + 10.0f) {
         // Never cover the open dialog (its footer sits right where the toast would): below it if it fits, else above it
         if (modal_rect_.bottom + 10.0f + kToastH <= h - 8.0f) top = modal_rect_.bottom + 10.0f;
         else top = std::max(8.0f, modal_rect_.top - 10.0f - kToastH);
     }
-    D2D1_RECT_F r = D2D1::RectF((w - tw) * 0.5f, top, (w + tw) * 0.5f, top + kToastH);
-    fill_cached_grad_rrect(r, 10.0f, grad_modal_.Get());
-    brush_->SetColor(toast_has_undo_ ? kNavActiveRim : kEmeraldRim);
-    dc_->DrawRoundedRectangle(inset_rrect(r, 10.0f, 1.1f), brush_.Get(), 1.1f);
+    const float from = plan_open_ || modal_ != ModalKind::None ? 0.0f : sidebar_width(w) + 8.0f; // never over the sidebar
+    const float l = std::floor(from + std::max(0.0f, w - from - tw) * 0.5f);
+    const D2D1_RECT_F r = D2D1::RectF(l, top, l + tw, top + kToastH);
+    fill_rrect(r, kCardRadius, kPopup);
+    draw_mid(toast_msg_, r.left + kPad, top + kToastH * 0.5f, r.right - tail, fmt_body_.Get(), kTextPrimary);
     if (toast_has_undo_) {
-        draw_text(toast_msg_, D2D1::RectF(r.left + 16.0f, r.top, r.right - 78.0f, r.bottom), fmt_small_.Get(), kTextPrimary);
-        draw_button(D2D1::RectF(r.right - 70.0f, r.top + 5.0f, r.right - 6.0f, r.bottom - 5.0f), L"Undo", "tst_undo", 0, [this]() { perform_undo(); });
-    } else {
-        draw_text(toast_msg_, r, fmt_small_center_.Get(), kTextPrimary);
+        draw_button(D2D1::RectF(r.right - 10.0f - undo_w, r.top + 10.0f, r.right - 10.0f, r.bottom - 10.0f), L"Undo", "tst_undo", kBtn, [this]() { perform_undo(); });
     }
 }
-
 } // namespace lucent::win

@@ -1,5 +1,7 @@
 #pragma once
 
+#include "lucent/sqlite_store.hpp"
+
 #include <windows.h>
 
 #include <array>
@@ -19,7 +21,7 @@ struct TelemetryDelta {
     uint32_t total_keys = 0;
     bool has_move_samples = false;
     bool has_click_samples = false;
-    std::array<uint32_t, 30> key_buckets{};
+    std::array<uint32_t, SqliteStore::PersistedTelemetry::kKeys> key_buckets{};
     std::array<uint32_t, kGridCells> move_cells{};
     std::array<uint32_t, kGridCells> click_cells{};
 };
@@ -51,7 +53,6 @@ public:
 private:
     static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp);
     void handle_raw_input(HRAWINPUT hraw);
-    static int vk_to_bucket(uint32_t vk) noexcept;
 
     HWND hwnd_ = nullptr;
     std::atomic<double> mouse_cpi_{800.0};
@@ -70,7 +71,7 @@ private:
     std::atomic<uint32_t> total_keys_{0};
     std::atomic<bool> dirty_move_{false};
     std::atomic<bool> dirty_click_{false};
-    std::array<std::atomic<uint32_t>, 30> key_buckets_{};
+    std::array<std::atomic<uint32_t>, SqliteStore::PersistedTelemetry::kKeys> key_buckets_{};
     // Last key-down tick per scan code while held, 0 when up; only the input thread uses it.
     // Windows repeats a held key at least every 400 ms after a first delay of at most 1 s.
     static constexpr ULONGLONG kRepeatGapMs = 1500;

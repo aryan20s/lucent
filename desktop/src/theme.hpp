@@ -8,104 +8,97 @@ constexpr D2D1_COLOR_F rgba(float r, float g, float b, float a) noexcept {
     return D2D1_COLOR_F{r / 255.0f, g / 255.0f, b / 255.0f, a};
 }
 
-// Frosted dark sapphire crystal palette (inspired by compal2, tailored for Lucent's workspace)
+// Sapphire backdrop. The blue, violet and teal glows over it are baked in rebuild_backdrop_bitmap.
 constexpr D2D1_COLOR_F kBgTop           = rgba(11,  22,  42, 1.00f);
-constexpr D2D1_COLOR_F kBgMid           = rgba(9,   17,  33, 1.00f);
 constexpr D2D1_COLOR_F kBgBottom        = rgba(6,   12,  24, 1.00f);
 
-constexpr D2D1_COLOR_F kSidebarBg       = rgba(7,   14,  28, 0.82f);
-constexpr D2D1_COLOR_F kSidebarBorder   = rgba(176, 218, 255, 0.12f);
-
-constexpr D2D1_COLOR_F kCardTop         = rgba(34,  58,  96, 0.34f);
-constexpr D2D1_COLOR_F kCardBottom      = rgba(18,  34,  62, 0.28f);
-constexpr D2D1_COLOR_F kCardBorder      = rgba(186, 224, 255, 0.16f);
-constexpr D2D1_COLOR_F kCardMidRim      = rgba(202, 232, 255, 0.23f);
-constexpr D2D1_COLOR_F kCardHighlight   = rgba(220, 242, 255, 0.34f);
-
-constexpr D2D1_COLOR_F kWellBg          = rgba(5,   12,  24, 0.62f);
-constexpr D2D1_COLOR_F kWellBorder      = rgba(138, 192, 246, 0.24f);
-constexpr D2D1_COLOR_F kWellFocus       = rgba(102, 192, 255, 0.68f);
-
-constexpr D2D1_COLOR_F kJewelTop        = rgba(84,  174, 255, 0.72f);
-constexpr D2D1_COLOR_F kJewelBottom     = rgba(34,  110, 224, 0.78f);
-constexpr D2D1_COLOR_F kJewelRim        = rgba(186, 232, 255, 0.60f);
-
-constexpr D2D1_COLOR_F kEmeraldTop      = rgba(48,  208, 172, 0.64f);
-constexpr D2D1_COLOR_F kEmeraldBottom   = rgba(20,  152, 128, 0.72f);
-constexpr D2D1_COLOR_F kEmeraldRim      = rgba(164, 255, 232, 0.62f);
-
-constexpr D2D1_COLOR_F kCrimsonTop      = rgba(232, 84,  114, 0.58f);
-constexpr D2D1_COLOR_F kCrimsonBottom   = rgba(168, 36,  68,  0.68f);
-constexpr D2D1_COLOR_F kCrimsonRim      = rgba(255, 168, 188, 0.55f);
-
-constexpr D2D1_COLOR_F kGlassBtnTop     = rgba(255, 255, 255, 0.12f);
-constexpr D2D1_COLOR_F kGlassBtnBottom  = rgba(130, 184, 242, 0.05f);
-constexpr D2D1_COLOR_F kGlassBtnHover   = rgba(214, 238, 255, 0.16f);
-constexpr D2D1_COLOR_F kGlassBtnBorder  = rgba(200, 232, 255, 0.24f);
-
-constexpr D2D1_COLOR_F kNavActiveTop    = rgba(84,  174, 255, 0.34f);
-constexpr D2D1_COLOR_F kNavActiveBot    = rgba(36,  114, 224, 0.30f);
-constexpr D2D1_COLOR_F kNavActiveRim    = rgba(164, 220, 255, 0.40f);
-
-constexpr D2D1_COLOR_F kTextPrimary     = rgba(246, 251, 255, 0.97f);
-constexpr D2D1_COLOR_F kTextSecondary   = rgba(188, 214, 242, 0.84f);
-constexpr D2D1_COLOR_F kTextMuted       = rgba(154, 184, 218, 0.66f);
-
-// KDE HIG semantic surfaces (alternating list rows, inline messages, subtle segmented selection)
-constexpr D2D1_COLOR_F kRowAltBg        = rgba(16,  32,  58, 0.36f);
-constexpr D2D1_COLOR_F kSegActiveBg     = rgba(66, 154, 244, 0.30f);
-constexpr D2D1_COLOR_F kSegActiveRim    = rgba(140, 210, 255, 0.62f);
+// Surfaces: one flat colour each, no outlines and no gradients.
+constexpr D2D1_COLOR_F kCard            = rgba(255, 255, 255, 0.042f);
+constexpr D2D1_COLOR_F kPanel           = rgba(19,  33,  58, 1.00f);  // dialogs, pop-ups and reminder cards: opaque
+constexpr D2D1_COLOR_F kPopup           = rgba(30,  50,  84, 1.00f);  // opens over a dialog, or a message over anything: a little lighter
+constexpr D2D1_COLOR_F kScrim           = rgba(2,   6,   14, 0.74f);
+constexpr D2D1_COLOR_F kFieldFill       = rgba(4,   10,  22, 0.30f);  // darker than its card: only where one types or picks
+constexpr D2D1_COLOR_F kTrack           = rgba(4,   10,  22, 0.40f);  // under progress bars and sliders
+constexpr D2D1_COLOR_F kRowOn           = rgba(255, 255, 255, 0.07f); // the active row
+constexpr D2D1_COLOR_F kLine            = rgba(255, 255, 255, 0.055f);
+constexpr D2D1_COLOR_F kSegTrack        = rgba(255, 255, 255, 0.055f);
+constexpr D2D1_COLOR_F kSegOn           = rgba(92,  176, 255, 0.30f);
 constexpr D2D1_COLOR_F kFocusRing       = rgba(130, 212, 255, 0.92f);
-constexpr D2D1_COLOR_F kWarnBg          = rgba(255, 188,  72, 0.14f);
-constexpr D2D1_COLOR_F kWarnRim         = rgba(255, 206, 112, 0.45f);
-constexpr D2D1_COLOR_F kNegBg           = rgba(232,  76, 108, 0.16f);
-constexpr D2D1_COLOR_F kNegRim          = rgba(255, 132, 156, 0.52f);
-constexpr D2D1_COLOR_F kPosBg           = rgba( 44, 196, 158, 0.16f);
-constexpr D2D1_COLOR_F kPosRim          = rgba(116, 240, 206, 0.48f);
+constexpr D2D1_COLOR_F kSelection       = rgba(84,  174, 255, 0.36f); // selected text
 
-constexpr D2D1_COLOR_F kAccentSapphire  = rgba(76,  158, 255, 0.96f);
-constexpr D2D1_COLOR_F kAccentCyan      = rgba(92,  212, 255, 0.96f);
-constexpr D2D1_COLOR_F kAccentMint      = rgba(110, 240, 207, 0.96f);
-constexpr D2D1_COLOR_F kAccentAmber     = rgba(255, 210, 122, 0.96f);
-constexpr D2D1_COLOR_F kAccentPink      = rgba(255, 146, 168, 0.96f);
-constexpr D2D1_COLOR_F kAccentViolet    = rgba(176, 142, 255, 0.96f);
+constexpr D2D1_COLOR_F kButton          = rgba(255, 255, 255, 0.09f);
+constexpr D2D1_COLOR_F kButtonOff       = rgba(255, 255, 255, 0.05f);
+constexpr D2D1_COLOR_F kPrimary         = rgba(38,  114, 210, 1.00f);
+constexpr D2D1_COLOR_F kDeleteSoft      = rgba(232, 76,  108, 0.17f);
+constexpr D2D1_COLOR_F kDeleteText      = rgba(255, 163, 181, 1.00f);
+constexpr D2D1_COLOR_F kDelete          = rgba(166, 47,  80,  1.00f);
+constexpr D2D1_COLOR_F kSwitchOff       = rgba(255, 255, 255, 0.16f);
+constexpr D2D1_COLOR_F kKnob            = rgba(244, 249, 255, 1.00f);
 
-// Life buckets: one colour each in every chart, legend and pill. Hobby is violet so it never reads as Work's blue.
+// Messages: the accent at 13%
+constexpr D2D1_COLOR_F kInfoBg          = rgba(92,  212, 255, 0.13f);
+constexpr D2D1_COLOR_F kWarnBg          = rgba(255, 210, 122, 0.13f);
+constexpr D2D1_COLOR_F kNegBg           = rgba(255, 146, 168, 0.13f);
+constexpr D2D1_COLOR_F kPosBg           = rgba(110, 240, 207, 0.13f);
+
+constexpr D2D1_COLOR_F kTextPrimary     = rgba(240, 245, 250, 1.00f);
+constexpr D2D1_COLOR_F kTextSecondary   = rgba(180, 201, 226, 1.00f);
+constexpr D2D1_COLOR_F kTextMuted       = rgba(139, 163, 192, 1.00f); // placeholders, done and disabled only
+
+constexpr D2D1_COLOR_F kAccentSapphire  = rgba(76,  158, 255, 1.00f);
+constexpr D2D1_COLOR_F kAccentCyan      = rgba(92,  212, 255, 1.00f); // active or now
+constexpr D2D1_COLOR_F kAccentMint      = rgba(110, 240, 207, 1.00f);
+constexpr D2D1_COLOR_F kAccentAmber     = rgba(255, 210, 122, 1.00f); // due or missed
+constexpr D2D1_COLOR_F kAccentPink      = rgba(255, 146, 168, 1.00f); // over a limit, or deletes something
+constexpr D2D1_COLOR_F kAccentViolet    = rgba(176, 142, 255, 1.00f);
+
+// Life buckets: one colour each in every chart, legend and dot. Hobby is violet so it never reads as Work's blue.
 constexpr D2D1_COLOR_F kBucketWork      = kAccentSapphire;
 constexpr D2D1_COLOR_F kBucketHobby     = kAccentViolet;
 constexpr D2D1_COLOR_F kBucketFun       = kAccentMint;
 constexpr D2D1_COLOR_F kBucketDrift     = kAccentPink;
+constexpr D2D1_COLOR_F kAway            = rgba(93,  114, 144, 1.00f);
 
-// KDE HIG consistent spacing units (smallSpacing / mediumSpacing / largeSpacing / cornerRadius)
-constexpr float kSmallSpacing           = 4.0f;
-constexpr float kMediumSpacing          = 8.0f;
-constexpr float kLargeSpacing           = 12.0f;
-constexpr float kSectionSpacing         = 16.0f;
-constexpr float kCardPadding            = 18.0f;
-constexpr float kCornerRadius           = 8.0f;
+// Gaps grow outward, and are measured to the letters or the box one sees (see AppWindow::draw_cap).
+constexpr float kGapTight               = 8.0f;   // between buttons
+constexpr float kGapItem                = 12.0f;  // inside one item: label to control, title to its second line
+constexpr float kGapPart                = 24.0f;  // under a title, and between rows or parts
+constexpr float kGapCard                = 28.0f;  // card edges, between cards, and between the fields of a dialog
+constexpr float kGapGroup               = 40.0f;  // between the groups of a dialog
 
-// Shared layout metrics, so every page, card, row and dialog lines up on the same rhythm
-constexpr float kPageHeaderH            = 34.0f;  // page title row; content follows after kSectionSpacing
-constexpr float kButtonH                = 32.0f;  // standalone and header buttons
-constexpr float kRowButtonH             = 30.0f;  // buttons inside list rows
-constexpr float kPillH                  = 20.0f;
-constexpr float kCardTitleTop           = 14.0f;  // card title band: top + 14 .. top + 38
-constexpr float kCardTitleH             = 24.0f;
-constexpr float kCardHeaderH            = 48.0f;  // first content row of a titled card
-constexpr float kRowH                   = 44.0f;  // single-line list row
-constexpr float kRowTallH               = 52.0f;  // two-line list row
-constexpr float kRowGap                 = 8.0f;
-constexpr float kRowPadX                = 12.0f;  // leading text and trailing controls inside a row
-constexpr float kRowBtnGap              = 6.0f;
+constexpr float kCardRadius             = 6.0f;
+constexpr float kCtlRadius              = 4.0f;   // buttons, fields, rows
 
+constexpr float kButtonH                = 32.0f;  // every button, field and choice
+constexpr float kPillH                  = 24.0f;
+constexpr float kRowH                   = 56.0f;  // rows with buttons or two lines
+constexpr float kRowSetH                = 52.0f;  // settings
+constexpr float kRowLineH               = 42.0f;  // rows of plain text
+constexpr float kRowOverhang            = 10.0f;  // the active row reaches out this far, so its text stays in line
+constexpr float kPageHeaderH            = 32.0f;
+constexpr float kPageTop                = 24.0f;
+
+// Heights of capitals, which is what a gap runs to
+constexpr float kCap54                  = 38.0f;
+constexpr float kCap28                  = 20.0f;
+constexpr float kCap24                  = 17.0f;
+constexpr float kCap18                  = 13.0f;
+constexpr float kCap15                  = 11.0f;
+constexpr float kCap13                  = 9.0f;
+constexpr float kAscent                 = 1.079f; // Segoe UI: baseline below the line box's top, and the line box, per unit of size
+constexpr float kLineBox                = 1.330f;
+constexpr float kTwoLines              = kCap15 + kGapItem + kCap13; // a row's name over its details
+
+// Sidebar and page columns
+constexpr float sidebar_width(float window_w) noexcept { return window_w < 860.0f ? 160.0f : 184.0f; }
+constexpr float kNavTop                 = 80.0f;
+constexpr float kNavStep                = 40.0f;
+constexpr float kNavH                   = 36.0f;
+
+// Its digits 0-9 are all one width, so timers and numbers stay aligned.
 constexpr const wchar_t* kPrimaryFont   = L"Segoe UI";
-constexpr const wchar_t* kFallbackFont  = L"Segoe UI";
-// Segoe UI uses fixed-width (tabular) digits 0-9 natively, so timers and numbers stay aligned without another font.
-constexpr const wchar_t* kMonoFont      = L"Segoe UI";
-constexpr const wchar_t* kMonoFallback  = L"Segoe UI";
 
-// Concentric inner stroke geometry so stroked rounded rects stay strictly inside `r`
-// (prevents edge clipping against clip rects/window bounds and aligns 1px borders to pixel centers).
+// A stroked outline that stays strictly inside `r`, for focus and hover only.
 inline D2D1_ROUNDED_RECT inset_rrect(D2D1_RECT_F r, float rad, float stroke_w) noexcept {
     const float inset = stroke_w * 0.5f;
     const float rx = (rad > inset) ? (rad - inset) : 0.0f;

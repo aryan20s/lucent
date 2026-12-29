@@ -14,10 +14,10 @@ using Microsoft::WRL::ComPtr;
 
 namespace {
 
-constexpr float kPillDipH = 32.0f;
+constexpr float kPillDipH = 40.0f;
 constexpr float kMinPillDipW = 96.0f;
-constexpr float kMaxPillDipW = 380.0f;
-constexpr float kPadH = 14.0f;
+constexpr float kMaxPillDipW = 420.0f;
+constexpr float kPadH = 16.0f;
 constexpr float kGapTitleTiming = 12.0f;
 
 // Transparent animation canvas padding so spring overshoot & slide-to-edge never clip
@@ -43,8 +43,8 @@ bool SightlinePillWindow::create(
     dwrite_ = dwrite;
     on_click_ = std::move(on_click);
 
-    fmt_title_ = make_overlay_text_format(dwrite_, 12.0f, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_LEADING);
-    fmt_timing_ = make_overlay_text_format(dwrite_, 12.0f, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_TRAILING);
+    fmt_title_ = make_overlay_text_format(dwrite_, 15.0f, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_LEADING);
+    fmt_timing_ = make_overlay_text_format(dwrite_, 15.0f, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_TRAILING);
     if (!fmt_title_ || !fmt_timing_) return false;
 
     if (!create_window(hInstance, L"LucentSightlinePillV2", L"Sightline",
@@ -65,19 +65,8 @@ void SightlinePillWindow::destroy() {
     window_shown_ = false;
 }
 void SightlinePillWindow::remeasure_layout() {
-    auto measure_w = [&](const std::wstring& s, IDWriteTextFormat* fmt) -> float {
-        if (!dwrite_ || !fmt || s.empty()) return 0.0f;
-        Microsoft::WRL::ComPtr<IDWriteTextLayout> layout;
-        if (FAILED(dwrite_->CreateTextLayout(s.c_str(), static_cast<UINT32>(s.size()), fmt, 1000.0f, kPillDipH, layout.GetAddressOf()))) {
-            return static_cast<float>(s.size()) * 6.8f;
-        }
-        DWRITE_TEXT_METRICS tm{};
-        if (FAILED(layout->GetMetrics(&tm))) return static_cast<float>(s.size()) * 6.8f;
-        return std::ceil(tm.widthIncludingTrailingWhitespace);
-    };
-
-    const float tw = measure_w(title_, fmt_title_.Get());
-    timing_w_dip_ = measure_w(timing_, fmt_timing_.Get());
+    const float tw = overlay_text_w(dwrite_, fmt_title_.Get(), title_);
+    timing_w_dip_ = overlay_text_w(dwrite_, fmt_timing_.Get(), timing_);
     const float gap = (!title_.empty() && !timing_.empty()) ? kGapTitleTiming : 0.0f;
     pill_w_dip_ = std::clamp(kPadH * 2.0f + tw + gap + timing_w_dip_, kMinPillDipW, kMaxPillDipW);
 
@@ -252,27 +241,8 @@ void SightlinePillWindow::draw_pill(ID2D1RenderTarget* rt) {
     rt->SetTransform(D2D1::Matrix3x2F::Scale(sc, sc, D2D1::Point2F(pr.right, pr.top)) *
                      D2D1::Matrix3x2F::Translation(tx, ty));
 
-    // Frosted dark sapphire capsule
-    brush_->SetColor(rgba(10, 21, 40, 0.95f));
+    brush_->SetColor(kPanel);
     rt->FillRoundedRectangle(pill, brush_.Get());
-
-    // Crisp concentric top-lit outline strictly inside the capsule geometry
-    const D2D1_GRADIENT_STOP stops[3] = {
-        {0.00f, rgba(220, 242, 255, 0.42f)},
-        {0.55f, rgba(196, 230, 255, 0.30f)},
-        {1.00f, rgba(176, 218, 255, 0.22f)}
-    };
-    ComPtr<ID2D1GradientStopCollection> coll;
-    ComPtr<ID2D1LinearGradientBrush> rim_grad;
-    if (SUCCEEDED(rt->CreateGradientStopCollection(stops, 3, coll.GetAddressOf())) &&
-        SUCCEEDED(rt->CreateLinearGradientBrush(
-            D2D1::LinearGradientBrushProperties(D2D1::Point2F(0.0f, pr.top), D2D1::Point2F(0.0f, pr.bottom)),
-            coll.Get(), rim_grad.GetAddressOf()))) {
-        rt->DrawRoundedRectangle(inset_rrect(pr, rad, 1.0f), rim_grad.Get(), 1.0f);
-    } else {
-        brush_->SetColor(rgba(182, 224, 255, 0.34f));
-        rt->DrawRoundedRectangle(inset_rrect(pr, rad, 1.0f), brush_.Get(), 1.0f);
-    }
 
     // Two-part typography: title on the left, countdown / status on the right
     const float text_l = pr.left + kPadH;
@@ -286,7 +256,7 @@ void SightlinePillWindow::draw_pill(ID2D1RenderTarget* rt) {
                       D2D1::RectF(text_l, pr.top, title_r, pr.bottom), brush_.Get());
     }
     if (!timing_.empty()) {
-        brush_->SetColor(is_active_ && is_running_ ? kAccentCyan : kAccentAmber);
+        brush_->SetColor(is_active_ && is_running_ ? kTextPrimary : kAccentAmber);
         rt->DrawTextW(timing_.c_str(), static_cast<UINT32>(timing_.size()), fmt_timing_.Get(),
                       D2D1::RectF(title_r, pr.top, text_r, pr.bottom), brush_.Get());
     }

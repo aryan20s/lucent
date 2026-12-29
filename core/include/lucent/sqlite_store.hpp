@@ -137,6 +137,7 @@ public:
         static constexpr int kHeatW = 64;
         static constexpr int kHeatH = 36;
         static constexpr int kHeatCells = kHeatW * kHeatH;
+        static constexpr int kKeys = 103; // a full-size keyboard; counts saved with fewer keys load as the first ones
 
         double mouse_meters_today = 0.0;
         double mouse_meters_total = 0.0;
@@ -147,7 +148,7 @@ public:
         int shipped_blocks_total = 0;
         int focus_seconds_today = 0;
         std::string day_bucket;
-        std::array<uint32_t, 30> key_heat{};
+        std::array<uint32_t, kKeys> key_heat{};
         std::array<float, kHeatCells> move_grid{};
         std::array<float, kHeatCells> click_grid{};
     };
