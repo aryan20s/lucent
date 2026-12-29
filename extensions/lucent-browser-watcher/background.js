@@ -101,7 +101,8 @@ async function evaluateTab(tab, isActive) {
         url: tab.url,
         title: tab.title || "",
         privateAccess: await hasPrivateAccess(),
-        active: Boolean(isActive)
+        active: Boolean(isActive),
+        audible: Boolean(tab.audible)
       })
     });
     if (!resp.ok) return;
@@ -131,7 +132,7 @@ api.tabs.onActivated.addListener(() => {
 });
 
 api.tabs.onUpdated.addListener((_tabId, changeInfo, tab) => {
-  if (changeInfo.url || changeInfo.title || changeInfo.status === "complete") {
+  if (changeInfo.url || changeInfo.title || changeInfo.audible != null || changeInfo.status === "complete") {
     void evaluateTab(tab, Boolean(tab.active));
   }
 });

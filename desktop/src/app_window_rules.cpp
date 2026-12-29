@@ -97,7 +97,20 @@ std::vector<TextFieldId> AppWindow::shown_rule_fields() const {
 
 RulesProblem AppWindow::rule_fields_problem(TextFieldId* field) const {
     const MatchRules r = rule_fields();
+    if (modal_ == ModalKind::CountIdle && !rule_match::has_rules(r) && !rule_match::has_exclusions(r)) return {}; // an empty list
     RulesProblem p = modal_ == ModalKind::NewBlock ? rule_match::allowed_problem(r) : rule_match::problem(r);
+    if (p.message.empty() && modal_ == ModalKind::EditCategoryRule) {
+        // Two rules for one thing would leave it to their order which limit counts. Asked every frame, worked out once.
+        std::string key = editing_id_;
+        for (const auto member : kRuleMembers) key += '\x1F' + r.*member;
+        if (key != clash_key_) {
+            clash_key_ = key;
+            const categories::Clash c = categories::clash(category_rules_, r, editing_id_, rule_windows_);
+            clash_problem_ = c.rule ? RulesProblem{c.kind, false, "\xE2\x80\x9C" + c.rule->name + "\xE2\x80\x9D already matches " + c.what + ". Edit that rule, or take it out there first."}
+                                    : RulesProblem{};
+        }
+        p = clash_problem_;
+    }
     if (field && !p.message.empty()) {
         const int k = kind_index(p.field);
         const auto shown = shown_rule_fields();
@@ -113,6 +126,7 @@ void AppWindow::load_rule_activity() {
     store_current_activity();
     rule_windows_ = rule_match::window_times(db_.list_window_totals(
         SqliteStore::compute_recent_day_buckets(now_epoch(), 7, settings_.daily_reset_hour)));
+    clash_key_.clear();
     rule_apps_.clear();
     for (auto& a : rule_match::recent_apps(rule_windows_)) {
         const std::string lo = text::to_lower_ascii(a.app);
@@ -131,7 +145,7 @@ void AppWindow::refresh_rules_state() {
     if (key == rules_key_) return;
     rules_key_ = key;
     rules_problem_ = rule_fields_problem();
-    rules_preview_ = (modal_ == ModalKind::EditCategoryRule && rules_problem_.message.empty())
+    rules_preview_ = ((modal_ == ModalKind::EditCategoryRule || modal_ == ModalKind::CountIdle) && rules_problem_.message.empty())
         ? rule_match::preview(rule_fields(), rule_windows_, 4) : MatchPreview{};
 }
 
@@ -165,7 +179,7 @@ float AppWindow::draw_rules_editor(float l, float y, float r) {
         y += xh;
         if (rules_problem_.field == row.kind && !(typing_app && row.kind == MatchKind::Exe)) y = form_error(l, y, r, problem);
     }
-    if (rule_rows_ != 0b1111) {
+    if (rule_rows_ != (modal_ == ModalKind::CountIdle ? 0b0111 : 0b1111)) {
         if (!first) y += kGapCard;
         else if (whitelist) y = form_label(l, y, r, L"Allowed apps and sites");
         const D2D1_RECT_F ar = D2D1::RectF(l, y, l + button_w(L"Add Match ▾"), y + kButtonH);
@@ -232,7 +246,8 @@ void AppWindow::draw_rule_input(D2D1_RECT_F r, TextFieldId id, const wchar_t* pl
 void AppWindow::show_add_rule_menu(D2D1_RECT_F anchor) {
     HMENU menu = CreatePopupMenu();
     if (!menu) return;
-    for (int k = 0; k < 4; ++k) {
+    const int kinds = modal_ == ModalKind::CountIdle ? 3 : 4; // Android has no such list
+    for (int k = 0; k < kinds; ++k) {
         if (!(rule_rows_ & (1u << k))) AppendMenuW(menu, MF_STRING, static_cast<UINT_PTR>(k + 1), kRuleKinds[k].menu_label);
     }
     const float px = dpi_ / 96.0f;
@@ -417,7 +432,7 @@ void AppWindow::draw_app_suggestions(float h) {
         const float mid = y + kSuggestRowH * 0.5f;
         if (i == suggest_.highlighted) fill_rrect(row, kCtlRadius, kSegOn);
         else if (hv > 0.01f) fill_rrect(row, kCtlRadius, rgba(255, 255, 255, 0.08f * hv));
-        if (std::find(added.begin(), added.end(), app.app) != added.end()) draw_mid(L"✓", l + 8.0f, mid, l + 26.0f, fmt_small_.Get(), kAccentCyan);
+        if (std::find(added.begin(), added.end(), app.app) != added.end()) draw_mid(L"✓", l + 8.0f, mid, l + 26.0f, fmt_small_.Get(), kAccent);
         draw_mid(to_wide(app.app), l + 28.0f, mid, r - 96.0f, fmt_body_.Get(), kTextPrimary);
         draw_mid(format_duration_hm(app.seconds), r - 92.0f, mid, r - 8.0f, fmt_fine_right_.Get(), kTextSecondary);
         buttons_.push_back(HitButton{row, hk, [this, name = app.app]() { pick_app_suggestion(name); }, true});

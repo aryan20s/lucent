@@ -423,6 +423,65 @@ std::string line_start(std::string s) {
     return s;
 }
 
+// The alternatives of a pattern, those of a group at its end included: "a(b|c)|d" is "ab", "ac" and "d".
+void add_alternatives(std::string_view p, const std::string& before, std::vector<std::string>& out, int depth = 0) {
+    const auto parts = [](std::string_view s) {
+        std::vector<std::string_view> v;
+        size_t from = 0;
+        int open = 0;
+        bool set = false;
+        for (size_t i = 0; i < s.size(); ++i) {
+            if (s[i] == '\\') ++i;
+            else if (set) set = s[i] != ']';
+            else if (s[i] == '[') set = true;
+            else if (s[i] == '(') ++open;
+            else if (s[i] == ')') --open;
+            else if (s[i] == '|' && open == 0) { v.push_back(s.substr(from, i - from)); from = i + 1; }
+        }
+        v.push_back(s.substr(from));
+        return v;
+    };
+    // Where the group that ends `s` begins
+    const auto last_group = [](std::string_view s) {
+        std::vector<size_t> open;
+        bool set = false;
+        size_t at = std::string_view::npos;
+        for (size_t i = 0; i < s.size(); ++i) {
+            at = std::string_view::npos;
+            if (s[i] == '\\') ++i;
+            else if (set) set = s[i] != ']';
+            else if (s[i] == '[') set = true;
+            else if (s[i] == '(') open.push_back(i);
+            else if (s[i] == ')' && !open.empty()) { at = open.back(); open.pop_back(); }
+        }
+        return at;
+    };
+    for (const std::string_view part : parts(p)) {
+        const size_t at = depth < 8 ? last_group(part) : std::string_view::npos;
+        if (at == std::string_view::npos) { push_unique(out, before + std::string(part)); continue; }
+        std::string_view inner = part.substr(at + 1, part.size() - at - 2);
+        if (inner.starts_with("?:")) inner.remove_prefix(2);
+        if (inner.starts_with("?")) { push_unique(out, before + std::string(part)); continue; }
+        add_alternatives(inner, before + std::string(part.substr(0, at)), out, depth + 1);
+    }
+}
+
+// Whether every alternative of `few` is one of `many`.
+bool within(const std::string& few, const std::string& many) {
+    const std::string a = text::trim_ascii(few), b = text::trim_ascii(many);
+    if (a.empty() || a == b) return true;
+    if (b.empty()) return false;
+    std::vector<std::string> as, bs;
+    add_alternatives(a, {}, as);
+    add_alternatives(b, {}, bs);
+    return std::all_of(as.begin(), as.end(), [&](const std::string& x) { return std::find(bs.begin(), bs.end(), x) != bs.end(); });
+}
+
+bool names_within(const std::string& few, const std::string& many) {
+    const auto as = rule_match::exe_names(few), bs = rule_match::exe_names(many);
+    return std::all_of(as.begin(), as.end(), [&](const std::string& x) { return std::find(bs.begin(), bs.end(), x) != bs.end(); });
+}
+
 } // namespace
 
 std::string_view match_kind_key(MatchKind kind) noexcept {
@@ -582,6 +641,40 @@ std::string sites_pattern(const std::vector<std::string>& sites) {
         alts += (alts.empty() ? "" : "|") + regex_escape(lo) + (lo.find('/') == std::string::npos ? "([/:?#]|$)" : "");
     }
     return "^https?://([^/?#]*\\.)?(" + alts + ")";
+}
+
+bool covers(const MatchRules& now, const MatchRules& before) {
+    return names_within(before.exe, now.exe) && within(before.title, now.title) && within(before.url, now.url) && within(before.package, now.package) &&
+           names_within(now.not_exe, before.not_exe) && within(now.not_title, before.not_title) && within(now.not_url, before.not_url) &&
+           within(now.not_package, before.not_package);
+}
+
+std::vector<GuardTarget> samples(const MatchRules& r) {
+    std::vector<GuardTarget> out;
+    const auto add = [&](GuardTarget t) {
+        if (!match(r, t)) return false;
+        out.push_back(std::move(t));
+        return true;
+    };
+    for (const std::string& exe : exe_names(r.exe)) add(activity_target(exe, "", ""));
+    for (const std::string& site : plain_pattern(MatchKind::Url, r.url)) {
+        if (site.find(' ') != std::string::npos) continue; // in our own words, not an address
+        for (const char* head : {"https://", "https://www.", "http://", "http://www."}) {
+            if (add(activity_target("browser", "", head + site)) || add(activity_target("browser", "", head + site + "/"))) break;
+        }
+    }
+    for (const std::string& name : plain_pattern(MatchKind::Title, r.title)) {
+        const size_t from = name.find(kOpenQuote), to = name.rfind(kCloseQuote);
+        if (from == std::string::npos || to == std::string::npos) continue;
+        GuardTarget t{};
+        t.window_title = name.substr(from + 3, to - from - 3);
+        add(std::move(t));
+    }
+    for (std::string pkg : plain_pattern(MatchKind::Package, r.package)) {
+        replace_all(pkg, kEllipsis, "");
+        add(activity_target(pkg, "", ""));
+    }
+    return out;
 }
 
 MatchRules rules_for_activity(const std::string& label, bool is_site) {

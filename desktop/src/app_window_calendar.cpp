@@ -27,7 +27,7 @@ constexpr float kScopeW      = 360.0f;
 constexpr float kMiniMonthW  = 300.0f;
 constexpr float kResizeEdge  = 7.0f;
 constexpr int kMinutesPerDay = 24 * 60;
-constexpr D2D1_COLOR_F kEventBase = rgba(14, 27, 48, 1.0f);
+constexpr D2D1_COLOR_F kEventBase = kPanel;
 constexpr int kWeekOrder[7] = {1, 2, 3, 4, 5, 6, 0}; // Monday first
 
 constexpr const wchar_t* kHourLabels[24] = {
@@ -542,6 +542,7 @@ float AppWindow::draw_cal_toolbar(D2D1_RECT_F view, float y, bool docked) {
 
     // The range opens a mini month to jump to any day
     const D2D1_RECT_F tr = D2D1::RectF(x, y, x + range_w, y + kButtonH);
+    fill_rrect(tr, kCtlRadius, kSegTrack);
     draw_button(tr, L"", "cal_rng", kBtnQuiet, [this, tr]() {
         open_mini_month(MiniMonthTarget::CalendarRange, cal_anchor_ == kNoDay ? local_day_of(now_epoch()) : cal_anchor_, tr);
     });
@@ -596,7 +597,7 @@ void AppWindow::draw_cal_event(D2D1_RECT_F r, const CalItem& it, int64_t today, 
         draw_cap(it.title_w, l, y, tr, fmt_label_.Get(), name_col);
         const float sx = l + name_w + 10.0f;
         draw_cap(span, sx, y, tr, fmt_small_.Get(), kTextSecondary);
-        if (active) draw_cap(L"Active", sx + std::ceil(measure_text_w(span, fmt_small_.Get())) + 10.0f, y, tr, fmt_small_.Get(), kAccentCyan);
+        if (active) draw_cap(L"Active", sx + std::ceil(measure_text_w(span, fmt_small_.Get())) + 10.0f, y, tr, fmt_small_.Get(), kAccent);
         return;
     }
     if (h < 34.0f) {
@@ -634,7 +635,7 @@ void AppWindow::draw_cal_grid(D2D1_RECT_F card, int64_t first, int n, int64_t to
         const bool is_today = first + i == today;
         const float cl = cols_l + col_w * static_cast<float>(i);
         const std::wstring name = day_name(first + i, name_set);
-        const D2D1_COLOR_F col = is_today ? kAccentCyan : kTextSecondary;
+        const D2D1_COLOR_F col = is_today ? kAccent : kTextSecondary;
         if (n == 1) draw_mid(name, cl + 10.0f, card.top + kCalHeadH * 0.5f, cols_r, fmt_nav_bold_.Get(), col);
         else draw_mid(name, cl, card.top + kCalHeadH * 0.5f, cl + col_w, is_today ? fmt_body_bold_mid_.Get() : fmt_body_mid_.Get(), col);
     }
@@ -674,7 +675,7 @@ void AppWindow::draw_cal_grid(D2D1_RECT_F card, int64_t first, int n, int64_t to
     const bool any_today = today >= first && today < first + n;
     if (any_today && n > 1) {
         const float cl = cols_l + col_w * static_cast<float>(today - first);
-        brush_->SetColor(rgba(66, 154, 244, 0.07f));
+        brush_->SetColor(rgba(143, 192, 242, 0.06f));
         dc_->FillRectangle(D2D1::RectF(cl, vis_top, cl + col_w, vis_bot), brush_.Get());
     }
     for (int h = 1; h < 24; ++h) {
@@ -741,7 +742,7 @@ void AppWindow::draw_cal_grid(D2D1_RECT_F card, int64_t first, int n, int64_t to
     // Now: a line across today's column
     if (any_today) {
         const float cl = cols_l + col_w * static_cast<float>(today - first), ly = std::floor(top + static_cast<float>(nm) / 60.0f * H);
-        brush_->SetColor(kAccentCyan);
+        brush_->SetColor(kAccent);
         dc_->FillRectangle(D2D1::RectF(cl, ly - 1.0f, cl + col_w, ly + 1.0f), brush_.Get());
     }
 
@@ -757,7 +758,7 @@ void AppWindow::draw_cal_grid(D2D1_RECT_F card, int64_t first, int n, int64_t to
                                                                         D2D1_LINE_JOIN_ROUND, 10.0f, D2D1_DASH_STYLE_DASH),
                                             nullptr, 0, dash_stroke_.GetAddressOf());
         }
-        fill_rrect(g, kCtlRadius, rgba(92, 212, 255, 0.12f));
+        fill_rrect(g, kCtlRadius, rgba(143, 192, 242, 0.12f));
         brush_->SetColor(kFocusRing);
         dc_->DrawRoundedRectangle(inset_rrect(g, kCtlRadius, 1.0f), brush_.Get(), 1.0f, dash_stroke_.Get());
         draw_mid(W(hhmm_of(s) + " – " + hhmm_of(e)), g.left + 8.0f, g.top + 11.0f, g.right - 6.0f, fmt_label_.Get(), kTextPrimary);
@@ -956,7 +957,7 @@ void AppWindow::draw_cal_month_direct(D2D1_RECT_F card, int64_t first, int64_t t
             if (hit.right > hit.left) buttons_.push_back(HitButton{hit, hk, [this, d]() { cal_anchor_ = d; cal_set_view(0); }, true});
         }
         const float l = c.left + 8.0f, r = c.right - 6.0f;
-        draw_mid(kDayNums[std::clamp(dd, 0, 31)], l, c.top + 16.0f, r, is_today ? fmt_nav_bold_.Get() : fmt_nav_.Get(), is_today ? kAccentCyan : in_month ? kTextPrimary : kTextMuted);
+        draw_mid(kDayNums[std::clamp(dd, 0, 31)], l, c.top + 16.0f, r, is_today ? fmt_nav_bold_.Get() : fmt_nav_.Get(), is_today ? kAccent : in_month ? kTextPrimary : kTextMuted);
 
         const auto& items = cal_items_[static_cast<size_t>(i)];
         const int total = static_cast<int>(items.size());
@@ -1292,7 +1293,7 @@ void AppWindow::draw_mini_month(float w, float h) {
         if (d == mm_.selected) fill_rrect(cell, kCtlRadius, kSegOn);
         else if (const float hv = hover_amount(hk); hv > 0.01f) fill_rrect(cell, kCtlRadius, rgba(255, 255, 255, 0.08f * hv));
         draw_mid(kDayNums[std::clamp(dd, 0, 31)], cell.left, ct + kCellH * 0.5f, cell.right, d == today || d == mm_.selected ? fmt_body_bold_mid_.Get() : fmt_body_mid_.Get(),
-                 d == today ? kAccentCyan : mo != mmon ? kTextMuted : kTextPrimary);
+                 d == today ? kAccent : mo != mmon ? kTextMuted : kTextPrimary);
         buttons_.push_back(HitButton{cell, hk, [this, d]() { mini_month_pick(d); }, true});
     }
 }

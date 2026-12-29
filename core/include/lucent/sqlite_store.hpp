@@ -1,6 +1,7 @@
 #pragma once
 
 #include "lucent/activity_files.hpp"
+#include "lucent/categories.hpp"
 #include "lucent/types.hpp"
 
 #include <mutex>
@@ -87,7 +88,7 @@ public:
     // Use per limit and day, each as one span of that length: what Progress judges limits by.
     std::vector<UsageSpan> list_limit_totals(const std::vector<std::string>& day_buckets) const;
     // Computes exact interval-union used seconds for a service on a given 4AM day bucket
-    // (excludes contextual_exempt spans, never double-counts overlapping PC + phone spans).
+    // (excludes contextual_exempt spans, which Windows no longer records, never double-counts overlapping PC + phone spans).
     int64_t compute_used_seconds(const std::string& service_id, const std::string& day_bucket) const;
 
     // Decision Cache persistence
@@ -113,6 +114,13 @@ public:
     // Adds the built-in category rules once per database; true when it did, so history can be sorted again.
     bool add_default_category_rules();
     bool delete_category_rule(const std::string& id);
+    // Changes of limited rules that wait (categories::split_edit), one per rule at most.
+    bool set_rule_change(const categories::RuleChange& change);
+    bool clear_rule_change(const std::string& rule_id);
+    std::vector<categories::RuleChange> list_rule_changes() const;
+    int apply_rule_changes(int64_t now_s); // those that are due; returns how many
+    bool save_count_idle(const categories::CountIdle& list);
+    categories::CountIdle load_count_idle() const;
     // Puts all recorded activity in the categories these rules give it; returns how many events changed.
     int reclassify_activity_events(const std::vector<CategoryRule>& user_rules);
 

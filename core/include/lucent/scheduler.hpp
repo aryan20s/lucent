@@ -107,10 +107,14 @@ inline bool session_guards_drift(const ActiveSession& s) noexcept {
     return !session_guards(s) && session_is_strict(s) && !session_on_pause(s);
 }
 
-// Quitting for an hour works twice a day.
+// Quitting for an hour works twice a day, and once when a daily limit is reached.
 inline constexpr int kHourQuitsPerDay = 2;
-inline int hour_quits_left(const AppSettings& s, const std::string& today_bucket) {
-    return s.quit_day == today_bucket ? std::max(0, kHourQuitsPerDay - s.quit_hours) : kHourQuitsPerDay;
+inline constexpr int kHourQuitsAtLimit = 1;
+// Work a day needs before Park & Close is free, and how long a day off can be given back.
+inline constexpr int kParkWorkSec = 15 * 60;
+inline constexpr int kDayOffBackSec = 10 * 60;
+inline int hour_quits_left(const AppSettings& s, const std::string& today_bucket, int per_day = kHourQuitsPerDay) {
+    return s.quit_day == today_bucket ? std::max(0, per_day - s.quit_hours) : per_day;
 }
 inline void count_hour_quit(AppSettings& s, const std::string& today_bucket) {
     s.quit_hours = s.quit_day == today_bucket ? s.quit_hours + 1 : 1;

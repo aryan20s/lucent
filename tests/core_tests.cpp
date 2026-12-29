@@ -10,6 +10,7 @@
 #include "lucent/scheduler.hpp"
 #include "lucent/sqlite_store.hpp"
 #include "lucent/state_store.hpp"
+#include "lucent/terrain.hpp"
 #include "lucent/text_edit.hpp"
 #include "lucent/text_util.hpp"
 
@@ -2555,6 +2556,146 @@ int main() {
         CHECK(categories::off_duty_names({disc, x, y, z}) == "Discord, Steam and 2 more" && categories::off_duty_names({feeds}).empty());
     }
 
+    // A looser limit waits for a reset 6 hours away or more; a stricter one counts at once
+    {
+        const int64_t day = local_day_of(static_cast<int64_t>(std::time(nullptr)));
+        const auto at = [&](int64_t d, int h, int m = 0) { return local_epoch_at(d, h * 60 + m); };
+        CHECK(categories::looser_from(at(day, 15), 4) == at(day + 1, 4));
+        CHECK(categories::looser_from(at(day, 21, 59), 4) == at(day + 1, 4) && categories::looser_from(at(day, 22, 1), 4) == at(day + 2, 4));
+        CHECK(categories::looser_from(at(day, 3, 55), 4) == at(day + 1, 4) && categories::looser_from(at(day, 4), 4) == at(day + 1, 4));
+
+        const int64_t now = at(day, 15);
+        CategoryRule yt{};
+        yt.id = "yt"; yt.name = "YouTube"; yt.category = "Fun"; yt.bucket = LifeBucket::Fun;
+        yt.rules.url = rule_match::site_pattern("youtube.com");
+        yt.daily_limit_sec = 1800; yt.checkin_every_sec = 600;
+        const auto edit = [&](auto change) { CategoryRule e = yt; change(e); return categories::split_edit(&yt, e, now, 4); };
+        CHECK(!edit([](CategoryRule&) {}).later);
+        const auto more = edit([](CategoryRule& r) { r.daily_limit_sec = 3600; r.name = "Videos"; });
+        CHECK(more.later && more.later->due_s == at(day + 1, 4) && more.now.daily_limit_sec == 1800 && more.now.name == "Videos" && more.later->to.daily_limit_sec == 3600);
+        const auto none = edit([](CategoryRule& r) { r.daily_limit_sec = -1; r.checkin_every_sec = 0; });
+        CHECK(none.later && none.now.daily_limit_sec == 1800 && none.now.checkin_every_sec == 600 && !none.later->to.has_limit());
+        const auto less = edit([](CategoryRule& r) { r.daily_limit_sec = 900; r.checkin_every_sec = 300; });
+        CHECK(!less.later && less.now.daily_limit_sec == 900 && less.now.checkin_every_sec == 300);
+        CHECK(!edit([](CategoryRule& r) { r.daily_limit_sec = 0; r.checkin_every_sec = 0; }).later);
+        const auto rarer = edit([](CategoryRule& r) { r.daily_limit_sec = 900; r.checkin_every_sec = 900; });
+        CHECK(rarer.later && rarer.now.daily_limit_sec == 900 && rarer.now.checkin_every_sec == 600);
+        const auto park = edit([](CategoryRule& r) { r.allow_off_duty = true; });
+        CHECK(park.later && !park.now.allow_off_duty && park.later->to.allow_off_duty);
+        CHECK(!edit([](CategoryRule& r) { r.rules.url = rule_match::sites_pattern({"youtube.com", "twitch.tv"}); }).later);
+        CHECK(!edit([](CategoryRule& r) { r.rules.exe = "vlc.exe"; }).later);
+        const auto except = edit([](CategoryRule& r) { r.rules.not_title = "Lecture"; });
+        CHECK(except.later && except.now.rules.not_title.empty());
+        CHECK(edit([](CategoryRule& r) { r.rules.url = rule_match::site_pattern("youtube.com/shorts"); }).later);
+        CHECK(categories::deletes_later(yt, now));
+
+        // A new limit can be undone for 10 minutes; one a rule never had is no loosening
+        CategoryRule plain = yt;
+        plain.daily_limit_sec = -1;
+        CategoryRule fresh = categories::split_edit(&plain, yt, now, 4).now;
+        CHECK(fresh.limit_since_s == now && categories::split_edit(nullptr, yt, now, 4).now.limit_since_s == now);
+        CHECK(!categories::split_edit(&fresh, plain, now + 599, 4).later && categories::split_edit(&fresh, plain, now + 600, 4).later);
+        CHECK(!categories::deletes_later(fresh, now + 599) && categories::deletes_later(fresh, now + 600) && categories::deletes_later(fresh, now - 1));
+        CHECK(!categories::deletes_later(plain, now));
+        // Lowering and raising it again does not make it new
+        CHECK(categories::split_edit(&fresh, less.now, now + 60, 4).now.limit_since_s == now);
+
+        // Stored, listed, applied when due and not before
+        SqliteStore sdb;
+        CHECK(sdb.open(":memory:", /*seed_if_empty=*/false));
+        CHECK(sdb.upsert_category_rule(fresh) && sdb.list_category_rules().at(0).limit_since_s == now);
+        CHECK(sdb.set_rule_change(*more.later) && sdb.set_rule_change(*park.later)); // the later one replaces it
+        auto waiting = sdb.list_rule_changes();
+        CHECK(waiting.size() == 1 && categories::same_rule(waiting[0].to, park.later->to) && waiting[0].due_s == at(day + 1, 4));
+        CHECK(sdb.apply_rule_changes(at(day + 1, 4) - 1) == 0 && !sdb.list_category_rules().at(0).allow_off_duty);
+        CHECK(sdb.apply_rule_changes(at(day + 1, 4)) == 1 && sdb.list_category_rules().at(0).allow_off_duty && sdb.list_rule_changes().empty());
+        categories::RuleChange gone{yt, true, now + 5};
+        CHECK(sdb.set_rule_change(gone) && sdb.clear_rule_change("yt") && sdb.apply_rule_changes(now + 5) == 0 && sdb.list_category_rules().size() == 1);
+        CHECK(sdb.set_rule_change(gone) && sdb.apply_rule_changes(now + 5) == 1 && sdb.list_category_rules().empty());
+        CHECK(sdb.set_rule_change(gone) && sdb.list_rule_changes().empty()); // of a rule that is gone
+
+        AppSettings s = sdb.load_settings();
+        CHECK(s.guard_off_at == 0 && s.day_off_at == 0);
+        s.day_off_at = 11; s.tracking_off_at = 12; s.guard_off_at = 13; s.reopen_off_at = 5000000000;
+        CHECK(sdb.save_settings(s));
+        s = sdb.load_settings();
+        CHECK(s.day_off_at == 11 && s.tracking_off_at == 12 && s.guard_off_at == 13 && s.reopen_off_at == 5000000000);
+        s.quit_day = "d"; s.quit_hours = 1;
+        CHECK(hour_quits_left(s, "d") == 1 && hour_quits_left(s, "d", kHourQuitsAtLimit) == 0 && hour_quits_left(s, "e", kHourQuitsAtLimit) == 1);
+    }
+
+    // Time that counts without input: added at once, taken out later while there are limits
+    {
+        const int64_t now = local_epoch_at(local_day_of(static_cast<int64_t>(std::time(nullptr))), 15 * 60), due = categories::looser_from(now, 4);
+        MatchRules one, two, title;
+        one.exe = "vlc.exe"; two.exe = "vlc.exe, Zoom.exe"; title = one; title.title = "Lecture"; title.not_title = "Break";
+        const GuardTarget vlc = rule_match::activity_target("vlc.exe", "Film", ""), zoom = rule_match::activity_target("Zoom.exe", "Zoom", "");
+        CHECK(!categories::CountIdle{}.matches(vlc) && categories::short_list({}) == "None");
+        const auto both = categories::edit_count_idle({one, {}, 0}, two, true, now, 4);
+        CHECK(both.due_s == 0 && both.matches(vlc) && both.matches(zoom));
+        auto less = categories::edit_count_idle(both, one, true, now, 4);
+        CHECK(less.due_s == due && less.matches(zoom) && less.edited().exe == "vlc.exe");
+        CHECK(categories::edit_count_idle(less, one, true, now + 3600 * 24, 4).due_s == due); // it does not wait anew
+        CHECK(categories::edit_count_idle(less, two, true, now, 4).due_s == 0);
+        CHECK(categories::edit_count_idle(both, {}, true, now, 4).matches(vlc) && !categories::edit_count_idle(both, {}, false, now, 4).matches(vlc));
+        // One swapped for another: the new one counts already
+        MatchRules swapped; swapped.exe = "Zoom.exe";
+        const auto swap = categories::edit_count_idle({one, {}, 0}, swapped, true, now, 4);
+        CHECK(swap.due_s == due && swap.matches(vlc) && swap.matches(zoom));
+        CHECK(categories::edit_count_idle({one, {}, 0}, title, true, now, 4).due_s == due); // an exception takes out too
+        CHECK(categories::short_list(one) == "vlc.exe" && categories::short_list(two) == "vlc.exe and Zoom.exe");
+        two.exe += ", a.exe, b.exe";
+        CHECK(categories::short_list(two) == "vlc.exe, Zoom.exe and 2 more");
+
+        SqliteStore sdb;
+        CHECK(sdb.open(":memory:", /*seed_if_empty=*/false) && !sdb.load_count_idle().matches(vlc));
+        CHECK(sdb.save_count_idle(less));
+        auto back = sdb.load_count_idle();
+        CHECK(back.due_s == due && categories::same_matches(back.now, less.now) && categories::same_matches(back.later, less.later));
+        CHECK(sdb.save_count_idle({title, {}, 0}));
+        back = sdb.load_count_idle();
+        CHECK(back.due_s == 0 && categories::same_matches(back.now, title) && !rule_match::has_rules(back.later));
+        CHECK(sdb.clear_all_user_data() && !rule_match::has_rules(sdb.load_count_idle().now));
+    }
+
+    // No second rule for what another rule matches already
+    {
+        std::vector<CategoryRule> rules = categories::default_rules();
+        const auto hit = [&](const MatchRules& r, const std::string& id = {}, const std::vector<WindowTime>& seen = {}) {
+            const categories::Clash c = categories::clash(rules, r, id, seen);
+            return c.rule ? c.rule->id + " " + c.what : std::string();
+        };
+        const auto url = [](const std::string& p) { MatchRules r; r.url = p; return r; };
+        const auto exe = [](const std::string& p) { MatchRules r; r.exe = p; return r; };
+        CHECK(hit(url(rule_match::site_pattern("example.org"))).empty() && hit(exe("Balatro.exe")).empty());
+        CHECK(hit(url(rule_match::site_pattern("twitch.tv"))) == "def_10_streaming twitch.tv");
+        CHECK(hit(url(rule_match::site_pattern("youtube.com/feed"))).starts_with("def_10_streaming"));
+        CHECK(!hit(url("^https://www\\.netflix\\.com/")).empty());
+        CHECK(hit(exe("Balatro.exe, Discord.exe")) == "def_11_messaging Discord.exe");
+        MatchRules wide = url(rule_match::site_pattern("facebook.com")); // over "facebook.com/reel"
+        CHECK(hit(wide).starts_with("def_01_short_video"));
+        wide.not_url = "facebook\\.com/reel";
+        CHECK(hit(wide).empty());
+        // A pattern with no plain reading is found out by what was used lately
+        const std::vector<WindowTime> seen{{"chrome.exe", "Home", "https://www.twitch.tv/directory", 60}};
+        CHECK(!hit(url("twi[t]ch\\.t.*")).empty()); // the other rule's own sites are tried too
+        CHECK(hit(url("twi[t]ch\\.tv/dir.*")).empty() && !hit(url("twi[t]ch\\.tv/dir.*"), {}, seen).empty());
+        // The starting rules overlap on purpose: they can be edited, but take in nothing more
+        for (const CategoryRule& r : rules) CHECK(hit(r.rules, r.id, seen).empty());
+        CHECK(!hit(url(rule_match::sites_pattern({"youtube.com", "tiktok.com"})), "def_01_short_video").empty());
+    }
+
+    // Work needed for a free Park & Close is added up over the day
+    {
+        SqliteStore sdb;
+        CHECK(sdb.open(":memory:", /*seed_if_empty=*/false));
+        SessionLog log{};
+        log.day_bucket = "2026-12-29"; log.title = "Essay"; log.bucket = LifeBucket::Work; log.duration_sec = 500; log.started_epoch_s = 1000; log.ended_epoch_s = 1500;
+        CHECK(sdb.add_session_log(log) && sdb.add_session_log(log));
+        log.bucket = LifeBucket::Fun;
+        CHECK(sdb.add_session_log(log) && sdb.days_off("2026-12-29").work_sec_today == 1000 && sdb.days_off("2026-12-30").work_sec_today == 0);
+    }
+
     // A changed description has the task judged again, except what an appeal allowed
     {
         SqliteStore sdb;
@@ -3330,6 +3471,25 @@ int main() {
         CHECK(s4.tick(1, local_epoch_at(today, 10 * 60)).fired_reminders.empty());
         const auto dated = s4.tick(1, local_epoch_at(today + 1, 10 * 60)).fired_reminders;
         CHECK(dated.size() == 1 && dated[0].source_id == "t_dated");
+    }
+
+    // The map behind the app: every line closes, none runs behind the title, and a larger window shows the same map
+    {
+        const terrain::Calm calm{290.0f, 40.0f, 170.0f, 75.0f};
+        const auto lines = terrain::contours(1536.0f, 793.0f, calm);
+        CHECK(lines.size() > 40);
+        std::set<int> levels;
+        for (const auto& line : lines) {
+            levels.insert(line.level);
+            const auto far = [](terrain::Point a, terrain::Point b) { return std::hypot(a.x - b.x, a.y - b.y) > terrain::kStep * 1.5f; };
+            CHECK(!far(line.points.front(), line.points.back()));
+            for (size_t i = 1; i < line.points.size(); ++i) CHECK(!far(line.points[i - 1], line.points[i]));
+            for (const auto& p : line.points) CHECK(p.x < 215.0f || p.x > 365.0f || p.y < 15.0f || p.y > 62.0f);
+        }
+        CHECK(levels.size() > 20 && levels.count(5) && levels.count(6));
+        const terrain::Grid a = terrain::heights(1536.0f, 793.0f, calm), b = terrain::heights(2560.0f, 1400.0f, calm);
+        for (int j = 1; j < 100; ++j) for (int i = 1; i < 190; ++i) CHECK(std::abs(a.at(i, j) - b.at(i, j)) < 0.12f);
+        for (const auto& line : terrain::contours(0.0f, 0.0f, calm)) CHECK(line.points.size() > 2); // nor is a window without a size a problem
     }
 
     std::cout << "All lucent_core + SQLite3 + Scheduler + Activity + Guard tests passed! (PCM peak=" << peak << ")\n";

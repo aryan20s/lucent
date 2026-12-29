@@ -5,6 +5,7 @@
 
 #include <array>
 #include <cstdint>
+#include <optional>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -51,6 +52,52 @@ std::string coverage(const std::vector<CategoryRule>& rules, const GuardTarget& 
 std::vector<CategoryRule> in_force(std::vector<CategoryRule> rules, bool off_duty);
 // Names what Park & Close allows: "Discord", "Discord and Steam", "Discord, Steam and 2 more". Empty: nothing.
 std::string off_duty_names(const std::vector<CategoryRule>& rules);
+
+// ---- Changing a limit ----
+// Stricter counts at once. Looser waits for a daily reset at least 6 hours away, so a limit cannot be lifted at the
+// moment it is in the way.
+inline constexpr int64_t kLooserNoticeSec = 6 * 3600;
+inline constexpr int64_t kNewLimitUndoSec = 10 * 60; // a limit this new can be changed freely
+int64_t looser_from(int64_t now_s, int reset_hour) noexcept;
+
+struct RuleChange {
+    CategoryRule to;     // the rule as it will be; of one to be deleted, its id
+    bool remove = false;
+    int64_t due_s = 0;
+};
+// An edit of `old`: what counts from now on, and what waits.
+struct RuleEdit {
+    CategoryRule now;
+    std::optional<RuleChange> later;
+};
+RuleEdit split_edit(const CategoryRule* old, const CategoryRule& edited, int64_t now_s, int reset_hour);
+// Whether deleting it waits too.
+bool deletes_later(const CategoryRule& rule, int64_t now_s) noexcept;
+bool same_rule(const CategoryRule& a, const CategoryRule& b);
+
+// Apps, titles and pages whose time counts with nobody at the keyboard. What is added counts at once; what is taken
+// out still does until `due_s` while there are limits.
+struct CountIdle {
+    MatchRules now;
+    MatchRules later;  // while due_s > 0: the list as it will be
+    int64_t due_s = 0;
+
+    const MatchRules& edited() const noexcept { return due_s > 0 ? later : now; }
+    bool matches(const GuardTarget& t) const;
+};
+CountIdle edit_count_idle(const CountIdle& old, const MatchRules& edited, bool has_limits, int64_t now_s, int reset_hour);
+bool same_matches(const MatchRules& a, const MatchRules& b);
+// "None", "vlc.exe", "vlc.exe and Zoom.exe" or "vlc.exe, Zoom.exe and 2 more".
+std::string short_list(const MatchRules& rules);
+
+// The first other rule that already matches something the rule `id` (empty for a new one) would newly match with
+// `edited`, or none. `windows` is recent activity to try it on.
+struct Clash {
+    const CategoryRule* rule = nullptr;
+    std::string what; // "youtube.com"
+    MatchKind kind = MatchKind::None;
+};
+Clash clash(const std::vector<CategoryRule>& rules, const MatchRules& edited, const std::string& id, const std::vector<WindowTime>& windows);
 
 struct Uncategorized {
     std::string label; // an exe, a package or a site

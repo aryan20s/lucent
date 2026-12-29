@@ -425,12 +425,12 @@ void GuardOverlayWindow::render_into(ID2D1RenderTarget* rt, float w_dip, float h
             rt->DrawBitmap(blur_bmp.Get(), full, 1.0f, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
         }
     } else {
-        br->SetColor(rgba(8, 15, 28, 0.92f));
+        br->SetColor(rgba(8, 13, 24, 0.92f));
         rt->FillRectangle(full, br.Get());
     }
 
     // A dark tint over the blurred app
-    br->SetColor(rgba(6, 13, 26, 0.42f));
+    br->SetColor(rgba(6, 10, 19, 0.46f));
     rt->FillRectangle(full, br.Get());
 
     // Layer 2: Existing Guard Shield dialog floating cleanly centered above the blur!
@@ -486,7 +486,7 @@ void GuardOverlayWindow::render_into(ID2D1RenderTarget* rt, float w_dip, float h
             br->SetColor(kFocusRing);
             rt->DrawRoundedRectangle(inset_rrect(r, kCtlRadius, 1.5f), br.Get(), 1.5f);
         }
-        br->SetColor(b.primary ? kKnob : kTextPrimary);
+        br->SetColor(b.primary ? kOnPrimary : kTextPrimary);
         rt->DrawText(b.label.c_str(), static_cast<UINT32>(b.label.size()), fmt_btn_.Get(), r, br.Get());
         // Hit rects live in window space, so undo the card's animation transform
         D2D1::Matrix3x2F m;

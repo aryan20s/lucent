@@ -193,6 +193,37 @@ void AppWindow::discard_gpu_resources() {
     backdrop_h_ = 0.0f;
 }
 
+// The map's lines, kept for all windows up to a size: while a window is being resized they are not worked out again.
+void AppWindow::ensure_map_lines(float w_dip, float h_dip) {
+    // Flat ground behind the title, wherever the page has it
+    terrain::Calm calm;
+    if (plan_open_) {
+        calm = {std::floor((w_dip - std::min(w_dip - 48.0f, 900.0f)) * 0.5f) + 190.0f, h_dip > 900.0f ? 84.0f : 52.0f, 250.0f, 80.0f};
+    } else {
+        const float left = sidebar_width(w_dip) + page_gap(w_dip), avail = w_dip - left - page_gap(w_dip);
+        calm = {left + std::floor(std::max(0.0f, avail - 1680.0f) * 0.5f) + 82.0f, 40.0f, 170.0f, 75.0f};
+    }
+    if (map_lines_ && w_dip <= map_w_ && h_dip <= map_h_ && calm.cx == map_calm_.cx && calm.cy == map_calm_.cy && calm.rx == map_calm_.rx) return;
+    map_lines_.Reset();
+    map_strong_.Reset();
+    map_w_ = std::ceil(w_dip / 256.0f) * 256.0f;
+    map_h_ = std::ceil(h_dip / 256.0f) * 256.0f;
+    map_calm_ = calm;
+    ComPtr<ID2D1GeometrySink> thin, strong;
+    if (FAILED(d2d_factory_->CreatePathGeometry(map_lines_.GetAddressOf())) || FAILED(map_lines_->Open(thin.GetAddressOf()))) return;
+    if (FAILED(d2d_factory_->CreatePathGeometry(map_strong_.GetAddressOf())) || FAILED(map_strong_->Open(strong.GetAddressOf()))) return;
+    static_assert(sizeof(terrain::Point) == sizeof(D2D1_POINT_2F));
+    for (const terrain::Line& line : terrain::contours(map_w_, map_h_, calm)) {
+        ID2D1GeometrySink* sink = terrain::is_strong(line.level) ? strong.Get() : thin.Get();
+        const auto* pts = reinterpret_cast<const D2D1_POINT_2F*>(line.points.data());
+        sink->BeginFigure(pts[0], D2D1_FIGURE_BEGIN_HOLLOW);
+        sink->AddLines(pts + 1, static_cast<UINT32>(line.points.size() - 1));
+        sink->EndFigure(D2D1_FIGURE_END_CLOSED);
+    }
+    thin->Close();
+    strong->Close();
+}
+
 void AppWindow::rebuild_backdrop_bitmap(float w_dip, float h_dip) {
     if (!dc_ || w_dip < 1.0f || h_dip < 1.0f) return;
     if (backdrop_bmp_ && std::abs(backdrop_w_ - w_dip) < 0.5f &&
@@ -217,34 +248,20 @@ void AppWindow::rebuild_backdrop_bitmap(float w_dip, float h_dip) {
     dc_->BeginDraw();
     dc_->SetTransform(D2D1::Matrix3x2F::Identity());
 
-    // Base dark sapphire vertical gradient
-    {
-        D2D1_GRADIENT_STOP stops[2] = {{0.0f, kBgTop}, {1.0f, kBgBottom}};
-        ComPtr<ID2D1GradientStopCollection> coll;
-        ComPtr<ID2D1LinearGradientBrush> bg;
-        if (SUCCEEDED(dc_->CreateGradientStopCollection(stops, 2, coll.GetAddressOf())) &&
-            SUCCEEDED(dc_->CreateLinearGradientBrush(
-                D2D1::LinearGradientBrushProperties(D2D1::Point2F(0, 0), D2D1::Point2F(0, h_dip)),
-                coll.Get(), bg.GetAddressOf()))) {
-            dc_->FillRectangle(D2D1::RectF(0, 0, w_dip, h_dip), bg.Get());
-        }
-    }
-
-    // 3 soft ambient crystal blooms — pre-baked ONCE into VRAM!
-    auto bake_bloom = [&](float cx, float cy, float rx, float ry, D2D1_COLOR_F col) {
-        D2D1_GRADIENT_STOP stops[2] = {{0.0f, col}, {1.0f, D2D1_COLOR_F{col.r, col.g, col.b, 0.0f}}};
-        ComPtr<ID2D1GradientStopCollection> coll;
-        ComPtr<ID2D1RadialGradientBrush> rad;
-        if (SUCCEEDED(dc_->CreateGradientStopCollection(stops, 2, coll.GetAddressOf())) &&
-            SUCCEEDED(dc_->CreateRadialGradientBrush(
-                D2D1::RadialGradientBrushProperties(D2D1::Point2F(cx, cy), D2D1::Point2F(0, 0), rx, ry),
-                coll.Get(), rad.GetAddressOf()))) {
-            dc_->FillEllipse(D2D1::Ellipse(D2D1::Point2F(cx, cy), rx, ry), rad.Get());
-        }
+    dc_->Clear(kBg);
+    const float sb_w = plan_open_ ? 0.0f : sidebar_width(w_dip);
+    ensure_map_lines(w_dip, h_dip);
+    const auto draw_lines = [&](ID2D1PathGeometry* lines, D2D1_COLOR_F col, float width) {
+        if (!lines) return;
+        brush_->SetColor(col);
+        dc_->DrawGeometry(lines, brush_.Get(), width);
     };
-    bake_bloom(w_dip * 0.24f, h_dip * 0.14f, 578.0f, 374.0f, settings_.off_duty ? rgba(44, 198, 166, 0.32f) : rgba(46, 134, 232, 0.32f));
-    bake_bloom(w_dip * 0.86f, h_dip * 0.24f, 493.0f, 340.0f, rgba(138, 96, 224, 0.22f));
-    bake_bloom(w_dip * 0.65f, h_dip * 0.88f, 527.0f, 323.0f, rgba(36, 168, 174, 0.20f));
+    draw_lines(map_lines_.Get(), settings_.off_duty ? kMapLineOff : kMapLine, 1.0f);
+    draw_lines(map_strong_.Get(), settings_.off_duty ? kMapLineOffStrong : kMapLineStrong, 1.1f);
+    if (sb_w > 0.0f) { // the sidebar: a card over the window's whole height
+        brush_->SetColor(kCard);
+        dc_->FillRectangle(D2D1::RectF(0.0f, 0.0f, sb_w, h_dip), brush_.Get());
+    }
     dc_->EndDraw();
     dc_->SetTarget(target_bmp_.Get());
     backdrop_w_ = w_dip;

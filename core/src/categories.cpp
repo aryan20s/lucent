@@ -1,10 +1,12 @@
 #include "lucent/categories.hpp"
 #include "lucent/activity.hpp"
 #include "lucent/guard_engine.hpp"
+#include "lucent/recurrence.hpp"
 #include "lucent/rule_match.hpp"
 #include "lucent/text_util.hpp"
 
 #include <algorithm>
+#include <tuple>
 
 namespace lucent::categories {
 
@@ -208,6 +210,108 @@ std::string off_duty_names(const std::vector<CategoryRule>& rules) {
     if (names.size() == 1) return names[0];
     if (names.size() == 2) return names[0] + " and " + names[1];
     return names[0] + ", " + names[1] + " and " + (names.size() == 3 ? names[2] : std::to_string(names.size() - 2) + " more");
+}
+
+int64_t looser_from(int64_t now_s, int reset_hour) noexcept {
+    const int64_t day = local_day_of(now_s - static_cast<int64_t>(reset_hour) * 3600);
+    const int64_t next = local_epoch_at(day + 1, reset_hour * 60);
+    return next - now_s >= kLooserNoticeSec ? next : local_epoch_at(day + 2, reset_hour * 60);
+}
+
+namespace {
+
+bool is_new_limit(const CategoryRule& r, int64_t now_s) noexcept {
+    return r.limit_since_s > 0 && now_s >= r.limit_since_s && now_s - r.limit_since_s < kNewLimitUndoSec;
+}
+
+} // namespace
+
+bool deletes_later(const CategoryRule& rule, int64_t now_s) noexcept {
+    return rule.has_limit() && !is_new_limit(rule, now_s);
+}
+
+bool same_rule(const CategoryRule& a, const CategoryRule& b) {
+    return a.name == b.name && a.category == b.category && a.bucket == b.bucket && a.daily_limit_sec == b.daily_limit_sec &&
+           a.checkin_every_sec == b.checkin_every_sec && a.allow_off_duty == b.allow_off_duty && same_matches(a.rules, b.rules);
+}
+
+bool same_matches(const MatchRules& a, const MatchRules& b) {
+    const auto all = [](const MatchRules& r) { return std::tie(r.exe, r.title, r.url, r.package, r.not_exe, r.not_title, r.not_url, r.not_package); };
+    return all(a) == all(b);
+}
+
+bool CountIdle::matches(const GuardTarget& t) const {
+    return rule_match::match(now, t) || (due_s > 0 && rule_match::match(later, t));
+}
+
+CountIdle edit_count_idle(const CountIdle& old, const MatchRules& edited, bool has_limits, int64_t now_s, int reset_hour) {
+    if (old.due_s > 0 && same_matches(edited, old.later)) return old; // saved again as it was
+    if (!has_limits || rule_match::covers(edited, old.now)) return CountIdle{edited, {}, 0};
+    return CountIdle{old.now, edited, looser_from(now_s, reset_hour)};
+}
+
+std::string short_list(const MatchRules& rules) {
+    const std::vector<std::string> all = rule_match::plain_matches(rules);
+    if (all.empty()) return "None";
+    if (all.size() == 1) return all[0];
+    return all.size() == 2 ? all[0] + " and " + all[1] : all[0] + ", " + all[1] + " and " + std::to_string(all.size() - 2) + " more";
+}
+
+RuleEdit split_edit(const CategoryRule* old, const CategoryRule& edited, int64_t now_s, int reset_hour) {
+    RuleEdit out{edited, std::nullopt};
+    CategoryRule& now = out.now;
+    if (!old || !old->has_limit()) {
+        now.limit_since_s = edited.has_limit() ? now_s : 0;
+        return out;
+    }
+    now.limit_since_s = edited.has_limit() ? old->limit_since_s : 0;
+    if (!deletes_later(*old, now_s)) return out;
+
+    bool looser = false;
+    const auto keep = [&](auto CategoryRule::* field) {
+        now.*field = old->*field;
+        looser = true;
+    };
+    if (!edited.has_limit()) {
+        now.checkin_every_sec = old->checkin_every_sec;
+        now.allow_off_duty = old->allow_off_duty;
+        keep(&CategoryRule::daily_limit_sec);
+    } else {
+        if (edited.daily_limit_sec > old->daily_limit_sec) keep(&CategoryRule::daily_limit_sec);
+        // A limit of 0 has no use to check in on
+        if (edited.daily_limit_sec > 0 && old->checkin_every_sec > 0 &&
+            (edited.checkin_every_sec <= 0 || edited.checkin_every_sec > old->checkin_every_sec)) keep(&CategoryRule::checkin_every_sec);
+        if (edited.allow_off_duty && !old->allow_off_duty) keep(&CategoryRule::allow_off_duty);
+    }
+    if (!rule_match::covers(edited.rules, old->rules)) keep(&CategoryRule::rules);
+    if (!looser) return out;
+    now.limit_since_s = old->limit_since_s;
+    out.later = RuleChange{edited, false, looser_from(now_s, reset_hour)};
+    out.later->to.limit_since_s = edited.has_limit() ? old->limit_since_s : 0;
+    return out;
+}
+
+Clash clash(const std::vector<CategoryRule>& rules, const MatchRules& edited, const std::string& id, const std::vector<WindowTime>& windows) {
+    const auto self = std::find_if(rules.begin(), rules.end(), [&](const CategoryRule& r) { return !id.empty() && r.id == id; });
+    const auto newly = [&](const GuardTarget& t) -> RuleMatch {
+        RuleMatch m = rule_match::match(edited, t);
+        return m && self != rules.end() && rule_match::match(self->rules, t) ? RuleMatch{} : m;
+    };
+    const auto found = [](const CategoryRule& r, const GuardTarget& t, const RuleMatch& m) {
+        return Clash{&r, rule_match::describe(m.kind, t.app_exe, m.text), m.kind};
+    };
+    std::vector<GuardTarget> tries = rule_match::samples(edited);
+    for (const WindowTime& w : windows) tries.push_back(rule_match::activity_target(w.app, w.title, w.url));
+    for (const GuardTarget& t : tries) {
+        const RuleMatch m = newly(t);
+        if (!m) continue;
+        for (const CategoryRule& r : rules) if (r.id != id && rule_match::match(r.rules, t)) return found(r, t, m);
+    }
+    for (const CategoryRule& r : rules) { // the edited rule may be the wider one: "youtube.com" over "youtube.com/shorts"
+        if (r.id == id) continue;
+        for (const GuardTarget& t : rule_match::samples(r.rules)) if (const RuleMatch m = newly(t)) return found(r, t, m);
+    }
+    return {};
 }
 
 std::string coverage(const std::vector<CategoryRule>& rules, const GuardTarget& target,

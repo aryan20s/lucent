@@ -55,6 +55,7 @@ AppWindow::DialogSpec AppWindow::dialog_spec() {
     case ModalKind::CalibrateMouse:   return dialog_calibrate_mouse();
     case ModalKind::ConfirmClearData: return dialog_confirm_clear();
     case ModalKind::EditCategoryRule: return dialog_category_rule();
+    case ModalKind::CountIdle: return dialog_count_idle();
     case ModalKind::ProgressGoals:    return dialog_progress_goals();
     case ModalKind::GuardAppeal:      return dialog_guard_appeal();
     case ModalKind::None:             break;
@@ -182,7 +183,7 @@ float AppWindow::form_choice(float l, float y, float r, std::wstring_view label,
 float AppWindow::form_check(float l, float y, float r, std::wstring_view label, std::wstring_view note, bool on, const char* id, std::function<void()> on_click) {
     constexpr float kBox = 18.0f, kText = 28.0f;
     const uint64_t hk = hash_cstr(id);
-    draw_check_box(l, y, on, rgba(255, 255, 255, 0.26f + 0.14f * hover_amount(hk)));
+    draw_check_box(l, y, on, lerp_col(kCheckOff, kTextSecondary, 0.35f * hover_amount(hk)));
     draw_mid(label, l + kText, y + kBox * 0.5f, r, fmt_body_.Get(), kTextPrimary);
     const D2D1_RECT_F hr = clip_hit_rect(D2D1::RectF(l - 4.0f, y - 7.0f, std::min(r, l + kText + std::ceil(measure_text_w(label, fmt_body_.Get())) + 8.0f), y + kBox + 7.0f));
     if (hr.right > hr.left) buttons_.push_back(HitButton{hr, hk, std::move(on_click), true});
@@ -714,7 +715,7 @@ float AppWindow::draw_block_time(float l, float y, float r) {
 float AppWindow::draw_block_options(float l, float y, float r) {
     const uint64_t hk = hash_cstr("mc_more");
     const float base = y + kCap18;
-    const D2D1_COLOR_F col = lerp_col(kTextPrimary, kAccentCyan, hover_amount(hk) * 0.5f);
+    const D2D1_COLOR_F col = lerp_col(kTextPrimary, kAccent, hover_amount(hk) * 0.5f);
     draw_cap(comp_more_open_ ? L"▾" : L"▸", l, base - kCap14, l + 18.0f, fmt_body_.Get(), col);
     draw_cap(L"More options", l + 20.0f, y, r, fmt_h2_.Get(), col);
     if (!comp_more_open_) {
@@ -952,8 +953,8 @@ AppWindow::DialogSpec AppWindow::dialog_shutdown() {
     const int n = park_count_, left = days_off_.left;
     DialogSpec d{L"Park & Close", "sd_x", /*brief=*/true};
     d.body = [this, costs, n, left](float l, float y, float r) {
-        y = form_text(l, y, r, costs && left == 0 ? L"No work yet today and no days off left. " + next_day_off_text() + L"."
-            : costs ? L"No work yet today, so this takes 1 of " + std::to_wstring(left) + (left == 1 ? L" day off." : L" days off.")
+        y = form_text(l, y, r, costs && left == 0 ? L"Under 15 min of work today and no days off left. " + next_day_off_text() + L"."
+            : costs ? L"Under 15 min of work today, so this takes 1 of " + std::to_wstring(left) + (left == 1 ? L" day off." : L" days off.")
             : n == 0 ? std::wstring(L"Nothing to move. Repeating blocks still remind this evening.")
             : std::to_wstring(n) + (n == 1 ? L" unfinished work block" : L" unfinished work blocks") + L" will move to tomorrow.");
         const std::string open = costs && left == 0 ? std::string() : categories::off_duty_names(category_rules_);
@@ -1023,15 +1024,16 @@ AppWindow::DialogSpec AppWindow::dialog_quit() {
     d.body = [this](float l, float y, float r) {
         const auto reopens = [](int64_t at) { return L"Reopens at " + to_wide(hhmm_of(static_cast<int>((at - local_epoch_at(local_day_of(at), 0)) / 60))) + L". "; };
         const int64_t now_s = now_epoch();
-        const int hours = hour_quits_left(settings_, sched_.day_bucket(now_s)), left = days_off_.left;
-        const std::wstring hour = hours > 0 ? reopens(now_s + 3600) + std::to_wstring(hours) + L" of " + std::to_wstring(kHourQuitsPerDay) + L" left today" : L"Used twice today";
-        const std::wstring day = on_day_off() ? reopens(next_reset_s()) + L"Today is a day off already"
+        const int per_day = hour_quits_per_day(), hours = hour_quits_left(settings_, sched_.day_bucket(now_s), per_day), left = days_off_.left;
+        const std::wstring hour = hours > 0 ? reopens(now_s + 3600) + std::to_wstring(hours) + L" of " + std::to_wstring(per_day) + L" left today"
+            : per_day < kHourQuitsPerDay ? L"Used today. Only once when a limit is reached" : L"Used twice today";
+        const std::wstring day = days_off_.today ? reopens(next_reset_s()) + L"Today is a day off already"
             : left > 0 ? reopens(next_reset_s()) + L"Takes 1 of " + std::to_wstring(left) + (left == 1 ? L" day off" : L" days off")
             : L"No days off left. " + next_day_off_text();
         y = form_text(l, y, r, L"Reminders, limits and blocking stop until Lucent reopens.");
         return form_options(l, y + kGapCard, r, {
             {L"For 1 hour", hour, L"Quit", "ql_1h", kBtn, [this]() { quit_for(false); }, hours > 0},
-            {L"Until tomorrow", day, L"Quit", "ql_day", kBtn, [this]() { quit_for(true); }, on_day_off() || left > 0},
+            {L"Until tomorrow", day, L"Quit", "ql_day", kBtn, [this]() { quit_for(true); }, days_off_.today || left > 0},
             {L"Restart", new_version_.ready() ? L"A new version is ready. Comes back at once" : L"Comes back at once, and a running block goes on", L"Restart", "ql_again", kBtn, [this]() { restart(); }}});
     };
     d.right = {{L"Hide to Tray", "ql_tray", kBtnPrimary, [this]() {
@@ -1095,12 +1097,38 @@ AppWindow::DialogSpec AppWindow::dialog_confirm_clear() {
     return d;
 }
 
+AppWindow::DialogSpec AppWindow::dialog_count_idle() {
+    DialogSpec d{L"Count Without Input", "ci_x"};
+    d.body = [this](float l, float y, float r) {
+        if (count_idle_.due_s > 0) {
+            y = form_text(l, y, r, L"This list starts " + starts_label(count_idle_.due_s) + L". Until then, what you took out still counts.") + kGapItem;
+            draw_button(D2D1::RectF(l, y, l + button_w(L"Cancel Change"), y + kButtonH), L"Cancel Change", "ci_keep", kBtn, [this]() {
+                set_count_idle({count_idle_.now, {}, 0});
+                set_rule_fields(count_idle_.now);
+            });
+            y += kButtonH + kGapGroup;
+        }
+        const int minutes = std::max(1, settings_.afk_threshold_sec / 60);
+        y = form_text(l, y, r, L"While one of these is in front, its time counts even after " + std::to_wstring(minutes) + (minutes == 1 ? L" minute" : L" minutes") + L" without mouse or keyboard input.") + kGapCard;
+        y = draw_rules_editor(l, y, r);
+        const MatchRules edited = rule_fields();
+        const categories::CountIdle after = categories::edit_count_idle(count_idle_, edited, has_limits(), now_epoch(), settings_.daily_reset_hour);
+        if (after.due_s > 0 && !(count_idle_.due_s > 0 && categories::same_matches(edited, count_idle_.later)) && rules_problem_.message.empty()) {
+            y = form_text(l, y + kGapCard, r, L"What you take out keeps counting until " + starts_label(after.due_s) + L".");
+        }
+        return rule_match::has_rules(edited) ? draw_rules_preview(l, y, r) : y;
+    };
+    d.right = {{L"Save", "ci_sv", kBtnPrimary, [this]() { submit_active_modal(); }}, cancel_button("ci_cn")};
+    return d;
+}
+
 AppWindow::DialogSpec AppWindow::dialog_category_rule() {
     const bool is_edit = !editing_id_.empty();
     DialogSpec d{is_edit ? L"Edit Rule" : L"Add Rule", "ce_x"};
     d.body = [this](float l, float y, float r) { return draw_rule_form(l, y, r); };
     d.right = {{is_edit ? L"Save Changes" : L"Save Rule", "ce_sv", kBtnPrimary, [this]() { submit_active_modal(); }}, cancel_button("ce_cn")};
-    if (is_edit) d.left = {{L"Delete", "ce_del", kBtnDeleteSoft, [this, id = editing_id_]() {
+    const categories::RuleChange* change = waiting_change(editing_id_);
+    if (is_edit && !(change && change->remove)) d.left = {{L"Delete", "ce_del", kBtnDeleteSoft, [this, id = editing_id_]() {
         const auto it = std::find_if(category_rules_.begin(), category_rules_.end(), [&](const CategoryRule& r) { return r.id == id; });
         if (it == category_rules_.end()) return;
         const CategoryRule copy = *it;
@@ -1110,7 +1138,51 @@ AppWindow::DialogSpec AppWindow::dialog_category_rule() {
     return d;
 }
 
+CategoryRule AppWindow::rule_from_form() const {
+    CategoryRule r{};
+    r.id = editing_id_;
+    r.name = text::trim_ascii(PlatformWin::to_utf8(in_cat_rule_name_));
+    r.rules = rule_fields();
+    r.category = PlatformWin::to_utf8(in_cat_name_);
+    if (comp_cat_bucket_ == 3) {
+        r.bucket = LifeBucket::Fun;
+        r.category = categories::kDrift;
+    } else {
+        r.bucket = static_cast<LifeBucket>(std::clamp(comp_cat_bucket_, 0, 2));
+    }
+    if (comp_limited_) {
+        r.daily_limit_sec = std::max(0, parse_int_or(in_limit_mins_, 0)) * 60;
+        r.checkin_every_sec = r.daily_limit_sec > 0 ? comp_checkin_min_ * 60 : 0;
+        r.allow_off_duty = comp_off_duty_;
+    }
+    return r;
+}
+
+namespace {
+
+std::wstring limit_words(const CategoryRule& r) {
+    return r.daily_limit_sec == 0 ? std::wstring(L"always blocked") : std::to_wstring(r.daily_limit_sec / 60) + L" min a day";
+}
+
+} // namespace
+
+// At the top of a rule's dialog: what waits, and a way to take it back.
+float AppWindow::draw_waiting_change(float l, float y, float r) {
+    const categories::RuleChange* c = waiting_change(editing_id_);
+    const auto rule = std::find_if(category_rules_.begin(), category_rules_.end(), [&](const CategoryRule& x) { return x.id == editing_id_; });
+    if (!c || rule == category_rules_.end()) return y;
+    const std::wstring at = starts_label(c->due_s);
+    y = form_text(l, y, r, (c->remove ? L"This rule is deleted " + at : L"These settings start " + at) + L". Until then: " + limit_words(*rule) + L".") + kGapItem;
+    const std::wstring_view label = c->remove ? L"Keep Rule" : L"Cancel Change";
+    draw_button(D2D1::RectF(l, y, l + button_w(label), y + kButtonH), label, "ce_keep", kBtn, [this, copy = *rule]() {
+        cancel_rule_change(copy.id);
+        open_edit_category_rule(copy);
+    });
+    return y + kButtonH + kGapGroup;
+}
+
 float AppWindow::draw_rule_form(float l, float y, float r) {
+    y = draw_waiting_change(l, y, r);
     y = form_field(l, y, r, L"Rule name", TextFieldId::CatRuleName, in_cat_rule_name_, L"Lecture sites");
     y = form_heading(l, y + kGapGroup, r, L"Matches");
     y = draw_rules_editor(l, y, r);
@@ -1151,6 +1223,15 @@ float AppWindow::draw_rule_form(float l, float y, float r) {
             request_redraw();
         }
         reveal_limit_ = false;
+    }
+    if (const auto old = std::find_if(category_rules_.begin(), category_rules_.end(), [&](const CategoryRule& x) { return x.id == editing_id_; });
+        old != category_rules_.end() && old->has_limit()) {
+        const CategoryRule edited = rule_from_form();
+        const categories::RuleChange* waiting = waiting_change(editing_id_);
+        const categories::RuleEdit e = categories::split_edit(&*old, edited, now_epoch(), settings_.daily_reset_hour);
+        if (e.later && !(waiting && !waiting->remove && categories::same_rule(waiting->to, edited))) {
+            y = form_text(l, y + kGapCard, r, L"This is looser, so it starts " + starts_label(e.later->due_s) + L". Until then: " + limit_words(e.now) + L".");
+        }
     }
     // A problem with one rule already shows above, where it is fixed
     const bool shown = !rules_problem_.message.empty() && rules_problem_.field != MatchKind::None && dialog_err_ == to_wide(rules_problem_.message);

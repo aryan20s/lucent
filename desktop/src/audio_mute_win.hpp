@@ -34,6 +34,9 @@ public:
 
     bool is_muted_by_us(const std::string& exe_name) const;
 
+    // Whether the app has made a sound in the last 20 s, muted or not.
+    bool is_playing(const std::string& exe_name);
+
     // Told the muted apps whenever the list changes, so it can be stored; restore() takes them back after
     // a copy of Lucent that was killed.
     using ChangeCallback = std::function<void(const std::vector<std::string>&)>;
@@ -48,6 +51,7 @@ private:
     mutable std::mutex mu_;
     std::unordered_set<std::string> muted_exes_;
     std::unordered_set<DWORD> muted_pids_;
+    std::unordered_map<std::string, ULONGLONG> heard_ms_; // when is_playing() last heard an app
     std::unordered_map<std::string, ULONGLONG> retry_at_ms_; // apps that had nothing to unmute
     ChangeCallback changed_;
 };

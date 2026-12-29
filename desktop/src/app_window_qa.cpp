@@ -1014,12 +1014,14 @@ bool AppWindow::run_visual_qa(const std::wstring& out_dir) {
             days_off_ = balance;
         }
         close_modal();
-        days_off_.worked_today = false;
+        days_off_.work_sec_today = 0;
+        const ActiveSession at_work = std::exchange(sched_.session(), ActiveSession{});
         open_modal(ModalKind::ShutdownRitual);
         settle_and_snap(L"19e2_modal_park_costs_day");
         days_off_.left = 0;
         settle_and_snap(L"19e3_modal_park_no_days_off");
         close_modal();
+        sched_.session() = at_work;
 
         const auto snap_card = [&](const wchar_t* name) {
             DwmFlush();
@@ -1371,6 +1373,136 @@ bool AppWindow::run_visual_qa(const std::wstring& out_dir) {
         modal_scroll_y_ = modal_scroll_target_;
         settle_and_snap(L"18c9_modal_custom_limit");
         close_modal();
+    }
+
+    // A looser limit waits, a stricter one does not, and a second rule for the same thing is refused
+    if (const auto at = std::find_if(category_rules_.begin(), category_rules_.end(), [](const CategoryRule& r) { return r.id == "qa_gd"; }); at != category_rules_.end()) {
+        std::ofstream rep{std::filesystem::path(out_dir + L"\\qa_looser_check.txt")};
+        const auto say = [&](const char* what, bool ok) { rep << what << "=" << (ok ? "true" : "false") << "\n"; };
+        const auto now_rule = [&](const char* id) { return *std::find_if(category_rules_.begin(), category_rules_.end(), [&](const CategoryRule& r) { return r.id == id; }); };
+        const auto to_bottom = [&]() { render(true); on_mouse_wheel(-4000); modal_scroll_y_ = modal_scroll_target_; };
+        const auto no_toast = [&]() { toast_until_ms_ = 0; toast_msg_.clear(); };
+        const auto press = [&](const char* id) {
+            render(true);
+            for (const auto& b : buttons_) if (b.hash == hash_cstr(id)) { const auto click = b.on_click; click(); return true; }
+            return false;
+        };
+        const CategoryRule discord = *at;
+        open_edit_category_rule(discord);
+        comp_off_duty_ = true;
+        in_limit_mins_ = L"90";
+        to_bottom();
+        settle_and_snap(L"18e_modal_looser_note");
+        submit_active_modal();
+        say("looser_waits", now_rule("qa_gd").daily_limit_sec == 3600 && !now_rule("qa_gd").allow_off_duty && waiting_change("qa_gd") && waiting_change("qa_gd")->to.daily_limit_sec == 5400);
+        settle_and_snap(L"18e1_toast_looser");
+        no_toast();
+        open_edit_category_rule(now_rule("qa_gd"));
+        say("dialog_shows_what_waits", in_limit_mins_ == L"90" && comp_off_duty_);
+        settle_and_snap(L"18e2_modal_change_waits");
+        say("change_taken_back", press("ce_keep") && !waiting_change("qa_gd") && in_limit_mins_ == L"60");
+        in_limit_mins_ = L"30";
+        submit_active_modal();
+        say("stricter_at_once", now_rule("qa_gd").daily_limit_sec == 1800 && !waiting_change("qa_gd"));
+        open_edit_category_rule(now_rule("qa_gd"));
+        comp_limited_ = false;
+        submit_active_modal();
+        delete_category_rule(now_rule("qa_gi"));
+        say("delete_waits", waiting_change("qa_gi") && waiting_change("qa_gi")->remove);
+        no_toast();
+        category_limited_ = true;
+        refresh_category_view();
+        settle_and_snap(L"18e3_categories_waiting");
+        open_edit_category_rule(now_rule("qa_gi"));
+        settle_and_snap(L"18e4_modal_delete_waits");
+        close_modal();
+        db_.clear_rule_change("qa_gi");
+        apply_waiting_changes(now_epoch() + 3 * 86400);
+        say("change_starts_when_due", !now_rule("qa_gd").has_limit() && now_rule("qa_gi").has_limit());
+        db_.clear_rule_change("qa_gd");
+        db_.upsert_category_rule(discord);
+        category_limited_ = false;
+        reclassify_and_refresh();
+        no_toast();
+
+        open_modal(ModalKind::EditCategoryRule);
+        in_cat_rule_name_ = L"More chat";
+        rule_field_buffer(TextFieldId::RuleExe)->assign(L"Discord.exe");
+        submit_active_modal();
+        render(true);
+        say("second_rule_refused", modal_ == ModalKind::EditCategoryRule && dialog_err_.empty() == false);
+        settle_and_snap(L"18e5_modal_second_rule");
+        close_modal();
+
+        const AppSettings before = settings_;
+        const NavPage page = page_;
+        page_ = NavPage::Settings;
+        render(true);
+        scroll_y_ = scroll_target_ = std::max(0.0f, content_height_ - viewport_height_);
+        press("st_grd");
+        press("st_act");
+        say("switches_wait", settings_.guard_enforcement_enabled && settings_.guard_off_at > now_epoch() && settings_.activity_tracking_enabled && settings_.tracking_off_at > 0);
+        settle_and_snap(L"18e6_settings_waiting", /*reset_scroll=*/false);
+        press("st_act");
+        say("switch_taken_back", settings_.activity_tracking_enabled && settings_.tracking_off_at == 0);
+        const ActiveSession running = sched_.session();
+        sched_.session() = ActiveSession{};
+        apply_waiting_changes(settings_.guard_off_at - 1);
+        const bool still = settings_.guard_enforcement_enabled;
+        apply_waiting_changes(settings_.guard_off_at);
+        say("switch_turns_off_when_due", still && !settings_.guard_enforcement_enabled && settings_.guard_off_at == 0);
+        settings_ = before;
+        scroll_y_ = scroll_target_ = 0.0f;
+
+        // What counts without input
+        page_ = NavPage::Settings;
+        render(true);
+        scroll_y_ = scroll_target_ = std::max(0.0f, content_height_ - viewport_height_);
+        say("idle_opens", press("st_idle") && modal_ == ModalKind::CountIdle);
+        settle_and_snap(L"18f_modal_idle_empty", /*reset_scroll=*/false);
+        rule_field_buffer(TextFieldId::RuleExe)->assign(L"vlc.exe, blender.exe, Zoom.exe");
+        submit_active_modal();
+        say("idle_added_at_once", modal_ == ModalKind::None && count_idle_.due_s == 0 && count_idle_.matches(rule_match::activity_target("vlc.exe", "", "")));
+        no_toast();
+        settle_and_snap(L"18f1_settings_idle", /*reset_scroll=*/false);
+        open_modal(ModalKind::CountIdle);
+        rule_field_buffer(TextFieldId::RuleExe)->assign(L"blender.exe");
+        settle_and_snap(L"18f2_modal_idle_take_out", /*reset_scroll=*/false);
+        submit_active_modal();
+        say("idle_taken_out_later", count_idle_.due_s > now_epoch() && count_idle_.matches(rule_match::activity_target("vlc.exe", "", "")));
+        no_toast();
+        settle_and_snap(L"18f3_settings_idle_waits", /*reset_scroll=*/false);
+        open_modal(ModalKind::CountIdle);
+        settle_and_snap(L"18f4_modal_idle_waits", /*reset_scroll=*/false);
+        close_modal();
+        apply_waiting_changes(count_idle_.due_s);
+        say("idle_starts_when_due", count_idle_.due_s == 0 && !count_idle_.matches(rule_match::activity_target("vlc.exe", "", "")));
+        open_modal(ModalKind::CountIdle);
+        rule_field_buffer(TextFieldId::RuleExe)->assign(L"vlc");
+        submit_active_modal();
+        say("idle_bad_name_refused", modal_ == ModalKind::CountIdle);
+        close_modal();
+        set_count_idle({});
+        scroll_y_ = scroll_target_ = 0.0f;
+
+        // A day off goes back within 10 minutes only
+        const std::string today = sched_.day_bucket(now_epoch());
+        take_day_off();
+        const int left = days_off_.left;
+        resume_focus();
+        say("day_off_given_back", days_off_.left == left + 1 && !days_off_.today);
+        take_day_off();
+        settings_.day_off_at -= 601;
+        resume_focus();
+        say("day_off_kept_later", days_off_.left == left && days_off_.today && !settings_.off_duty && !parking_costs_a_day());
+        db_.set_day_off(today, false);
+        sched_.session() = running;
+        settings_ = before;
+        persist_settings();
+        page_ = page;
+        reload_cache();
+        no_toast();
+        render(true);
     }
 
     open_quick_categorize("Discord.exe", /*is_site=*/false, "Fun", LifeBucket::Fun);

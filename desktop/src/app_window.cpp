@@ -86,6 +86,7 @@ bool AppWindow::open_database(const std::string& path) {
     load_task_hours();
     const std::string day_b = sched_.day_bucket(now_epoch());
     if (end_off_duty_if_over(settings_, day_b)) db_.save_settings(settings_);
+    if (db_.apply_rule_changes(now_epoch()) > 0) db_.reclassify_activity_events(db_.list_category_rules());
     telemetry_ = db_.load_telemetry(day_b);
     guard_cache_.load_from_store(db_);
     refresh_gemini_key_status();
@@ -132,7 +133,7 @@ void AppWindow::reload_cache() {
     shelf_lists_ = db_.list_shelves();
     shelves_ = db_.list_shelf_items();
     if (!shelf_list(shelf_id_)) shelf_id_ = shelf_lists_.empty() ? 0 : shelf_lists_.front().id;
-    category_rules_ = db_.list_category_rules();
+    load_rules();
     exits_ = db_.list_emergency_exits(10);
     days_off_ = db_.days_off(sched_.day_bucket(now_epoch()));
     refresh_service_usage_cache();
@@ -221,7 +222,7 @@ void AppWindow::refresh_progress_summary() {
 }
 
 void AppWindow::reclassify_and_refresh() {
-    category_rules_ = db_.list_category_rules();
+    load_rules();
     const int updated = db_.reclassify_activity_events(category_rules_);
     if (auto* cur = activity_tracker_.current_event_mut(); cur && !cur->is_afk) {
         const auto cls = ActivityTracker::classify(cur->app_exe, cur->window_title, cur->domain, cur->url, false, category_rules_);
@@ -595,7 +596,7 @@ void AppWindow::quit_for(bool until_tomorrow) {
         return;
     }
     const std::string today = sched_.day_bucket(now_epoch());
-    const bool allowed = until_tomorrow ? on_day_off() || days_off_.left > 0 : hour_quits_left(settings_, today) > 0;
+    const bool allowed = until_tomorrow ? days_off_.today || days_off_.left > 0 : hour_quits_left(settings_, today, hour_quits_per_day()) > 0;
     if (!allowed) return;
     if (!reopen::wait_until(until_tomorrow ? next_reset_s() : now_epoch() + kQuitHourSec)) {
         show_toast(L"Lucent could not arrange to reopen, so it stays open");
@@ -605,7 +606,7 @@ void AppWindow::quit_for(bool until_tomorrow) {
     if (!until_tomorrow) {
         count_hour_quit(settings_, today);
         persist_settings();
-    } else if (!on_day_off()) {
+    } else if (!days_off_.today) {
         take_day_off();
     }
 }
@@ -667,7 +668,7 @@ bool AppWindow::create(HINSTANCE hInstance, int nCmdShow) {
 
     BOOL dark = TRUE;
     DwmSetWindowAttribute(hwnd_, 20, &dark, sizeof(dark));
-    COLORREF cap = RGB(9, 18, 34);
+    COLORREF cap = RGB(8, 13, 24);
     DwmSetWindowAttribute(hwnd_, 35, &cap, sizeof(cap));
 
     wts_registered_ = WTSRegisterSessionNotification(hwnd_, NOTIFY_FOR_THIS_SESSION) != FALSE;
@@ -853,6 +854,8 @@ void AppWindow::open_modal(ModalKind m, bool keep_edit_state) {
             in_limit_mins_ = L"15";
             comp_checkin_min_ = 0;
         comp_off_duty_ = false;
+        } else if (m == ModalKind::CountIdle) {
+            set_rule_fields(count_idle_.edited());
         } else if (m == ModalKind::ProgressGoals) {
             comp_goal_window_ = settings_.consistency_window_days;
             comp_goal_target_pct_ = settings_.consistency_target_pct;
@@ -890,7 +893,7 @@ void AppWindow::open_modal(ModalKind m, bool keep_edit_state) {
     rule_activity_loaded_ = false;
     rule_windows_.clear();
     rule_apps_.clear();
-    if (m == ModalKind::EditCategoryRule || (m == ModalKind::NewBlock && comp_more_open_)) load_rule_activity();
+    if (m == ModalKind::EditCategoryRule || m == ModalKind::CountIdle || (m == ModalKind::NewBlock && comp_more_open_)) load_rule_activity();
     focused_btn_hash_ = 0;
     footer_btn_hashes_.clear();
     if (m == ModalKind::NewBlock || m == ModalKind::NewHabit) focused_field_ = TextFieldId::BlockTitle;
@@ -1008,7 +1011,10 @@ void AppWindow::delete_shelf_list(const Shelf& shelf) {
         });
 }
 
-void AppWindow::open_edit_category_rule(const CategoryRule& r) {
+void AppWindow::open_edit_category_rule(const CategoryRule& rule) {
+    // With a change waiting, the rule as it will be
+    const categories::RuleChange* change = waiting_change(rule.id);
+    const CategoryRule r = change && !change->remove ? change->to : rule;
     editing_id_ = r.id;
     set_rule_fields(r.rules);
     in_cat_rule_name_ = to_wide(r.name);
@@ -1079,6 +1085,7 @@ void AppWindow::on_one_second_tick() {
         days_off_ = db_.days_off(today_b);
     }
     if (end_off_duty_if_over(settings_, telemetry_.day_bucket)) persist_settings();
+    apply_waiting_changes(now_s);
     if (!qa_mode_ && !memory_db_ && new_version_.check()) request_redraw();
 
     // 1. Drain zero-hook Raw Input telemetry (RAM-only atomics; zero SQLite writes here!)
@@ -1205,7 +1212,7 @@ void AppWindow::sample_activity_and_guard(bool from_win_event) {
 
     // Time in front of a block card is recorded for nothing
     if (!on_shield) {
-        live_snap_ = activity_watcher_.capture_snapshot(now_s, settings_.afk_threshold_sec);
+        live_snap_ = while_watching(activity_watcher_.capture_snapshot(now_s, settings_.afk_threshold_sec), now_s);
         live_fg_.exe_name = live_snap_.app_exe;
         live_fg_.window_title = live_snap_.window_title;
     }
@@ -1277,17 +1284,18 @@ void AppWindow::sample_activity_and_guard(bool from_win_event) {
         : GuardEngine::evaluate(tgt, sched_.session(), rules, eff_used, guard_cache_, util_open,
                                 &offline_blocked_);
 
-    const bool exempt_span = dec.source == "task-whitelist";
+    // What a block allows is never blocked, but its time counts toward the limit like any other
+    const bool block_allows = dec.source == "task-whitelist";
     // Usage check-in: at each mark the service's timer pauses until the check-in is answered
     int checkin_mark = 0;
-    if (settings_.guard_enforcement_enabled && svc && !exempt_span && GuardEngine::allowed_within_limit(dec)) {
+    if (settings_.guard_enforcement_enabled && svc && !block_allows && GuardEngine::allowed_within_limit(dec)) {
         checkin_mark = checkins_.due(*svc, dec.quota_used_sec, day_b);
     }
     set_pending_checkin(checkin_mark > 0 ? svc->id : std::string(), checkin_mark);
 
     auto finished_span = guard_engine_.tick_usage_span(
         now_s, day_b, db_.device_id(), (checkin_mark > 0 || under_ours) ? std::nullopt : matched_svc, snap.app_exe,
-        snap.is_afk, exempt_span);
+        snap.is_afk, /*contextual_exempt=*/false);
     if (finished_span.has_value()) {
         db_.add_usage_span(*finished_span);
         refresh_service_usage_cache();
@@ -1669,6 +1677,23 @@ void AppWindow::dispatch_async_helium_exit_reflection(int64_t exit_row_id,
         if (reflection.empty()) return;
         inbox->deliver(target_hwnd, [&](AiInbox& in) { in.exit_reflections.push_back(PendingExitReflection{exit_row_id, reflection}); });
     }).detach();
+}
+
+LiveWindowSnapshot AppWindow::while_watching(LiveWindowSnapshot away, int64_t now_s) {
+    if (!away.is_afk) return away;
+    LiveWindowSnapshot seen = activity_watcher_.capture_snapshot(now_s, std::numeric_limits<int>::max());
+    GuardTarget t{};
+    t.app_exe = seen.app_exe;
+    t.window_title = seen.window_title;
+    t.domain = seen.domain;
+    t.url = seen.url;
+    if (seen.app_exe.empty()) return away;
+    if (count_idle_.matches(t)) return seen;
+    // Otherwise only a browser: music in an app is no sign of anyone there
+    if (!ActivityTracker::is_browser_exe(seen.app_exe) || !GuardEngine::find_matching_service(rules_in_force(), t)) return away;
+    // The extension knows whether this very tab plays; otherwise the browser as a whole is asked
+    const bool plays = seen.tab_audible >= 0 ? seen.tab_audible > 0 : audio_muter_.is_playing(seen.app_exe);
+    return plays ? seen : away;
 }
 
 std::vector<CategoryRule> AppWindow::rules_in_force() const {

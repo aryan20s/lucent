@@ -99,8 +99,13 @@ float AppWindow::draw_page_today(D2D1_RECT_F view, float y) {
     }
     y += kGapCard;
 
-    const float blocks_end = draw_blocks_card(D2D1::RectF(view.left, y, mid_l, y));
-    float end = std::max(blocks_end, draw_todo_card(beside(two_col ? y : blocks_end + kGapCard)));
+    const D2D1_RECT_F todo = beside(y);
+    float blocks_h = blocks_card_h(mid_l - view.left), todo_h = todo_card_h(todo.right - todo.left);
+    if (two_col) blocks_h = todo_h = std::max(blocks_h, todo_h); // side by side they end together
+    draw_blocks_card(D2D1::RectF(view.left, y, mid_l, y + blocks_h));
+    if (!two_col) y += blocks_h + kGapCard;
+    draw_todo_card(D2D1::RectF(todo.left, y, todo.right, y + todo_h));
+    float end = y + todo_h;
     if (idea && !two_col) {
         end += kGapCard;
         const float h = suggestion_h(w);
@@ -121,12 +126,7 @@ constexpr float kTimerH = kGapCard + kCap54 + kGapItem + 6.0f;
 void AppWindow::now_buttons(std::vector<RowButton>& left, std::vector<RowButton>& right) {
     const auto& sess = sched_.session();
     if (settings_.off_duty && !sess.active) { // a block started on a day off shows like any other
-        left.push_back({L"Resume Focus", "td_unoff", kBtn, [this]() {
-            if (on_day_off()) db_.set_day_off(sched_.day_bucket(now_epoch()), false); // given back
-            settings_.off_duty = false;
-            persist_settings();
-            reload_cache();
-        }});
+        left.push_back({L"Resume Focus", "td_unoff", kBtn, [this]() { resume_focus(); }});
         return;
     }
     if (!sess.active) {
@@ -210,7 +210,7 @@ void AppWindow::draw_now_card(D2D1_RECT_F c) {
     draw_cap(left_s, l - 2.0f, base - kCap54, r, fmt_timer_.Get(), kTextPrimary);
     draw_cap(to_wide("left of " + dur_text(std::max(1, sess.total_seconds / 60))), l + std::ceil(measure_text_w(left_s, fmt_timer_.Get())) + 8.0f, base - kCap13, r,
              fmt_small_.Get(), kTextSecondary);
-    draw_bar(prog, prog_anim_, kAccentCyan);
+    draw_bar(prog, prog_anim_, kAccent);
 }
 
 float AppWindow::suggestion_h(float w) { return card_pad(w) * 2.0f + kHeadlineH + kGapCard + kButtonH; }
@@ -239,25 +239,38 @@ std::string AppWindow::shelf_item_details(const ShelfItem& i, bool with_progress
     return out;
 }
 
-float AppWindow::draw_blocks_card(D2D1_RECT_F at) {
-    const float pad = card_pad(at.right - at.left), l = at.left + pad, r = at.right - pad;
-    constexpr float kTimeW = 56.0f;
-    const bool narrow = r - l < 480.0f;
-    const auto steps_of = [&](const TaskBlock& t) { return t.active ? std::vector<std::string>{} : checklist::steps_of(t.tiny_action, t.steps); }; // a running block's are above
+// Where the list of a card and the control under it end. A card a little taller than it needs keeps that control at its
+// bottom; in one that is much taller, it stays by its list.
+float AppWindow::list_end(D2D1_RECT_F c, float needs) { return c.bottom - c.top - needs <= kRowH * 2.0f ? c.bottom : c.top + needs; }
+
+namespace {
+constexpr float kBlockTimeW = 56.0f;
+} // namespace
+
+// A running block's steps are in the checklist above
+std::vector<std::string> AppWindow::block_steps(const TaskBlock& t) { return t.active ? std::vector<std::string>{} : checklist::steps_of(t.tiny_action, t.steps); }
+
+float AppWindow::blocks_card_h(float w) {
+    const float pad = card_pad(w), in = w - pad * 2.0f;
     float list_h = 0.0f;
     for (const size_t ti : today_task_indices_) {
         list_h += kRowH;
-        if (tasks_[ti].id == steps_open_) if (const auto s = steps_of(tasks_[ti]); s.size() > 1) list_h += step_lines_height(s, r - l - kTimeW) + kGapTight;
+        if (tasks_[ti].id == steps_open_) if (const auto s = block_steps(tasks_[ti]); s.size() > 1) list_h += step_lines_height(s, in - kBlockTimeW) + kGapTight;
     }
-    const bool none = today_task_indices_.empty();
-    const float body_h = none ? kEmptyTextH : list_h - (kRowH - kRowBtnH);
-    const D2D1_RECT_F c = D2D1::RectF(at.left, at.top, at.right, at.top + pad * 2.0f + kCap18 + kGapPart + body_h + kGapCard + kButtonH);
+    return pad * 2.0f + kCap18 + kGapPart + (today_task_indices_.empty() ? kEmptyTextH : list_h - (kRowH - kRowBtnH)) + kGapCard + kButtonH;
+}
+
+void AppWindow::draw_blocks_card(D2D1_RECT_F c) {
+    const float pad = card_pad(c.right - c.left), l = c.left + pad, r = c.right - pad;
+    constexpr float kTimeW = kBlockTimeW;
+    const bool narrow = r - l < 480.0f, none = today_task_indices_.empty();
     draw_card(c);
     float y = draw_cap(L"Today’s Blocks", l, c.top + pad, r, fmt_h2_.Get(), kTextPrimary) + kGapPart;
-    draw_button(D2D1::RectF(l, c.bottom - pad - kButtonH, r, c.bottom - pad), L"New Block…", none ? "td_emp_add" : "td_addb", kBtnAdd, [this]() { open_modal(ModalKind::NewBlock); });
+    const float add_b = list_end(c, blocks_card_h(c.right - c.left)) - pad, add_w = std::ceil(measure_text_w(L"New Block…", fmt_label_.Get())) + 34.0f + 14.0f;
+    draw_button(D2D1::RectF(l, add_b - kButtonH, l + add_w, add_b), L"New Block…", none ? "td_emp_add" : "td_addb", kBtnAdd, [this]() { open_modal(ModalKind::NewBlock); });
     if (none) {
         draw_empty(l, y, r, L"No blocks scheduled for today", L"Create a time block to receive an on-time reminder.");
-        return c.bottom;
+        return;
     }
     y -= (kRowH - kRowBtnH) * 0.5f;
     bool line = false; // none above the first row, nor beside the active one or open steps
@@ -280,23 +293,23 @@ float AppWindow::draw_blocks_card(D2D1_RECT_F at) {
             const std::string tid = tasks_[ti].id, target = tasks_[ti].launch_target;
             start_task_session(tid, tiny, target);
         };
-        const auto steps = steps_of(t);
+        const auto steps = block_steps(t);
         if (!done && !t.active) {
             place(64.0f, L"Start", "tg_" + t.id, kBtn, [start]() { start(false); });
             place(52.0f, L"5 min", "t5_" + t.id, kBtnQuiet, [start]() { start(true); });
         }
-        place(t.active || done ? 64.0f : 52.0f, L"Edit…", "te_" + t.id, kBtnQuiet, edit);
-        if (t.active) {
-            draw_mid(L"Active", x - 56.0f, mid, x, fmt_fine_mid_.Get(), kAccentCyan);
-            x -= 60.0f;
+        if (t.active || done) { // its state stands where Start would
+            draw_mid(t.active ? L"Active" : L"Done", x - 64.0f, mid, x, (t.active ? fmt_fine_bold_mid_ : fmt_fine_mid_).Get(), t.active ? kDue : kTextMuted);
+            x -= 68.0f;
         }
+        place(52.0f, L"Edit…", "te_" + t.id, kBtnQuiet, edit);
         if (steps.size() > 1) {
             const float w = steps_button_w(narrow);
             draw_steps_button(D2D1::RectF(x - w, mid - kRowBtnH * 0.5f, x, mid + kRowBtnH * 0.5f), t.id, steps.size(), narrow);
             x -= w + 4.0f;
         }
         draw_mid(to_wide(t.start_time), l, mid, l + kTimeW, fmt_body_.Get(), done ? kTextMuted : kTextSecondary);
-        draw_mid(to_wide(t.title + (done ? " ✓" : "")), l + kTimeW, mid, x - kGapTight, t.active ? fmt_body_bold_.Get() : fmt_body_.Get(), done ? kTextMuted : kTextPrimary);
+        draw_mid(to_wide(t.title), l + kTimeW, mid, x - kGapTight, t.active ? fmt_body_bold_.Get() : fmt_body_.Get(), done ? kTextMuted : kTextPrimary);
         y += kRowH;
         if (steps.size() > 1 && t.id == steps_open_) {
             draw_step_lines(l + kTimeW, y, r, steps);
@@ -304,7 +317,6 @@ float AppWindow::draw_blocks_card(D2D1_RECT_F at) {
             line = false;
         }
     }
-    return c.bottom;
 }
 
 // One segment per list on one track, at equal widths over `l`..`r` when `fill` and their names fit; else as wide as
@@ -423,7 +435,7 @@ float AppWindow::draw_page_shelves(D2D1_RECT_F view, float y) {
             draw_mid(at, x - w, mid, x - 2.0f, fmt_body_right_.Get(), kTextSecondary);
             x -= w + 4.0f;
         }
-        draw_two_lines(l, mid, x - kGapTight, to_wide(it.title), to_wide(due_label(it.due_day, today)), kAccentAmber, to_wide(shelf_item_details(it, /*with_progress=*/false)));
+        draw_two_lines(l, mid, x - kGapTight, to_wide(it.title), to_wide(due_label(it.due_day, today)), kDue, to_wide(shelf_item_details(it, /*with_progress=*/false)));
         y += kRowTwoH;
     }
     return c.bottom;
@@ -519,14 +531,14 @@ std::vector<ProgressInsight> progress_insights(const ProgressSummary& ps) {
         out.push_back({
             L"Within limits",
             std::to_wstring(ps.quota_within_days) + L" of " + count_label(ps.quota_tracked_days, L" day", L" days"),
-            (ps.quota_within_days == ps.quota_tracked_days) ? kAccentMint : kAccentCyan
+            (ps.quota_within_days == ps.quota_tracked_days) ? kAccentMint : kAccent
         });
     }
     if (!ps.best_focus_window.empty()) {
         out.push_back({
             L"Peak focus window",
             PlatformWin::to_wide(ps.best_focus_window) + L", " + std::to_wstring(ps.best_focus_window_pct) + L"%",
-            kAccentCyan
+            kAccent
         });
     }
     if (ps.habits_done > 0 || ps.shelf_advances > 0 || ps.off_duty_evenings > 0) {
@@ -598,7 +610,7 @@ float AppWindow::draw_progress_kpis(D2D1_RECT_F view, float y) {
             L"Consistency", cons_val, kTextPrimary, cons_sub, kTextSecondary,
             static_cast<float>(ps.consistency_pct) / 100.0f,
             (ps.consistency_target_pct > 0) ? (static_cast<float>(ps.consistency_target_pct) / 100.0f) : -1.0f,
-            kAccentCyan
+            kAccent
         },
         {
             L"Focus time", format_duration_hm(ps.focus_seconds), kTextPrimary,
@@ -611,7 +623,7 @@ float AppWindow::draw_progress_kpis(D2D1_RECT_F view, float y) {
         {
             L"Intentional time", intentional_label(ps), kTextPrimary, L"", kTextSecondary,
             (ps.intentional_pct >= 0) ? (static_cast<float>(ps.intentional_pct) / 100.0f) : -1.0f,
-            -1.0f, kAccentCyan
+            -1.0f, kAccent
         }
     };
     return draw_kpi_grid(view, y, kpis, 680.0f);
@@ -626,7 +638,7 @@ float AppWindow::draw_momentum_card(D2D1_RECT_F c) {
     const float base = draw_cap(L"Chosen Momentum", l, c.top + pad, r, fmt_h2_.Get(), kTextPrimary);
     bool readout_hi = false;
     const auto readout = momentum_readout(readout_hi);
-    draw_segments_right(readout, l + measure_text_w(L"Chosen Momentum", fmt_h2_.Get()) + kGapPart, base - kCap13, r, readout_hi ? kAccentCyan : kTextSecondary);
+    draw_segments_right(readout, l + measure_text_w(L"Chosen Momentum", fmt_h2_.Get()) + kGapPart, base - kCap13, r, readout_hi ? kAccent : kTextSecondary);
     const float strip = base + kGapPart;
     draw_consistency_strip(D2D1::RectF(l, strip, r, strip + 14.0f));
     draw_momentum_chart(D2D1::RectF(l, strip + 14.0f + kGapPart, r, c.bottom - pad - kCap13 - kGapItem), c.bottom - pad - kCap13);
@@ -676,7 +688,7 @@ void AppWindow::draw_consistency_strip(D2D1_RECT_F strip) {
         const float tx = strip.left + static_cast<float>(i) * (tile_w + kGap);
         const D2D1_RECT_F tr = D2D1::RectF(tx, strip.top, tx + tile_w, strip.bottom);
         consistency_tile_rects_[i] = clip_hit_rect(D2D1::RectF(tx - 2.0f, strip.top - 6.0f, tx + tile_w + 2.0f, strip.bottom + 6.0f));
-        fill_rrect(tr, kCtlRadius, days[i].qualified ? rgba(79, 179, 220, 1.0f) : days[i].light_day ? rgba(43, 95, 146, 1.0f) : rgba(150, 190, 240, 0.14f));
+        fill_rrect(tr, kCtlRadius, days[i].qualified ? rgba(116, 168, 226, 1.0f) : days[i].light_day ? rgba(49, 84, 134, 1.0f) : kSegTrack);
         if (hovered_consistency_tile_ == static_cast<int>(i)) fill_rrect(tr, kCtlRadius, rgba(255, 255, 255, 0.28f));
     }
 }
@@ -707,7 +719,7 @@ void AppWindow::draw_momentum_chart(D2D1_RECT_F chart, float label_y) {
             progress_bar_rects_[i] = clip_hit_rect(D2D1::RectF(bx - gap * 0.5f, chart.top, bx + bar_w + gap * 0.5f, label_y + kCap13));
             const D2D1_RECT_F bar = D2D1::RectF(bx, chart.bottom - bh, bx + bar_w, chart.bottom);
             if (val > 0) draw_bar_segments(bar, bh, {day.work, day.hobby, day.fun});
-            else fill_rrect(bar, 1.5f, rgba(150, 190, 240, 0.20f));
+            else fill_rrect(bar, 1.5f, kLine);
             if (hovered_progress_bar_ == static_cast<int>(i)) fill_rrect(bar, 3.0f, rgba(255, 255, 255, 0.18f));
             // Every day of a week, else one label a week back from Today
             if (n <= 7 || (n - 1 - i) % 7 == 0) {
@@ -847,7 +859,7 @@ float AppWindow::draw_recent_sessions_card(D2D1_RECT_F view, float y) {
         float x = r - 90.0f;
         if (!state.empty()) {
             const float sw = pill_w(state);
-            draw_pill(D2D1::RectF(x - sw, mid - kPillH * 0.5f, x, mid + kPillH * 0.5f), state, win.extended_from_tiny ? kAccentCyan : kTextSecondary);
+            draw_pill(D2D1::RectF(x - sw, mid - kPillH * 0.5f, x, mid + kPillH * 0.5f), state, win.extended_from_tiny ? kAccent : kTextSecondary);
             x -= sw;
         }
         draw_mid(to_wide(win.title), l + 90.0f, mid, x - kGapItem, fmt_body_.Get(), kTextPrimary);
@@ -860,7 +872,9 @@ float AppWindow::draw_recent_sessions_card(D2D1_RECT_F view, float y) {
 float AppWindow::draw_stats_activity(D2D1_RECT_F view, float y) {
     const float w = view.right - view.left;
     const bool has_filter = !in_activity_filter_.empty();
+    field_on_map_ = true;
     draw_text_input(D2D1::RectF(view.left, y, view.right, y + kButtonH), TextFieldId::ActivityFilter, in_activity_filter_, L"Filter apps, websites, or categories", has_filter ? kButtonH : 0.0f);
+    field_on_map_ = false;
     if (has_filter) {
         draw_remove(view.right - 12.0f, y + kButtonH * 0.5f, "af_clr", [this]() {
             in_activity_filter_.clear();
@@ -919,7 +933,7 @@ float AppWindow::draw_timeline_card(D2D1_RECT_F view, float y) {
         const auto& ev = events[static_cast<size_t>(hovered_timeline_idx_)];
         info = to_wide((!ev.domain.empty() ? ev.domain : ev.app_exe) + " · " + ev.category + " · ") + format_duration_hm(ev.end_epoch_s - ev.start_epoch_s);
     }
-    draw_cap(info, l + 180.0f, y - kCap13, r, fmt_small_right_.Get(), hov ? kAccentCyan : kTextSecondary);
+    draw_cap(info, l + 180.0f, y - kCap13, r, fmt_small_right_.Get(), hov ? kAccent : kTextSecondary);
     y += kGapPart;
     fill_rrect(D2D1::RectF(l, y, r, y + kBarH), kCtlRadius, kTrack);
     if (events.empty()) {
@@ -1050,7 +1064,7 @@ float AppWindow::draw_stats_input(D2D1_RECT_F view, float y) {
     if (stats_tab_ == 0 && hovered_key_idx_ >= 0) {
         const auto i = static_cast<size_t>(hovered_key_idx_);
         const uint32_t cnt = telemetry_.key_heat[i];
-        draw_cap(keyboard::kKeys[i].label + std::wstring(L": ") + format_count(cnt) + (cnt == 1 ? L" press" : L" presses"), l + 120.0f, y - kCap13, r, fmt_small_right_.Get(), kAccentCyan);
+        draw_cap(keyboard::kKeys[i].label + std::wstring(L": ") + format_count(cnt) + (cnt == 1 ? L" press" : L" presses"), l + 120.0f, y - kCap13, r, fmt_small_right_.Get(), kAccent);
     }
     y += kGapPart;
     draw_segmented(D2D1::RectF(l, y, l + segmented_w({L"Keyboard", L"Mouse"}), y + kButtonH), {L"Keyboard", L"Mouse"}, stats_tab_, "s_tab", [this](int i) { stats_tab_ = i; });
@@ -1079,7 +1093,7 @@ void AppWindow::draw_keyboard(float l, float y, float unit, float key_h) {
         const D2D1_RECT_F k = rect_of(shown(i));
         key_rects_[i] = clip_hit_rect(k);
         const uint32_t n = heat(i);
-        fill_rrect(k, kCtlRadius, rgba(61, 140, 220, n == 0 ? 0.12f : 0.18f + 0.67f * std::pow(static_cast<float>(n) / most, 0.6f)));
+        fill_rrect(k, kCtlRadius, rgba(84, 142, 212, n == 0 ? 0.12f : 0.18f + 0.67f * std::pow(static_cast<float>(n) / most, 0.6f)));
         if (hovered_key_idx_ >= 0 && static_cast<size_t>(hovered_key_idx_) == (i == kKeys.size() ? static_cast<size_t>(kShift) : i)) fill_rrect(k, kCtlRadius, rgba(255, 255, 255, 0.18f));
     }
     for (size_t i = 0; i < key_rects_.size(); ++i) {
@@ -1175,6 +1189,15 @@ float AppWindow::draw_page_settings(D2D1_RECT_F view, float y) {
             draw_text_input(D2D1::RectF(r - 66.0f, top, r, top + kRowBtnH), TextFieldId::HoursTo, in_hours_to_, L"22:00");
         }},
         {L"Ask what is next after 45 minutes without a block", settings_.time_checks, "st_time", toggle(&AppSettings::time_checks)}};
+    // A switch limits depend on: while it waits to turn off, it says when
+    const auto waits = [this](const wchar_t* name, bool on, const char* id, int64_t AppSettings::* due, std::function<void()> flip) {
+        const auto click = [this, on, due, flip = std::move(flip)]() { if (!on || !wait_to_turn_off(due)) flip(); };
+        if (settings_.*due <= 0) return Row{name, on, id, click};
+        return Row{name, on, id, click, [this, name, id, due, click](float l, float mid, float r) {
+            draw_two_lines(l, mid, r - 44.0f - kGapItem, name, {}, kTextSecondary, L"Turns off " + starts_label(settings_.*due) + L". Select to keep it on");
+            draw_switch(r, mid, true, id, click);
+        }};
+    };
     const std::vector<Row> window = {
         {L"Show corner sightline pill", settings_.sightline_enabled, "st_sg", toggle(&AppSettings::sightline_enabled)},
         {L"Break through fullscreen apps", settings_.fullscreen_breakthrough, "st_fs", toggle(&AppSettings::fullscreen_breakthrough)},
@@ -1184,7 +1207,7 @@ float AppWindow::draw_page_settings(D2D1_RECT_F view, float y) {
             else remove_tray_icon();
             persist_settings();
         }},
-        {L"Reopen Lucent after it is closed", settings_.reopen_when_closed, "st_reopen", [this]() {
+        waits(L"Reopen Lucent after it is closed", settings_.reopen_when_closed, "st_reopen", &AppSettings::reopen_off_at, [this]() {
             const bool turn_on = !settings_.reopen_when_closed;
             after_block(!turn_on && session_is_strict(sched_.session()), [this, turn_on]() {
                 settings_.reopen_when_closed = turn_on;
@@ -1192,10 +1215,17 @@ float AppWindow::draw_page_settings(D2D1_RECT_F view, float y) {
                 else if (!qa_mode_) watcher_.start(0);
                 persist_settings();
             });
-        }}};
+        })};
     const std::vector<Row> tracking = {
-        {L"Track active apps and websites", settings_.activity_tracking_enabled, "st_act", [this]() { set_activity_tracking(!settings_.activity_tracking_enabled); }},
-        {L"Enforce limits and focus blocking", settings_.guard_enforcement_enabled, "st_grd", [this]() {
+        waits(L"Track active apps and websites", settings_.activity_tracking_enabled, "st_act", &AppSettings::tracking_off_at, [this]() { set_activity_tracking(!settings_.activity_tracking_enabled); }),
+        {L"", false, "", {}, [this](float l, float mid, float r) {
+            const float bw = button_w(L"Choose…"), names_l = r - bw - std::min(300.0f, (r - l) * 0.4f);
+            if (count_idle_.due_s > 0) draw_two_lines(l, mid, names_l, L"Count without input", {}, kTextSecondary, L"Changes " + starts_label(count_idle_.due_s));
+            else draw_mid(L"Count without input", l, mid, names_l, fmt_body_.Get(), kTextPrimary);
+            draw_mid(count_idle_names_, names_l + kGapItem, mid, r - bw - kGapItem, fmt_body_right_.Get(), kTextSecondary);
+            draw_button(D2D1::RectF(r - bw, mid - kRowBtnH * 0.5f, r, mid + kRowBtnH * 0.5f), L"Choose…", "st_idle", kBtn, [this]() { open_modal(ModalKind::CountIdle); });
+        }},
+        waits(L"Enforce limits and focus blocking", settings_.guard_enforcement_enabled, "st_grd", &AppSettings::guard_off_at, [this]() {
             const bool turn_on = !settings_.guard_enforcement_enabled;
             after_block(!turn_on && session_is_locked(sched_.session()), [this, turn_on]() {
                 settings_.guard_enforcement_enabled = turn_on;
@@ -1205,7 +1235,7 @@ float AppWindow::draw_page_settings(D2D1_RECT_F view, float y) {
                 }
                 persist_settings();
             });
-        }},
+        }),
         {L"Track keyboard and mouse statistics", settings_.input_stats_enabled, "st_tel", [this]() { set_input_stats(!settings_.input_stats_enabled); }},
         {L"", false, "", {}, [this](float l, float mid, float r) {
             const float bw = button_w(L"Calibrate…");

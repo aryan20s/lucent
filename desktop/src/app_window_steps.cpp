@@ -134,7 +134,7 @@ float AppWindow::draw_steps_editor(float l, float y, float r, bool required, boo
                 if (is_step_field(focused_field_)) focus_step(i - 1);
             });
         } else if (i == 0) {
-            draw_mid(L"First 5 min", r - 90.0f, mid, r - 12.0f, fmt_fine_right_.Get(), kAccentCyan);
+            draw_mid(L"First 5 min", r - 90.0f, mid, r - 12.0f, fmt_fine_right_.Get(), kAccent);
         }
         field_bare_ = true; // the list is one box
         draw_text_input(D2D1::RectF(l + kNumW, y + 2.0f, r - trailing(i), y + heights[i] - 2.0f), field_id(i), in_steps_[i], i == 0 ? L"Something that takes 5 minutes" : L"Add a step");
@@ -168,9 +168,9 @@ float AppWindow::checklist_card_h(float w) {
 }
 
 void AppWindow::draw_check_box(float l, float y, bool on, D2D1_COLOR_F off) {
-    fill_rrect(D2D1::RectF(l, y, l + 18.0f, y + 18.0f), 3.0f, on ? kAccentCyan : off);
+    fill_rrect(D2D1::RectF(l, y, l + 18.0f, y + 18.0f), kCtlRadius, on ? kAccent : off);
     if (!on) return;
-    brush_->SetColor(kBgBottom);
+    brush_->SetColor(kOnPrimary);
     dc_->DrawLine(D2D1::Point2F(l + 5.0f, y + 9.3f), D2D1::Point2F(l + 7.8f, y + 12.0f), brush_.Get(), 2.0f);
     dc_->DrawLine(D2D1::Point2F(l + 7.6f, y + 12.0f), D2D1::Point2F(l + 13.0f, y + 6.4f), brush_.Get(), 2.0f);
 }
@@ -195,7 +195,11 @@ void AppWindow::draw_checklist_card(D2D1_RECT_F c) {
         if (is_next) fill_rrect(row, kCtlRadius, kRowOn);
         if (hv > 0.01f) fill_rrect(row, kCtlRadius, rgba(255, 255, 255, 0.04f * hv));
         const float text_y = y + (kCheckRow - kCap14) * 0.5f, by = y + (kCheckRow - 18.0f) * 0.5f; // the box is level with the first line
-        draw_check_box(l, by, on, is_next ? rgba(92, 212, 255, 0.50f) : rgba(255, 255, 255, 0.26f));
+        draw_check_box(l, by, on, kCheckOff);
+        if (is_next && !on) { // its row is nearly the box's colour
+            brush_->SetColor(kTextSecondary);
+            dc_->DrawRoundedRectangle(inset_rrect(D2D1::RectF(l, by, l + 18.0f, by + 18.0f), kCtlRadius, 1.5f), brush_.Get(), 1.5f);
+        }
         Microsoft::WRL::ComPtr<IDWriteTextLayout> struck;
         const float tx = l + 30.0f;
         if (on && SUCCEEDED(dwrite_->CreateTextLayout(t.data(), static_cast<UINT32>(t.size()), fmt_wrap_body_.Get(), r - tx, 4000.0f, struck.GetAddressOf()))) {

@@ -238,13 +238,15 @@ std::vector<BrowserActionRequest> ActivityWatcherWin::drain_browser_actions() {
 
 void ActivityWatcherWin::ingest_browser_heartbeat(const std::string& url,
                                                   const std::string& title,
-                                                  int64_t now_epoch_s) {
+                                                  int64_t now_epoch_s,
+                                                  int audible) {
     {
         std::lock_guard<std::mutex> lock(browser_mu_);
         browser_seen_epoch_s_ = now_epoch_s;
         browser_url_ = url;
         browser_domain_ = ActivityTracker::extract_domain_from_url(url);
         browser_title_ = title;
+        browser_audible_ = audible;
     }
     if (notify_hwnd_ && running_.load()) {
         PostMessageW(notify_hwnd_, notify_msg_, 2, 0);
@@ -287,6 +289,7 @@ LiveWindowSnapshot ActivityWatcherWin::capture_snapshot(int64_t now_epoch_s, int
             if (ActivityTracker::same_page_title(snap.window_title, browser_title_)) {
                 snap.domain = browser_domain_;
                 snap.url = browser_url_;
+                snap.tab_audible = browser_audible_;
                 // Use the tab's own title so the desktop and extension compute the same cache key
                 if (!browser_title_.empty()) snap.window_title = browser_title_;
             }
@@ -398,7 +401,9 @@ std::string ActivityWatcherWin::handle_api_request(const std::string& path, cons
         const std::string url = json_extract_str(body, "url");
         const std::string title = json_extract_str(body, "title");
         if (is_active) {
-            ingest_browser_heartbeat(url, title, static_cast<int64_t>(std::time(nullptr)));
+            // Versions before 0.7.0 do not report sound
+            const int audible = body.find("\"audible\"") == std::string::npos ? -1 : json_extract_bool(body, "audible", false) ? 1 : 0;
+            ingest_browser_heartbeat(url, title, static_cast<int64_t>(std::time(nullptr)), audible);
         }
         GuardDecision dec{};
         std::string label;

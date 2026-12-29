@@ -339,6 +339,39 @@ bool SqliteStore::init_schema_locked() {
             except_package TEXT NOT NULL DEFAULT ''
         );
 
+        CREATE TABLE IF NOT EXISTS rule_changes (
+            rule_id TEXT PRIMARY KEY,
+            due_s INTEGER NOT NULL,
+            removed INTEGER NOT NULL DEFAULT 0,
+            name TEXT NOT NULL DEFAULT '',
+            category TEXT NOT NULL DEFAULT '',
+            bucket INTEGER NOT NULL DEFAULT 0,
+            daily_limit_sec INTEGER NOT NULL DEFAULT -1,
+            checkin_every_sec INTEGER NOT NULL DEFAULT 0,
+            allow_off_duty INTEGER NOT NULL DEFAULT 0,
+            limit_since_s INTEGER NOT NULL DEFAULT 0,
+            match_exe TEXT NOT NULL DEFAULT '',
+            match_title TEXT NOT NULL DEFAULT '',
+            match_url TEXT NOT NULL DEFAULT '',
+            match_package TEXT NOT NULL DEFAULT '',
+            except_exe TEXT NOT NULL DEFAULT '',
+            except_title TEXT NOT NULL DEFAULT '',
+            except_url TEXT NOT NULL DEFAULT '',
+            except_package TEXT NOT NULL DEFAULT ''
+        );
+
+        CREATE TABLE IF NOT EXISTS count_idle (
+            due_s INTEGER PRIMARY KEY,
+            match_exe TEXT NOT NULL DEFAULT '',
+            match_title TEXT NOT NULL DEFAULT '',
+            match_url TEXT NOT NULL DEFAULT '',
+            match_package TEXT NOT NULL DEFAULT '',
+            except_exe TEXT NOT NULL DEFAULT '',
+            except_title TEXT NOT NULL DEFAULT '',
+            except_url TEXT NOT NULL DEFAULT '',
+            except_package TEXT NOT NULL DEFAULT ''
+        );
+
         CREATE TABLE IF NOT EXISTS session_logs (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
             day_bucket TEXT NOT NULL,
@@ -521,6 +554,10 @@ bool SqliteStore::init_schema_locked() {
     exec_sql_locked("ALTER TABLE category_rules ADD COLUMN checkin_every_sec INTEGER NOT NULL DEFAULT 0;");
     exec_sql_locked("ALTER TABLE category_rules ADD COLUMN allow_off_duty INTEGER NOT NULL DEFAULT 0;");
     exec_sql_locked("ALTER TABLE decision_cache ADD COLUMN once TEXT NOT NULL DEFAULT '';");
+    exec_sql_locked("ALTER TABLE category_rules ADD COLUMN limit_since_s INTEGER NOT NULL DEFAULT 0;");
+    for (const char* col : {"day_off_at", "tracking_off_at", "guard_off_at", "reopen_off_at"}) {
+        exec_sql_locked((std::string("ALTER TABLE app_settings ADD COLUMN ") + col + " INTEGER NOT NULL DEFAULT 0;").c_str());
+    }
     migrate_match_rules_locked();
     merge_limits_into_rules_locked();
     exec_sql_locked("DROP TABLE IF EXISTS service_mappings; DROP TABLE IF EXISTS activity_slices;"); // never used
@@ -1236,7 +1273,8 @@ DaysOff SqliteStore::days_off(const std::string& today_bucket) {
         "        AND day NOT IN (SELECT day FROM off_days WHERE kind='off')), "
         "       (SELECT COUNT(DISTINCT day) FROM off_days WHERE kind!='start'), "
         "       EXISTS (SELECT 1 FROM off_days WHERE kind!='start' AND day=?1), "
-        "       EXISTS (SELECT 1 FROM worked WHERE day=?1);";
+        "       EXISTS (SELECT 1 FROM worked WHERE day=?1), "
+        "       (SELECT COALESCE(SUM(duration_sec), 0) FROM session_logs WHERE bucket=0 AND source_kind!='habit' AND day_bucket=?1);";
     if (sqlite3_prepare_v2(db_, sql, -1, &st, nullptr) != SQLITE_OK) return d;
     bind_text(st, 1, today_bucket);
     if (sqlite3_step(st) == SQLITE_ROW) {
@@ -1245,6 +1283,7 @@ DaysOff SqliteStore::days_off(const std::string& today_bucket) {
         d.work_days_to_next = DaysOff::kWorkDaysEach - worked % DaysOff::kWorkDaysEach;
         d.today = sqlite3_column_int(st, 2) != 0;
         d.worked_today = sqlite3_column_int(st, 3) != 0;
+        d.work_sec_today = sqlite3_column_int64(st, 4);
     }
     sqlite3_finalize(st);
     return d;
@@ -1730,7 +1769,7 @@ std::vector<CategoryRule> SqliteStore::list_category_rules() const {
 std::vector<CategoryRule> SqliteStore::list_category_rules_locked() const {
     std::vector<CategoryRule> out;
     if (!db_) return out;
-    const char* sql = "SELECT id, category, bucket, priority, name, daily_limit_sec, checkin_every_sec, allow_off_duty, " LUCENT_RULE_COLS " FROM category_rules ORDER BY priority ASC, id ASC;";
+    const char* sql = "SELECT id, category, bucket, priority, name, daily_limit_sec, checkin_every_sec, allow_off_duty, " LUCENT_RULE_COLS ", limit_since_s FROM category_rules ORDER BY priority ASC, id ASC;";
     sqlite3_stmt* st = nullptr;
     if (sqlite3_prepare_v2(db_, sql, -1, &st, nullptr) != SQLITE_OK) return out;
     while (sqlite3_step(st) == SQLITE_ROW) {
@@ -1744,6 +1783,7 @@ std::vector<CategoryRule> SqliteStore::list_category_rules_locked() const {
         r.checkin_every_sec = std::max(0, sqlite3_column_int(st, 6));
         r.allow_off_duty = sqlite3_column_int(st, 7) != 0;
         r.rules = rules_from_cols(st, 8);
+        r.limit_since_s = sqlite3_column_int64(st, 16);
         if (r.name.empty()) r.name = categories::default_name(r.rules); // saved before rules had names
         out.push_back(std::move(r));
     }
@@ -1760,12 +1800,12 @@ bool SqliteStore::upsert_category_rule_locked(const CategoryRule& rule) {
     if (!db_ || !rule_match::has_rules(rule.rules)) return false;
     const std::string id = rule.id.empty() ? generate_id("cr") : rule.id;
     const char* sql =
-        "INSERT INTO category_rules (id, category, bucket, priority, name, daily_limit_sec, checkin_every_sec, allow_off_duty, " LUCENT_RULE_COLS ") "
+        "INSERT INTO category_rules (id, category, bucket, priority, name, daily_limit_sec, checkin_every_sec, allow_off_duty, " LUCENT_RULE_COLS ", limit_since_s) "
         "VALUES (?1,?2,?3,COALESCE(?4, (SELECT priority FROM category_rules WHERE id=?1), "
-        "(SELECT MIN(priority) - 1 FROM category_rules), 0),?5,?6,?7,?8," LUCENT_RULE_PARAMS ") "
+        "(SELECT MIN(priority) - 1 FROM category_rules), 0),?5,?6,?7,?8," LUCENT_RULE_PARAMS ",?) "
         "ON CONFLICT(id) DO UPDATE SET category=excluded.category, bucket=excluded.bucket, priority=excluded.priority, "
         "name=excluded.name, daily_limit_sec=excluded.daily_limit_sec, checkin_every_sec=excluded.checkin_every_sec, "
-        "allow_off_duty=excluded.allow_off_duty, "
+        "allow_off_duty=excluded.allow_off_duty, limit_since_s=excluded.limit_since_s, "
         LUCENT_RULE_UPSERT ";";
     sqlite3_stmt* st = nullptr;
     if (sqlite3_prepare_v2(db_, sql, -1, &st, nullptr) != SQLITE_OK) return false;
@@ -1779,6 +1819,7 @@ bool SqliteStore::upsert_category_rule_locked(const CategoryRule& rule) {
     sqlite3_bind_int(st, 7, std::max(0, rule.checkin_every_sec));
     sqlite3_bind_int(st, 8, rule.allow_off_duty && rule.has_limit() ? 1 : 0);
     bind_rules(st, 9, rule.rules);
+    sqlite3_bind_int64(st, 17, rule.has_limit() ? rule.limit_since_s : 0);
     const bool ok = sqlite3_step(st) == SQLITE_DONE;
     sqlite3_finalize(st);
     return ok;
@@ -1820,6 +1861,110 @@ bool SqliteStore::delete_category_rule(const std::string& id) {
     const bool ok = sqlite3_step(st) == SQLITE_DONE;
     sqlite3_finalize(st);
     return ok;
+}
+
+bool SqliteStore::set_rule_change(const categories::RuleChange& change) {
+    std::lock_guard<std::mutex> lock(mu_);
+    if (!db_ || change.to.id.empty() || change.due_s <= 0) return false;
+    sqlite3_stmt* st = nullptr;
+    if (sqlite3_prepare_v2(db_, "INSERT OR REPLACE INTO rule_changes (rule_id, due_s, removed, name, category, bucket, daily_limit_sec, checkin_every_sec, "
+                                "allow_off_duty, limit_since_s, " LUCENT_RULE_COLS ") VALUES (?,?,?,?,?,?,?,?,?,?," LUCENT_RULE_PARAMS ");",
+                           -1, &st, nullptr) != SQLITE_OK) return false;
+    const CategoryRule& r = change.to;
+    bind_text(st, 1, r.id);
+    sqlite3_bind_int64(st, 2, change.due_s);
+    sqlite3_bind_int(st, 3, change.remove ? 1 : 0);
+    bind_text(st, 4, r.name);
+    bind_text(st, 5, r.category);
+    sqlite3_bind_int(st, 6, static_cast<int>(r.bucket));
+    sqlite3_bind_int(st, 7, r.daily_limit_sec);
+    sqlite3_bind_int(st, 8, r.checkin_every_sec);
+    sqlite3_bind_int(st, 9, r.allow_off_duty ? 1 : 0);
+    sqlite3_bind_int64(st, 10, r.limit_since_s);
+    bind_rules(st, 11, r.rules);
+    const bool ok = sqlite3_step(st) == SQLITE_DONE;
+    sqlite3_finalize(st);
+    return ok;
+}
+
+bool SqliteStore::clear_rule_change(const std::string& rule_id) {
+    std::lock_guard<std::mutex> lock(mu_);
+    sqlite3_stmt* st = nullptr;
+    if (!db_ || sqlite3_prepare_v2(db_, "DELETE FROM rule_changes WHERE rule_id=?;", -1, &st, nullptr) != SQLITE_OK) return false;
+    bind_text(st, 1, rule_id);
+    const bool ok = sqlite3_step(st) == SQLITE_DONE;
+    sqlite3_finalize(st);
+    return ok;
+}
+
+std::vector<categories::RuleChange> SqliteStore::list_rule_changes() const {
+    std::lock_guard<std::mutex> lock(mu_);
+    std::vector<categories::RuleChange> out;
+    sqlite3_stmt* st = nullptr;
+    if (!db_ || sqlite3_prepare_v2(db_, "SELECT rule_id, due_s, removed, name, category, bucket, daily_limit_sec, checkin_every_sec, allow_off_duty, "
+                                        "limit_since_s, " LUCENT_RULE_COLS " FROM rule_changes WHERE rule_id IN (SELECT id FROM category_rules) ORDER BY due_s, rule_id;",
+                                   -1, &st, nullptr) != SQLITE_OK) return out;
+    while (sqlite3_step(st) == SQLITE_ROW) {
+        categories::RuleChange c{};
+        c.to.id = col_text(st, 0);
+        c.due_s = sqlite3_column_int64(st, 1);
+        c.remove = sqlite3_column_int(st, 2) != 0;
+        c.to.name = col_text(st, 3);
+        c.to.category = col_text(st, 4);
+        c.to.bucket = static_cast<LifeBucket>(sqlite3_column_int(st, 5));
+        c.to.daily_limit_sec = sqlite3_column_int(st, 6);
+        c.to.checkin_every_sec = sqlite3_column_int(st, 7);
+        c.to.allow_off_duty = sqlite3_column_int(st, 8) != 0;
+        c.to.limit_since_s = sqlite3_column_int64(st, 9);
+        c.to.rules = rules_from_cols(st, 10);
+        out.push_back(std::move(c));
+    }
+    sqlite3_finalize(st);
+    return out;
+}
+
+// The row at 0 is the list as it counts now, another the one that starts then.
+bool SqliteStore::save_count_idle(const categories::CountIdle& list) {
+    std::lock_guard<std::mutex> lock(mu_);
+    if (!db_ || !exec_sql_locked("BEGIN IMMEDIATE;")) return false;
+    bool ok = exec_sql_locked("DELETE FROM count_idle;");
+    const auto add = [&](int64_t due_s, const MatchRules& r) {
+        sqlite3_stmt* st = nullptr;
+        if (sqlite3_prepare_v2(db_, "INSERT INTO count_idle (due_s, " LUCENT_RULE_COLS ") VALUES (?," LUCENT_RULE_PARAMS ");", -1, &st, nullptr) != SQLITE_OK) return false;
+        sqlite3_bind_int64(st, 1, due_s);
+        bind_rules(st, 2, r);
+        const bool done = sqlite3_step(st) == SQLITE_DONE;
+        sqlite3_finalize(st);
+        return done;
+    };
+    ok = ok && add(0, list.now) && (list.due_s <= 0 || add(list.due_s, list.later));
+    exec_sql_locked(ok ? "COMMIT;" : "ROLLBACK;");
+    return ok;
+}
+
+categories::CountIdle SqliteStore::load_count_idle() const {
+    std::lock_guard<std::mutex> lock(mu_);
+    categories::CountIdle out;
+    sqlite3_stmt* st = nullptr;
+    if (!db_ || sqlite3_prepare_v2(db_, "SELECT due_s, " LUCENT_RULE_COLS " FROM count_idle;", -1, &st, nullptr) != SQLITE_OK) return out;
+    while (sqlite3_step(st) == SQLITE_ROW) {
+        const int64_t due = sqlite3_column_int64(st, 0);
+        (due > 0 ? out.later : out.now) = rules_from_cols(st, 1);
+        if (due > 0) out.due_s = due;
+    }
+    sqlite3_finalize(st);
+    return out;
+}
+
+int SqliteStore::apply_rule_changes(int64_t now_s) {
+    int n = 0;
+    for (const categories::RuleChange& c : list_rule_changes()) {
+        if (c.due_s > now_s) continue;
+        if (!(c.remove ? delete_category_rule(c.to.id) : upsert_category_rule(c.to))) continue; // tried again
+        clear_rule_change(c.to.id);
+        ++n;
+    }
+    return n;
 }
 
 int SqliteStore::reclassify_activity_events(const std::vector<CategoryRule>& user_rules) {
@@ -2181,7 +2326,7 @@ bool SqliteStore::clear_all_user_data() {
     const std::string wipe = std::string(
         "DELETE FROM tasks; DELETE FROM task_exceptions; DELETE FROM task_completions; "
         "DELETE FROM habit_triggers; DELETE FROM shelf_items; DELETE FROM shelves; "
-        "DELETE FROM decision_cache; DELETE FROM category_rules; DELETE FROM session_logs; "
+        "DELETE FROM decision_cache; DELETE FROM category_rules; DELETE FROM rule_changes; DELETE FROM count_idle; DELETE FROM session_logs; "
         "DELETE FROM milestone_events; DELETE FROM emergency_exits; DELETE FROM fired_reminders; DELETE FROM session_state; DELETE FROM block_records; DELETE FROM muted_apps; DELETE FROM delayed_habits; DELETE FROM off_days; "
         "UPDATE telemetry_state SET mouse_meters_today=0, mouse_meters_total=0, keystrokes_today=0, "
         "keystrokes_total=0, clicks_today=0, clicks_total=0, shipped_blocks_total=0, focus_seconds_today=0, "
@@ -2207,7 +2352,7 @@ AppSettings SqliteStore::load_settings() const {
         "close_to_tray, win_x, win_y, win_w, win_h, win_maximized, "
         "activity_tracking_enabled, guard_enforcement_enabled, afk_threshold_sec, "
         "consistency_window_days, consistency_target_pct, daily_baseline_minutes, "
-        "off_duty_day, input_stats_enabled, morning_plan, plan_day, time_checks, task_from_min, task_to_min, reopen_when_closed, quit_day, quit_hours "
+        "off_duty_day, input_stats_enabled, morning_plan, plan_day, time_checks, task_from_min, task_to_min, reopen_when_closed, quit_day, quit_hours, day_off_at, tracking_off_at, guard_off_at, reopen_off_at "
         "FROM app_settings WHERE id=1;";
     sqlite3_stmt* st = nullptr;
     if (sqlite3_prepare_v2(db_, sql, -1, &st, nullptr) != SQLITE_OK) return s;
@@ -2252,6 +2397,10 @@ AppSettings SqliteStore::load_settings() const {
         s.reopen_when_closed = sqlite3_column_int(st, 38) != 0;
         s.quit_day = col_text(st, 39);
         s.quit_hours = std::max(0, sqlite3_column_int(st, 40));
+        s.day_off_at = sqlite3_column_int64(st, 41);
+        s.tracking_off_at = sqlite3_column_int64(st, 42);
+        s.guard_off_at = sqlite3_column_int64(st, 43);
+        s.reopen_off_at = sqlite3_column_int64(st, 44);
     }
     sqlite3_finalize(st);
     return s;
@@ -2272,8 +2421,8 @@ bool SqliteStore::save_settings(const AppSettings& s) {
         "close_to_tray, win_x, win_y, win_w, win_h, win_maximized, "
         "activity_tracking_enabled, guard_enforcement_enabled, afk_threshold_sec, "
         "consistency_window_days, consistency_target_pct, daily_baseline_minutes, "
-        "off_duty_day, input_stats_enabled, morning_plan, plan_day, time_checks, task_from_min, task_to_min, reopen_when_closed, quit_day, quit_hours"
-        ") VALUES (1,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?);";
+        "off_duty_day, input_stats_enabled, morning_plan, plan_day, time_checks, task_from_min, task_to_min, reopen_when_closed, quit_day, quit_hours, day_off_at, tracking_off_at, guard_off_at, reopen_off_at"
+        ") VALUES (1,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?);";
     sqlite3_stmt* st = nullptr;
     if (sqlite3_prepare_v2(db_, sql, -1, &st, nullptr) != SQLITE_OK) return false;
     sqlite3_bind_int(st, 1, s.testing_mode ? 1 : 0);
@@ -2317,6 +2466,10 @@ bool SqliteStore::save_settings(const AppSettings& s) {
     sqlite3_bind_int(st, 39, s.reopen_when_closed ? 1 : 0);
     bind_text(st, 40, s.quit_day);
     sqlite3_bind_int(st, 41, s.quit_hours);
+    sqlite3_bind_int64(st, 42, s.day_off_at);
+    sqlite3_bind_int64(st, 43, s.tracking_off_at);
+    sqlite3_bind_int64(st, 44, s.guard_off_at);
+    sqlite3_bind_int64(st, 45, s.reopen_off_at);
 
     const bool ok = sqlite3_step(st) == SQLITE_DONE;
     sqlite3_finalize(st);

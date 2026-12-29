@@ -102,6 +102,8 @@ void AppWindow::cycle_modal_field(bool reverse) {
         add_rules();
         order.push_back(TextFieldId::CatName);
         if (comp_limited_ && in_limit_mins_ != L"0") order.push_back(TextFieldId::LimitMins);
+    } else if (modal_ == ModalKind::CountIdle) {
+        add_rules();
     } else if (modal_ == ModalKind::GuardAppeal) {
         order = {TextFieldId::AppealReason};
     }
@@ -211,6 +213,9 @@ std::wstring AppWindow::validate_active_modal(TextFieldId* field) const {
         } catch (...) {
             return L"Enter a numeric mouse sensitivity between 100 and 30000 DPI.";
         }
+    } else if (modal_ == ModalKind::CountIdle) {
+        const RulesProblem rp = rule_fields_problem(&at);
+        if (!rp.message.empty()) return to_wide(rp.message);
     } else if (modal_ == ModalKind::EditCategoryRule) {
         at = TextFieldId::CatRuleName;
         if (text::trim_ascii(PlatformWin::to_utf8(in_cat_rule_name_)).empty()) return L"Enter a name for this rule.";
@@ -375,27 +380,17 @@ void AppWindow::submit_active_modal() {
         if (const int id = db_.upsert_shelf(s); id >= 0) shelf_id_ = id;
         reload_cache();
         close_modal();
+    } else if (modal_ == ModalKind::CountIdle) {
+        const categories::CountIdle list = categories::edit_count_idle(count_idle_, rule_fields(), has_limits(), now_epoch(), settings_.daily_reset_hour);
+        set_count_idle(list);
+        close_modal();
+        if (list.due_s > 0) show_toast(L"What you took out keeps counting until " + starts_label(list.due_s));
     } else if (modal_ == ModalKind::EditCategoryRule) {
-        CategoryRule r{};
-        r.id = editing_id_.empty() ? SqliteStore::generate_id("cr") : editing_id_;
-        r.name = text::trim_ascii(PlatformWin::to_utf8(in_cat_rule_name_));
-        r.rules = rule_fields();
-        r.category = PlatformWin::to_utf8(in_cat_name_);
-        if (comp_cat_bucket_ == 3) {
-            r.bucket = LifeBucket::Fun;
-            r.category = categories::kDrift;
-        } else {
-            r.bucket = static_cast<LifeBucket>(std::clamp(comp_cat_bucket_, 0, 2));
-        }
-        if (comp_limited_) {
-            r.daily_limit_sec = std::stoi(PlatformWin::to_utf8(in_limit_mins_)) * 60;
-            r.checkin_every_sec = r.daily_limit_sec > 0 ? comp_checkin_min_ * 60 : 0;
-            r.allow_off_duty = comp_off_duty_;
-        }
-        db_.upsert_category_rule(r);
+        CategoryRule r = rule_from_form();
+        if (r.id.empty()) r.id = SqliteStore::generate_id("cr");
         in_cat_name_ = L"Work";
         close_modal();
-        reclassify_and_refresh();
+        save_category_rule(r);
     } else if (modal_ == ModalKind::CalibrateMouse) {
         const float cpi = std::clamp(std::stof(PlatformWin::to_utf8(in_mouse_cpi_)), 100.0f, 30000.0f);
         settings_.mouse_cpi = cpi;

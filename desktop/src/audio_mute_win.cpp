@@ -3,6 +3,7 @@
 #include "lucent/text_util.hpp"
 
 #include <audiopolicy.h>
+#include <endpointvolume.h>
 #include <mmdeviceapi.h>
 #include <wrl/client.h>
 
@@ -149,6 +150,30 @@ void AppAudioMuter::unmute(const std::unordered_set<std::string>& targets) {
         }
     }
     if (removed) notify_changed();
+}
+
+bool AppAudioMuter::is_playing(const std::string& exe_name) {
+    constexpr ULONGLONG kQuietMs = 20000; // a pause in a film
+    const std::string target = to_lower_ascii(exe_name);
+    if (target.empty()) return false;
+    ScopedComInit com;
+    bool heard = false;
+    for_each_session([&](DWORD spid, ISimpleAudioVolume* vol) {
+        if (heard || exe_name_for_pid(spid) != target) return;
+        ComPtr<IAudioSessionControl> ctrl;
+        AudioSessionState state = AudioSessionStateInactive;
+        if (FAILED(vol->QueryInterface(IID_PPV_ARGS(&ctrl))) || FAILED(ctrl->GetState(&state)) || state != AudioSessionStateActive) return;
+        BOOL muted = FALSE;
+        float peak = 0.0f;
+        ComPtr<IAudioMeterInformation> meter;
+        if (SUCCEEDED(ctrl.As(&meter))) meter->GetPeakValue(&peak);
+        heard = peak > 0.0001f || (SUCCEEDED(vol->GetMute(&muted)) && muted); // a muted app cannot be heard, but it runs
+    });
+    const ULONGLONG now_ms = GetTickCount64();
+    std::lock_guard<std::mutex> lock(mu_);
+    if (heard) heard_ms_[target] = now_ms;
+    const auto it = heard_ms_.find(target);
+    return it != heard_ms_.end() && now_ms - it->second <= kQuietMs;
 }
 
 bool AppAudioMuter::is_muted_by_us(const std::string& exe_name) const {

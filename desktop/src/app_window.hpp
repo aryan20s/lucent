@@ -5,6 +5,7 @@
 #include "audio_win.hpp"
 #include "guard_overlay_win.hpp"
 #include "lucent/activity.hpp"
+#include "lucent/terrain.hpp"
 #include "lucent/categories.hpp"
 #include "lucent/text_edit.hpp"
 #include "lucent/decision_cache.hpp"
@@ -64,6 +65,7 @@ enum class ModalKind : int {
     CalibrateMouse = 9,
     ConfirmClearData = 10,
     EditCategoryRule = 12,
+    CountIdle = 16, // what counts without input
     ProgressGoals = 13,
     GuardAppeal = 14,
     QuitLucent = 15
@@ -179,6 +181,7 @@ private:
     bool ensure_gpu_resources();
     void discard_gpu_resources();
     bool resize_swapchain(UINT w_px, UINT h_px);
+    void ensure_map_lines(float w_dip, float h_dip);
     void rebuild_backdrop_bitmap(float w_dip, float h_dip);
     void rebuild_heatmap_bitmap(bool clicks);
 
@@ -298,7 +301,8 @@ private:
     void scroll_into_view(float top, float bottom); // after the focus moved, once
     void drop_item(const PlanItem& item);
     void refresh_todo();
-    float draw_todo_card(D2D1_RECT_F at); // `at`: its left, right and top; returns its bottom
+    float todo_card_h(float w);
+    void draw_todo_card(D2D1_RECT_F c);
 
     // Steps and the checklist (app_window_steps.cpp)
     static bool is_step_field(TextFieldId id) noexcept;
@@ -331,7 +335,9 @@ private:
     void pause_for(int minutes);
     void open_pause(); // asks for the next step first
     bool on_day_off() const noexcept { return settings_.off_duty && days_off_.today; }
-    bool parking_costs_a_day() const noexcept; // Park & Close before any work today
+    int hour_quits_per_day() const; // fewer once a daily limit is reached
+    void resume_focus();
+    bool parking_costs_a_day() const noexcept; // Park & Close before enough work today
     std::wstring next_day_off_text() const;
     void show_prompt(PromptCard card, std::vector<std::pair<std::wstring, std::function<void()>>> buttons);
     void on_prompt(int button);
@@ -391,7 +397,10 @@ private:
     float suggestion_h(float w);
     void draw_suggestion_card(D2D1_RECT_F c);
     static std::string shelf_item_details(const ShelfItem& i, bool with_progress);
-    float draw_blocks_card(D2D1_RECT_F at);
+    static std::vector<std::string> block_steps(const TaskBlock& t);
+    static float list_end(D2D1_RECT_F c, float needs);
+    float blocks_card_h(float w);
+    void draw_blocks_card(D2D1_RECT_F c);
     float draw_page_schedule(D2D1_RECT_F view, float y);
 
     // Schedule calendar (app_window_calendar.cpp): toolbar, Day/Week/Month grids, side panel,
@@ -528,6 +537,19 @@ private:
     void show_category_rules();    // clears the search and filters
     void categorize_activity(const categories::Uncategorized& item, int bucket);
     void delete_category_rule(const CategoryRule& rule);
+    // Looser limits wait (categories::split_edit), and so does turning off what limits need.
+    void load_rules();
+    void save_category_rule(const CategoryRule& edited);
+    CategoryRule rule_from_form() const;
+    const categories::RuleChange* waiting_change(const std::string& rule_id) const;
+    void cancel_rule_change(const std::string& rule_id);
+    void apply_waiting_changes(int64_t now_s);
+    std::wstring starts_label(int64_t due_s) const; // "Fri 04:00"
+    bool wait_to_turn_off(int64_t AppSettings::* due); // false: nothing to wait for, turn it off now
+    float draw_waiting_change(float l, float y, float r);
+    bool has_limits() const;
+    void load_count_idle();
+    void set_count_idle(const categories::CountIdle& list);
     float draw_stats_input(D2D1_RECT_F view, float y);
     // Progress statistics, one function per card (each returns the y below it)
     float draw_progress_kpis(D2D1_RECT_F view, float y);
@@ -581,6 +603,7 @@ private:
     DialogSpec dialog_calibrate_mouse();
     DialogSpec dialog_confirm_clear();
     DialogSpec dialog_category_rule();
+    DialogSpec dialog_count_idle();
     DialogSpec dialog_progress_goals();
     DialogSpec dialog_guard_appeal();
     RowButton cancel_button(const char* id);
@@ -673,6 +696,9 @@ private:
     bool caret_on_edge_line(bool top); // the first or last line of the focused field
     float rule_field_trail(TextFieldId id) const; // room for the recent-apps chevron
     std::wstring reset_time_label() const;
+    // Nobody at the keyboard, but what is in front counts without input, or a limited site plays in the browser:
+    // watching is using it.
+    LiveWindowSnapshot while_watching(LiveWindowSnapshot away, int64_t now_s);
     std::vector<CategoryRule> rules_in_force() const; // without the limits Park & Close lifts
     // A box to tick with its label, and a note under it. Returns the bottom.
     float form_check(float l, float y, float r, std::wstring_view label, std::wstring_view note, bool on, const char* id, std::function<void()> on_click);
@@ -708,6 +734,7 @@ private:
     void fill_rrect(D2D1_RECT_F r, float rad, D2D1_COLOR_F col);
     void draw_card(D2D1_RECT_F r);
     void draw_panel(D2D1_RECT_F r);
+    void clear_map(float l, float mid, float w);
     void draw_field_box(D2D1_RECT_F r, bool focus = false);
     void draw_line(float l, float r, float y);
     void draw_dot(float l, float mid, D2D1_COLOR_F col);
@@ -853,6 +880,9 @@ private:
     Microsoft::WRL::ComPtr<ID2D1StrokeStyle> dash_stroke_; // dashed outline of a block being added
     float backdrop_w_ = 0.0f;
     float backdrop_h_ = 0.0f;
+    Microsoft::WRL::ComPtr<ID2D1PathGeometry> map_lines_, map_strong_; // the map, for windows up to map_w_ by map_h_
+    float map_w_ = 0.0f, map_h_ = 0.0f;
+    terrain::Calm map_calm_{};
     bool backdrop_off_duty_ = false;
     bool backdrop_plan_ = false; // no sidebar behind Plan Today
 
@@ -899,6 +929,9 @@ private:
     std::vector<Shelf> shelf_lists_;  // the user's lists, in order
     std::vector<ShelfItem> shelves_;  // the items on all of them
     std::vector<CategoryRule> category_rules_;
+    std::vector<categories::RuleChange> rule_changes_;
+    categories::CountIdle count_idle_;
+    std::wstring count_idle_names_ = L"None";
     std::vector<EmergencyExitRecord> exits_;
     std::unordered_map<std::string, int64_t> service_used_sec_;
     ActivitySummary activity_summary_{};
@@ -1181,6 +1214,7 @@ private:
     std::wstring in_hero_step_;
     std::string steps_open_; // the task whose steps show below its row on Today
     bool field_bare_ = false; // draw_text_input without a frame of its own
+    bool field_on_map_ = false; // draw_text_input straight on the page: a card's colour, as it has no card to be darker than
     std::wstring in_shelf_launch_;
     std::wstring in_shelf_progress_;
     std::string editing_id_; // Empty = creating new item; non-empty = editing existing ID
@@ -1239,6 +1273,8 @@ private:
     std::vector<WindowTime> rule_apps_;     // its apps, longest first
     std::string rules_key_;
     MatchPreview rules_preview_{};
+    mutable std::string clash_key_;
+    mutable RulesProblem clash_problem_{};
     RulesProblem rules_problem_{};
     AppSuggest suggest_{};
     bool reveal_focus_ = false;             // scroll the focused field into view on the next frame

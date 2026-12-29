@@ -253,6 +253,7 @@ struct DaysOff {
     int work_days_to_next = kWorkDaysEach;
     bool today = false;        // today is one of them
     bool worked_today = false; // a Work block was logged today
+    int64_t work_sec_today = 0; // in logged Work blocks
 };
 
 struct AppSettings {
@@ -278,6 +279,11 @@ struct AppSettings {
     bool reopen_when_closed = true;   // quitting only lasts a while, and a killed app comes back (Windows)
     std::string quit_day;             // logical day bucket quit_hours counts
     int quit_hours = 0;               // times it was quit for an hour that day
+    int64_t day_off_at = 0;           // when the latest day off was taken
+    // Turning these off waits while there are limits (categories::looser_from). 0: nothing waits
+    int64_t tracking_off_at = 0;
+    int64_t guard_off_at = 0;
+    int64_t reopen_off_at = 0;
     int deep_work_cap_minutes = 240;
     // Non-punitive rolling consistency goals (replaces fragile consecutive streaks)
     int consistency_window_days = 20; // 14 | 20 | 30 rolling days
@@ -318,6 +324,7 @@ struct CategoryRule {
     int daily_limit_sec = -1;   // time a day before it is blocked; 0 blocks always, below 0 is no limit
     int checkin_every_sec = 0;  // with a limit: pause for a check-in every N seconds of use; 0 = off
     bool allow_off_duty = false; // with a limit: none from Park & Close (or a day off) until the daily reset
+    int64_t limit_since_s = 0;   // when it got its limit, for undoing a new one; 0 for one from before
 
     bool has_limit() const noexcept { return daily_limit_sec >= 0; }
 };

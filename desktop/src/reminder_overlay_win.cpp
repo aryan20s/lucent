@@ -316,7 +316,7 @@ void ReminderOverlayWindow::draw_btn(D2D1_RECT_F r, const std::wstring& label, b
         brush_->SetColor(kFocusRing);
         dc_rt_->DrawRoundedRectangle(inset_rrect(r, kCtlRadius, 1.5f), brush_.Get(), 1.5f);
     }
-    brush_->SetColor(primary ? kKnob : kTextPrimary);
+    brush_->SetColor(primary ? kOnPrimary : kTextPrimary);
     dc_rt_->DrawTextW(label.c_str(), static_cast<UINT32>(label.size()), fmt_small_center_.Get(), r, brush_.Get());
     buttons_.add(r, std::move(on_click));
 }
@@ -347,9 +347,9 @@ void ReminderOverlayWindow::draw_panel(ID2D1RenderTarget* rt) {
     const float l = pr.left + kPad, r = pr.right - kPad;
     float y = pr.top + kPad;
     const D2D1_RECT_F badge = D2D1::RectF(l, y, l + overlay_text_w(dwrite_, fmt_small_center_.Get(), card_.badge) + 20.0f, y + kPillH);
-    brush_->SetColor(D2D1_COLOR_F{kAccentCyan.r, kAccentCyan.g, kAccentCyan.b, 0.17f});
+    brush_->SetColor(D2D1_COLOR_F{kAccent.r, kAccent.g, kAccent.b, 0.17f});
     rt->FillRoundedRectangle(D2D1::RoundedRect(badge, kCtlRadius, kCtlRadius), brush_.Get());
-    brush_->SetColor(kAccentCyan);
+    brush_->SetColor(kAccent);
     rt->DrawTextW(card_.badge.c_str(), static_cast<UINT32>(card_.badge.size()), fmt_small_center_.Get(), badge, brush_.Get());
     overlay_cap(rt, brush_.Get(), card_.meta, badge.right + kGapTight, y + (kPillH - kCap13) * 0.5f, r, fmt_small_.Get(), kTextSecondary);
     y += kPillH + kGapPart;

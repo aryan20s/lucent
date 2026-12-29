@@ -274,8 +274,9 @@ void AppWindow::plan_commit(bool start) {
 
 void AppWindow::take_day_off() {
     // What is scheduled still reminds. Work left over waits for the next plan as always.
-    if (days_off_.left <= 0) return;
+    if (days_off_.left <= 0 && !days_off_.today) return;
     const int64_t now_s = now_epoch();
+    if (!days_off_.today) settings_.day_off_at = now_s;
     sched_.stop_active(now_s, /*log_partial=*/true);
     db_.set_day_off(sched_.day_bucket(now_s), true);
     settings_.off_duty = true;
@@ -286,8 +287,29 @@ void AppWindow::take_day_off() {
 
 bool AppWindow::parking_costs_a_day() const noexcept {
     const ActiveSession& s = sched_.session();
-    const bool working = s.active && s.bucket == LifeBucket::Work && s.source_kind != "habit" && s.elapsed_seconds >= 180;
-    return !days_off_.worked_today && !working && !settings_.off_duty;
+    const int64_t running = s.active && s.bucket == LifeBucket::Work && s.source_kind != "habit" ? s.elapsed_seconds : 0;
+    return days_off_.work_sec_today + running < kParkWorkSec && !days_off_.today && !settings_.off_duty;
+}
+
+int AppWindow::hour_quits_per_day() const {
+    const std::string today = sched_.day_bucket(now_epoch());
+    for (const CategoryRule& r : rules_in_force()) {
+        const auto used = service_used_sec_.find(r.id);
+        if (r.daily_limit_sec <= 0 || used == service_used_sec_.end()) continue; // always blocked is never "reached"
+        if (used->second + guard_engine_.open_span_extra_seconds(r.id, today) >= r.daily_limit_sec) return kHourQuitsAtLimit;
+    }
+    return kHourQuitsPerDay;
+}
+
+// A day off goes back only shortly after it was taken: later it has been used.
+void AppWindow::resume_focus() {
+    const int64_t since = now_epoch() - settings_.day_off_at;
+    const bool taken = on_day_off(), back = taken && since >= 0 && since <= kDayOffBackSec;
+    if (back) db_.set_day_off(sched_.day_bucket(now_epoch()), false);
+    settings_.off_duty = false;
+    persist_settings();
+    reload_cache();
+    if (taken) show_toast(back ? L"The day off was given back" : L"Today still counts as a day off");
 }
 
 std::wstring AppWindow::next_day_off_text() const {
@@ -303,7 +325,10 @@ void AppWindow::draw_plan(float w, float h) {
     const int64_t today = logical_today(now_epoch());
 
     draw_cap(L"Plan Today", l, y + 6.0f, r, fmt_page_.Get(), kTextPrimary);
-    draw_cap(to_wide(short_date(today, today)), l, y + 6.0f + kCap28 - kCap13, r, fmt_small_right_.Get(), kTextSecondary);
+    const std::wstring date = to_wide(short_date(today, today));
+    const float date_w = measure_text_w(date, fmt_small_.Get()), date_y = y + 6.0f + kCap28 - kCap13;
+    clear_map(r - date_w, date_y + kCap13 * 0.5f, date_w);
+    draw_cap(date, l, date_y, r, fmt_small_right_.Get(), kTextSecondary);
     const float sub = draw_cap(L"Choose up to three things. Each becomes a block with a time.", l, y + 6.0f + kCap28 + 18.0f, r, fmt_small_.Get(), kTextSecondary);
 
     // The lists scroll between the title and the buttons
@@ -328,7 +353,7 @@ void AppWindow::draw_plan(float w, float h) {
     std::vector<RowButton> left, right{{picked || !ready ? L"Start First Block" : L"Start Next Block", "pl_start", kBtnPrimary, [this]() { plan_commit(true); }, ready},
                                        {L"Save Plan", "pl_save", kBtn, [this]() { plan_commit(false); }, ready}};
     if (plan_cover_) {
-        left.push_back({L"Day Off", "pl_off", kBtn, [this]() { take_day_off(); }, days_off_.left > 0});
+        left.push_back({L"Day Off", "pl_off", kBtn, [this]() { take_day_off(); }, days_off_.today || days_off_.left > 0});
         if (plan_later_ < kMaxLater) {
             left.push_back({L"In 30 Minutes", "pl_later", kBtn, [this]() {
                 ++plan_later_;
@@ -341,6 +366,7 @@ void AppWindow::draw_plan(float w, float h) {
         for (const auto& b : left) x += button_w(b.label) + kGapTight;
         for (const auto& b : right) rx -= button_w(b.label) + kGapTight;
         const std::wstring off = days_off_.left > 0 ? std::to_wstring(days_off_.left) + (days_off_.left == 1 ? L" day off left" : L" days off left") : next_day_off_text();
+        clear_map(x, fy + kButtonH * 0.5f, std::min(rx - kGapItem - x, measure_text_w(off, fmt_small_.Get())));
         draw_mid(off, x, fy + kButtonH * 0.5f, rx - kGapItem, fmt_small_.Get(), kTextSecondary);
     } else {
         right.push_back({L"Cancel", "pl_cancel", kBtn, [this]() { close_plan(); }});
@@ -380,9 +406,9 @@ float AppWindow::draw_plan_rows(float left_edge, float y, float right_edge) {
         if (hit.right > hit.left) buttons_.push_back(HitButton{hit, hk, [this, id = it.id]() { plan_toggle(id); }, true}); // its controls lie on top
 
         // The marker holds the order things were chosen in
-        brush_->SetColor(on ? kAccentCyan : rgba(255, 255, 255, 0.26f));
+        brush_->SetColor(on ? kAccent : kCheckOff);
         dc_->FillEllipse(D2D1::Ellipse(D2D1::Point2F(l + 11.0f, mid), 11.0f, 11.0f), brush_.Get());
-        if (on) draw_mid(std::to_wstring(nth + 1), l, mid, l + 22.0f, fmt_fine_bold_mid_.Get(), kBgBottom);
+        if (on) draw_mid(std::to_wstring(nth + 1), l, mid, l + 22.0f, fmt_fine_bold_mid_.Get(), kOnPrimary);
 
         draw_remove(r, mid, "px_" + it.id, [this, it]() { drop_item(it); });
         float right = r - kGapCard;
@@ -469,8 +495,8 @@ float AppWindow::draw_plan_rows(float left_edge, float y, float right_edge) {
 // Something to do: its name, then when it is due or why it waits, and its first step.
 void AppWindow::draw_item_lines(float l, float mid, float r, const PlanItem& it, std::wstring_view no_step) {
     const std::wstring note = it.note == "To do" ? std::wstring() : to_wide(it.note), step = it.step.empty() ? std::wstring(no_step) : to_wide(it.step);
-    if (!it.due_day.empty()) draw_two_lines(l, mid, r, to_wide(it.title), note, kAccentAmber, step);
-    else draw_two_lines(l, mid, r, to_wide(it.title), {}, kAccentAmber, note.empty() ? step : note + L" · " + step);
+    if (!it.due_day.empty()) draw_two_lines(l, mid, r, to_wide(it.title), note, kDue, step);
+    else draw_two_lines(l, mid, r, to_wide(it.title), {}, kDue, note.empty() ? step : note + L" · " + step);
 }
 
 // True when the plan used the key; letters go on to the focused field.
@@ -530,7 +556,7 @@ void AppWindow::draw_capture(float l, float y, float r) {
     draw_text_input(D2D1::RectF(l, y, r - kAddW - kGapTight, y + kButtonH), TextFieldId::CaptureStep, in_capture_step_, L"First 5-minute step, like “Open the document”");
     const int64_t today = logical_today(now_epoch());
     if (const QuickEntry e = parse_quick_entry(typed(in_capture_), today); !e.due_day.empty()) {
-        draw_cap(to_wide(due_label(e.due_day, today)), l, y + kButtonH + kGapItem, r, fmt_small_.Get(), kAccentAmber);
+        draw_cap(to_wide(due_label(e.due_day, today)), l, y + kButtonH + kGapItem, r, fmt_small_.Get(), kDue);
     }
 }
 
@@ -593,23 +619,32 @@ void AppWindow::refresh_todo() {
     todo_next_ = planner_.next(now_s);
 }
 
-float AppWindow::draw_todo_card(D2D1_RECT_F at) {
-    const float pad = card_pad(at.right - at.left), l = at.left + pad, r = at.right - pad;
-    constexpr float kTrim = (kRowTwoH - kRowTwoBtnH) * 0.5f, kEditW = 52.0f;
+namespace {
+constexpr float kTodoTrim = (kRowTwoH - kRowTwoBtnH) * 0.5f, kTodoEditW = 52.0f;
+} // namespace
+
+float AppWindow::todo_card_h(float w) {
+    const float pad = card_pad(w), in = w - pad * 2.0f;
+    const size_t shown = std::min(todo_items_.size(), kTodoRows);
+    float body_h = shown > 0 ? static_cast<float>(shown) * kRowTwoH - kTodoTrim * 2.0f + kGapCard : 0.0f;
+    for (size_t i = 0; i < shown; ++i) {
+        const PlanItem& it = todo_items_[i];
+        if (steps_open_ == it.id && !it.step.empty()) body_h += step_lines_height(checklist::steps_of(it.step, it.more), in - kTodoEditW - kGapTight) + kGapTight;
+    }
+    if (todo_items_.size() > shown) body_h += kGapPart + kCap13;
+    return pad * 2.0f + kCap18 + kGapPart + body_h + capture_h();
+}
+
+void AppWindow::draw_todo_card(D2D1_RECT_F c) {
+    const float pad = card_pad(c.right - c.left), l = c.left + pad, r = c.right - pad;
+    constexpr float kTrim = kTodoTrim, kEditW = kTodoEditW;
     const size_t shown = std::min(todo_items_.size(), kTodoRows);
     const bool more = todo_items_.size() > shown, narrow = r - l < 480.0f;
     const float steps_r = r - kEditW - kGapTight;
-    float body_h = shown > 0 ? static_cast<float>(shown) * kRowTwoH - kTrim * 2.0f + kGapCard : 0.0f;
-    for (size_t i = 0; i < shown; ++i) {
-        const PlanItem& it = todo_items_[i];
-        if (steps_open_ == it.id && !it.step.empty()) body_h += step_lines_height(checklist::steps_of(it.step, it.more), steps_r - l) + kGapTight;
-    }
-    if (more) body_h += kGapPart + kCap13;
-    const D2D1_RECT_F c = D2D1::RectF(at.left, at.top, at.right, at.top + pad * 2.0f + kCap18 + kGapPart + body_h + capture_h());
     draw_card(c);
     float y = draw_cap(L"To Do", l, c.top + pad, r, fmt_h2_.Get(), kTextPrimary) + kGapPart - kTrim;
-    const float field_y = c.bottom - pad - capture_h();
-    if (focused_field_ == TextFieldId::Capture || focused_field_ == TextFieldId::CaptureStep) scroll_into_view(field_y - kGapPart, c.bottom + kGapItem);
+    const float field_y = list_end(c, todo_card_h(c.right - c.left)) - pad - capture_h();
+    if (focused_field_ == TextFieldId::Capture || focused_field_ == TextFieldId::CaptureStep) scroll_into_view(field_y - kGapPart, field_y + capture_h() + pad + kGapItem);
     bool line = false;
     for (size_t i = 0; i < shown; ++i) {
         const PlanItem it = todo_items_[i];
@@ -640,7 +675,6 @@ float AppWindow::draw_todo_card(D2D1_RECT_F at) {
     }
     if (more) draw_cap(std::to_wstring(todo_items_.size() - shown) + L" more in Plan Today", l, y - kTrim + kGapPart, r, fmt_small_.Get(), kTextSecondary);
     draw_capture(l, field_y, r);
-    return c.bottom;
 }
 
 void AppWindow::start_item(const PlanItem& item, bool tiny) {

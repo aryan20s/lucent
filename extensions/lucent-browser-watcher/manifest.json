@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "Lucent Browser Watcher & Guard",
-  "version": "0.6.0",
+  "version": "0.7.0",
   "description": "Reports active tab activity to Lucent on 127.0.0.1:56100, blurs, mutes and pauses the tab when a site is blocked, and shows usage check-ins in the tab.",
   "permissions": ["tabs", "alarms", "scripting"],
   "host_permissions": ["http://127.0.0.1:56100/*", "*://*/*"],

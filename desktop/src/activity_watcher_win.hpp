@@ -27,6 +27,7 @@ struct LiveWindowSnapshot {
     std::string domain;
     std::string url;
     bool is_afk = false;
+    int tab_audible = -1;         // whether the tab at `url` plays sound; -1 when its extension does not say
     bool ext_browser = false;     // a browser whose extension reports to Lucent, whatever tab it shows
 };
 
@@ -105,7 +106,7 @@ public:
     LiveWindowSnapshot capture_snapshot(int64_t now_epoch_s, int afk_threshold_sec, HWND window = nullptr) const;
 
     // For unit/QA injection or direct browser heartbeat update
-    void ingest_browser_heartbeat(const std::string& url, const std::string& title, int64_t now_epoch_s);
+    void ingest_browser_heartbeat(const std::string& url, const std::string& title, int64_t now_epoch_s, int audible = -1);
 
 private:
     static void CALLBACK win_event_proc(HWINEVENTHOOK hook, DWORD event, HWND hwnd,
@@ -150,6 +151,7 @@ private:
     std::string browser_domain_;
     std::string browser_title_;
     int64_t browser_seen_epoch_s_ = 0;
+    int browser_audible_ = -1; // see LiveWindowSnapshot::tab_audible
     std::vector<ProcessKey> ext_browsers_;
     std::vector<ProcessKey> private_browsers_; // those whose private tabs are reported too
 

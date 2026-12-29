@@ -120,6 +120,10 @@ bool lists_app(const MatchRules& r, const std::string& app);
 
 // The regex for a site and its subdomains: "x.com" matches https://x.com/ and https://mobile.x.com/.
 std::string site_pattern(const std::string& domain);
+// Whether `now` matches all that `before` did, as far as the patterns tell: nothing taken out, no new exception.
+bool covers(const MatchRules& now, const MatchRules& before);
+// Apps, pages and titles the rules name, each one they match.
+std::vector<GuardTarget> samples(const MatchRules& r);
 
 // One regex for several sites, each with its subdomains or a page path ("youtube.com/shorts"); empty for none.
 std::string sites_pattern(const std::vector<std::string>& sites);
