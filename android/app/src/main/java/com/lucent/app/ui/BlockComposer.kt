@@ -17,6 +17,7 @@ import com.lucent.app.PadAudioPlayer
 import com.lucent.app.PadTuning
 import com.lucent.app.R
 import com.lucent.app.RepeatRule
+import com.lucent.app.ShelfItem
 import com.lucent.app.TaskItem
 import org.json.JSONObject
 
@@ -25,10 +26,10 @@ class BlockComposer private constructor(
     private val host: MainActivity,
     private val task: TaskItem?,
     presetDay: String?,
-    presetStart: Int?
+    presetStart: Int?,
+    from: ShelfItem? = null
 ) {
     companion object {
-        private val DURATIONS = intArrayOf(15, 25, 45, 60)
         private val STRICT_SUMMARY = listOf(
             "Topmost reminder, warm pad chime, and 1-click open. No blocking.",
             "Topmost reminder and contextual app & site guard during the block.",
@@ -44,6 +45,12 @@ class BlockComposer private constructor(
 
         fun open(host: MainActivity, task: TaskItem?, day: String? = null, start: Int? = null) =
             BlockComposer(host, task, day, start).show()
+
+        /** New Block filled in from a shelf item, which stays on its shelf: now, at the next 5 minutes. */
+        fun fromShelf(host: MainActivity, item: ShelfItem) {
+            val at = (Days.nowMinute() + 4) / 5 * 5
+            BlockComposer(host, null, if (at >= 1440) Days.add(Days.today(), 1) else null, at % 1440, item).show()
+        }
     }
 
     private val ctx = host
@@ -52,7 +59,6 @@ class BlockComposer private constructor(
 
     // State
     private var startMin: Int
-    private var durIndex: Int // 0..3 preset, 4 custom
     private var firstDay: String
     private var dateChanged = false
     private var repKind: Int
@@ -68,10 +74,11 @@ class BlockComposer private constructor(
 
     // Views
     private val titleF: LabeledField
-    private val customDurF: LabeledField
+    private val descF: LabeledField
+    private val duration: DurationPicker
     private val everyF: LabeledField
     private val countF: LabeledField
-    private val tinyF: LabeledField
+    private val stepsF: StepsEditor
     private val launchF: LabeledField
     private val allowed: RulesEditor
     private val customBox = Ui.vbox(ctx)
@@ -97,7 +104,6 @@ class BlockComposer private constructor(
         val today = Days.today()
         if (task != null) {
             startMin = Ui.parseHhmm(task.startTime).coerceAtLeast(0)
-            durIndex = DURATIONS.indexOf(task.dur).let { if (it < 0) 4 else it }
             firstDay = task.firstDay.ifEmpty { today }
             val r = task.rule
             val everyDay = r.interval == 1 && (r.freq == 1 || (r.freq == 2 && (r.weekdays and 0x7F) == 0x7F))
@@ -118,7 +124,6 @@ class BlockComposer private constructor(
         } else {
             val nowM = Days.nowMinute()
             startMin = presetStart ?: (((nowM / 30) + 1) * 30).coerceAtMost(23 * 60 + 30)
-            durIndex = 1
             // A day gone by is only kept when a time on it was picked; a new block there never rings
             firstDay = presetDay?.takeIf { it >= today || presetStart != null } ?: today
             repKind = 0
@@ -127,13 +132,15 @@ class BlockComposer private constructor(
             monthly = 0
             endKind = 0
             until = Days.add(firstDay, 28)
-            bucket = 0
-            strict = 2
+            bucket = from?.bucket?.coerceIn(0, 2) ?: 0
+            strict = if (bucket == 0) 2 else 1
             pad = LucentCore.tuning.copy(seed = LucentCore.randomSeed())
         }
 
-        titleF = LabeledField(ctx, "Title", "Study Physics, Ch. 4", task?.title ?: "")
+        titleF = LabeledField(ctx, "Title", "Study Physics, Ch. 4", task?.title ?: from?.title ?: "")
         dlg.add(titleF.view)
+        descF = LabeledField(ctx, "Description (optional)", "What it involves. Gemini reads it to judge apps and sites.", task?.description ?: "", multiline = true)
+        dlg.add(descF.view)
 
         // Repeat
         dlg.add(label("Repeat"))
@@ -198,10 +205,8 @@ class BlockComposer private constructor(
         }
         startRow.addView(startBtn, Ui.lp(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
         dlg.add(startRow.apply { layoutParams = Ui.lp().apply { bottomMargin = ctx.px(10) } })
-        dlg.add(label("Duration"))
-        dlg.add(Segmented(ctx, listOf("15", "25", "45", "60", "Custom"), durIndex) { durIndex = it; update() }.withGap())
-        customDurF = LabeledField(ctx, "Minutes", "90", task?.dur?.toString() ?: "90", InputType.TYPE_CLASS_NUMBER)
-        dlg.add(customDurF.view)
+        duration = DurationPicker(ctx, task?.dur ?: from?.estMinutes ?: 25) { update() }
+        dlg.add(duration.view)
         endsText = Ui.text(ctx, "", TextType.Small, R.color.text_muted)
         dlg.add(endsText)
         overlapText = Ui.text(ctx, "", TextType.Small, R.color.accent_amber).apply { setPadding(0, ctx.px(4), 0, 0) }
@@ -231,11 +236,11 @@ class BlockComposer private constructor(
         featureBox.visibility = View.GONE
         dlg.add(featureBox.apply { layoutParams = Ui.lp().apply { bottomMargin = ctx.px(10) } })
 
-        tinyF = LabeledField(ctx, "First 5-minute step", "Open the chapter and read one page", task?.tiny?.takeIf { it != "Start for 5 minutes" } ?: "")
-        dlg.add(Ui.gapTop(tinyF.view, ctx, 6))
+        stepsF = StepsEditor(ctx, task?.steps ?: from?.steps ?: emptyList())
+        dlg.add(Ui.gapTop(stepsF.view, ctx, 6))
 
         // More options: what it opens, what it allows, how it sounds
-        launchF = LabeledField(ctx, "Opens", "https://… or an app package", task?.launch ?: "",
+        launchF = LabeledField(ctx, "Opens", "https://… or an app package", task?.launch ?: from?.launchTarget ?: "",
             InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI)
         allowed = RulesEditor(host, task?.allowed ?: MatchRules(), RulesEditor.Mode.Whitelist)
         moreBox.addView(launchF.view)
@@ -250,7 +255,7 @@ class BlockComposer private constructor(
         soundRow.addView(Ui.button(ctx, "♪ Preview") { PadAudioPlayer.play(pad) })
         soundRow.addView(Ui.gapStart(Ui.button(ctx, "Tune…") { Dialogs.tune(host, pad, "Reminder Sound") { update() } }, ctx, Dims.BTN_GAP))
         moreBox.addView(soundRow)
-        val moreOpen = task != null && (task.launch.isNotEmpty() || !task.allowed.isEmpty || task.pad.tuned)
+        val moreOpen = launchF.value.isNotEmpty() || (task != null && (!task.allowed.isEmpty || task.pad.tuned))
         moreBox.visibility = if (moreOpen) View.VISIBLE else View.GONE
         val moreBtn = Ui.button(ctx, if (moreOpen) "Fewer Options" else "More Options…", Btn.Flat) {}
         moreBtn.setOnClickListener {
@@ -268,7 +273,6 @@ class BlockComposer private constructor(
         }
         everyF.edit.addTextChangedListener(watcher)
         countF.edit.addTextChangedListener(watcher)
-        customDurF.edit.addTextChangedListener(watcher)
 
         // Footer
         if (task != null) {
@@ -344,9 +348,6 @@ class BlockComposer private constructor(
         return r
     }
 
-    private fun duration(): Int =
-        if (durIndex < 4) DURATIONS[durIndex] else (customDurF.value.toIntOrNull()?.takeIf { it in 5..480 } ?: -1)
-
     private fun update() {
         val repeating = repKind != 0
         customBox.visibility = if (repKind == 3) View.VISIBLE else View.GONE
@@ -355,7 +356,6 @@ class BlockComposer private constructor(
         endsBox.visibility = if (repeating) View.VISIBLE else View.GONE
         untilBtn.visibility = if (repeating && endKind == 1) View.VISIBLE else View.GONE
         (countF.view.parent as View).visibility = if (repeating && endKind == 2) View.VISIBLE else View.GONE
-        customDurF.view.visibility = if (durIndex == 4) View.VISIBLE else View.GONE
         dateLabel.text = if (repeating) "First day" else "Date"
         startBtn.text = Ui.hhmm(startMin)
 
@@ -366,7 +366,7 @@ class BlockComposer private constructor(
             chip.setTextColor(ctx.col(if (on) R.color.text_primary else R.color.text_secondary))
         }
 
-        val dur = duration()
+        val dur = duration.minutes
         val hints = JSONObject(LucentCore.nComposerHints(JSONObject()
             .put("rule", rule().toJson()).put("first_day", firstDay).put("start", startMin)
             .put("dur", dur).put("editing_id", task?.id ?: "").toString()))
@@ -421,26 +421,19 @@ class BlockComposer private constructor(
 
     private fun save() {
         titleF.error(null)
-        customDurF.error(null)
-        tinyF.error(null)
+        stepsF.error(null)
         if (titleF.value.isEmpty()) {
             titleF.error("Enter a title for this block.")
             titleF.edit.requestFocus()
             return
         }
-        val dur = duration()
-        if (dur < 0) {
-            customDurF.error("Set a duration from 5 to 480 min.")
-            customDurF.edit.requestFocus()
-            return
-        }
+        if (!duration.check()) return
         if (repKind != 0 && ruleError) {
             hintText.visibility = View.VISIBLE
             return
         }
-        if (tinyF.value.isEmpty()) {
-            tinyF.error("Write the first 5-minute step.")
-            tinyF.edit.requestFocus()
+        if (stepsF.steps().isEmpty()) {
+            stepsF.error("Write the first 5-minute step.")
             return
         }
         if (strict != 1) {
@@ -456,13 +449,14 @@ class BlockComposer private constructor(
         val o = JSONObject()
             .put("id", task?.id ?: "")
             .put("title", titleF.value)
+            .put("description", descF.value)
             .put("start_time", Ui.hhmm(startMin))
-            .put("dur", dur)
+            .put("dur", duration.minutes)
             .put("repeat", r.toJson())
             .put("start_date", date)
             .put("bucket", bucket)
             .put("strict", strict)
-            .put("tiny", tinyF.value)
+            .put("steps", stepsF.steps().joinToString("\n"))
             .put("launch", launchF.value)
             .put("allowed", allowed.rules().toJson())
             .put("pad", pad.toJson())

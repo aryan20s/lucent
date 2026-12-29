@@ -12,6 +12,7 @@ import com.lucent.app.MainActivity
 import com.lucent.app.PadAudioPlayer
 import com.lucent.app.ReminderData
 import com.lucent.app.service.LucentGuardService
+import com.lucent.app.ui.LucentDialog
 import org.json.JSONObject
 
 /**
@@ -51,7 +52,8 @@ object Prompts {
         if (!LucentCore.dbInitialized) return
         val now = System.currentTimeMillis()
         val showing = card
-        val busy = hold || planVisible || Reminders.asking()
+        // A dialog of Lucent is answered first
+        val busy = hold || planVisible || Reminders.asking() || (MainActivity.inFront && LucentDialog.open > 0)
         val r = JSONObject(LucentCore.nOffer(JSONObject().put("present", present).put("away", away).put("place", place)
             .put("asking", busy).put("showing", showing?.optString("kind") ?: "").toString()))
         if (r.optBoolean("drop")) clear(ctx)
@@ -129,8 +131,8 @@ object Prompts {
         when (r.optString("open")) {
             "plan" -> ctx.startActivity(Intent(ctx, PlanActivity::class.java).putExtra(PlanActivity.EXTRA_PICK, r.optString("pick"))
                 .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP))
-            "stop" -> main(ctx) { putExtra("action", "stop") }
             "exit" -> main(ctx) { putExtra("action", "exit") }
+            "block" -> main(ctx) { putExtra("action", "block").putExtra("shelf_item", r.optString("pick")) }
             else -> opened(ctx, r.optString("launch"))
         }
         Reminders.dispatch(ctx, ReminderData.list(r.optJSONArray("reminders")?.toString()))

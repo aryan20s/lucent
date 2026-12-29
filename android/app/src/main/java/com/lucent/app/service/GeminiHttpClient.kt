@@ -4,7 +4,7 @@ import java.net.HttpURLConnection
 import java.net.URL
 
 /**
- * Zero-dependency HTTPS client (no Retrofit/OkHttp overhead) for Gemini Decisions API & Gemini 4 Hydrogen.
+ * Zero-dependency HTTPS client (no Retrofit/OkHttp overhead) for Gemini Decisions API & Gemini Helium.
  */
 object GeminiHttpClient {
     fun postJson(endpointUrl: String, apiKey: String, jsonBody: String): String? {
@@ -12,7 +12,7 @@ object GeminiHttpClient {
         val conn = (URL(endpointUrl).openConnection() as HttpURLConnection).apply {
             requestMethod = "POST"
             connectTimeout = 4000
-            readTimeout = 10000
+            readTimeout = if (":generateContent" in endpointUrl) 60000 else 10000 // an appeal thinks and may search first
             doOutput = true
             setRequestProperty("Content-Type", "application/json")
             setRequestProperty("x-goog-api-key", apiKey.trim())

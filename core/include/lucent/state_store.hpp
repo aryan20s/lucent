@@ -41,7 +41,7 @@ public:
 
     // Verification & Appeals
     VerificationResult run_base_verification(const std::string& note);
-    VerificationResult run_hydrogen_appeal(const std::string& rebuttal);
+    VerificationResult run_helium_appeal(const std::string& rebuttal);
 
     // Guilt-Free Break Bank (non-punitive — zero point penalties or fragile streaks)
     int unlock_minutes() const noexcept { return unlock_minutes_; }

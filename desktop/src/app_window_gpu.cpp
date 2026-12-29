@@ -52,6 +52,8 @@ bool AppWindow::create_d2d_resources() {
         return true;
     };
     if (!make_wrap(fmt_wrap_small_, DWRITE_FONT_WEIGHT_NORMAL, 12.0f)) return false;
+    if (!make_wrap(fmt_wrap_body_, DWRITE_FONT_WEIGHT_NORMAL, 13.5f)) return false;
+    if (!make_wrap(fmt_wrap_body_bold_, DWRITE_FONT_WEIGHT_SEMI_BOLD, 13.5f)) return false;
     if (!make_wrap(fmt_wrap_h2_, DWRITE_FONT_WEIGHT_SEMI_BOLD, 14.5f)) return false;
     return true;
 }

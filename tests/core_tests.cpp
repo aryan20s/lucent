@@ -288,10 +288,15 @@ int main() {
     CHECK(fun_sugg.has_value());
     CHECK(fun_sugg->bucket != LifeBucket::Work);
 
-    // 7. Gemini Decision 2 request builders, response parsers, Hydrogen reflection, and local config token parser
+    // 7. Gemini Decision 2 request builders, response parsers, Helium reflection, and local config token parser
     {
         const std::string req = GeminiClient::build_guard_decision_request(
-            "Study Physics", "3 problems", "youtube.com", "MIT 8.01 Lecture");
+            "Study Physics", "Chapter 4,\n\"Dynamics\"", "3 problems", "youtube.com", "MIT 8.01 Lecture");
+        CHECK(req.find(R"(Active task: Study Physics\nTask description: Chapter 4,\n\"Dynamics\"\nCurrent step: 3 problems\nApp/URL: youtube.com)") != std::string::npos);
+        const std::string bare = GeminiClient::build_guard_decision_request("Study Physics", "", "", "youtube.com", "");
+        CHECK(bare.find("Task description") == std::string::npos && bare.find("Current step") == std::string::npos);
+        const std::string appeal = GeminiClient::build_helium_appeal_request("Essay", "On the Baltic trade", "Outline", "It is a source", 0.5f);
+        CHECK(appeal.find("Task: Essay. Task description: On the Baltic trade. Current step: Outline. User rebuttal: It is a source") != std::string::npos);
         CHECK(req.find("\"model\":\"gemini-decision-2\"") != std::string::npos);
         CHECK(req.find("\"type\":\"noul\"") != std::string::npos);
         CHECK(req.find("\"instructions\":") != std::string::npos);
@@ -365,12 +370,12 @@ int main() {
         ge_edge.confidence = 0.69f;
         CHECK(GuardEngine::resolve_tier3_entry(ge_edge).verdict == GuardVerdict::Block);
 
-        // Hydrogen text extraction & appeal verdict parsing
+        // Helium text extraction & appeal verdict parsing
         const std::string hydro_resp = R"({"candidates":[{"content":{"parts":[{"text":"VERDICT: PASS\nClearly relevant to physics homework."}]}}]})";
-        CHECK(GeminiClient::parse_hydrogen_text(hydro_resp) == "VERDICT: PASS Clearly relevant to physics homework.");
+        CHECK(GeminiClient::parse_helium_text(hydro_resp) == "VERDICT: PASS Clearly relevant to physics homework.");
         const VerificationResult vr_pass = GeminiClient::parse_verification_response(hydro_resp, true);
         CHECK(vr_pass.passed);
-        CHECK(vr_pass.model == "gemini-4-hydrogen");
+        CHECK(vr_pass.model == "gemini-helium");
 
         const std::string hydro_fail = R"({"candidates":[{"content":{"parts":[{"text":"VERDICT: FAIL Not related to the active block."}]}}]})";
         const VerificationResult vr_fail = GeminiClient::parse_verification_response(hydro_fail, true);
@@ -387,12 +392,12 @@ int main() {
         // Grounded Tier 4 reply: text split over parts, grounding metadata after the content
         const std::string hydro_grounded = R"({"candidates":[{"content":{"parts":[{"text":"VERDICT: "},{"text":"PASS The \"docs\" page covers the API."}],"role":"model"},)"
             R"("groundingMetadata":{"webSearchQueries":["api docs"],"groundingSupports":[{"segment":{"text":"ignored"}}]}}]})";
-        CHECK(GeminiClient::parse_hydrogen_text(hydro_grounded) == "VERDICT: PASS The \"docs\" page covers the API.");
+        CHECK(GeminiClient::parse_helium_text(hydro_grounded) == "VERDICT: PASS The \"docs\" page covers the API.");
         CHECK(GeminiClient::parse_verification_response(hydro_grounded, true).passed);
 
         // Tier 4 requests carry Google Search grounding and medium thinking
-        for (const std::string& h_req : {GeminiClient::build_hydrogen_appeal_request("Essay", "Draft done", "Needed for sources", 0.5f),
-                                         GeminiClient::build_hydrogen_exit_request("Essay", "Call", {})}) {
+        for (const std::string& h_req : {GeminiClient::build_helium_appeal_request("Essay", "", "Draft done", "Needed for sources", 0.5f),
+                                         GeminiClient::build_helium_exit_request("Essay", "Call", {})}) {
             CHECK(h_req.find(R"("tools":[{"google_search":{}}])") != std::string::npos);
             CHECK(h_req.find(R"("thinkingLevel":"medium")") != std::string::npos);
         }
@@ -858,11 +863,11 @@ int main() {
             SqliteStore vdb;
             CHECK(vdb.open(":memory:", /*seed_if_empty=*/false));
             DecisionCache c;
-            c.pin_allow("Essay", "https://v.example/w?v=1 Song", "hydrogen", 0.94f, &vdb);
+            c.pin_allow("Essay", "https://v.example/w?v=1 Song", "helium", 0.94f, &vdb);
             const auto page = [&](const DecisionCache& from, const char* title, const char* url) {
                 return GuardEngine::evaluate({"browser", title, "", url}, s, {}, {}, from, false).source;
             };
-            CHECK(page(c, "Song (paused)", "https://v.example/w?v=1#t=9") == "hydrogen" && page(c, "Song", "https://v.example/w?v=2") == "local-allow");
+            CHECK(page(c, "Song (paused)", "https://v.example/w?v=1#t=9") == "helium" && page(c, "Song", "https://v.example/w?v=2") == "local-allow");
             c.put(GuardEntry{"Essay", "https://u.example/ Hm", GuardVerdict::Block, 0.5f, "decision-2", GuardEngine::kUncertainCategory, false}, &vdb);
             for (int i = 0; i < 30; ++i) c.put(GuardEntry{"Essay", "https://p.example/" + std::to_string(i) + " P", GuardVerdict::Block, 0.9f, "decision-2", "distraction", false}, &vdb);
             CHECK(page(c, "Hm", "https://u.example/") == "decision-2");
@@ -872,7 +877,7 @@ int main() {
             // After a restart with more verdicts than are loaded: the appeal and the newest are there
             DecisionCache next;
             next.load_from_store(vdb, 12);
-            CHECK(next.size() == 12 && page(next, "Song", "https://v.example/w?v=1") == "hydrogen");
+            CHECK(next.size() == 12 && page(next, "Song", "https://v.example/w?v=1") == "helium");
             CHECK(page(next, "P", "https://p.example/29") == "decision-2" && page(next, "P", "https://p.example/0") == "local-allow");
         }
 
@@ -1630,13 +1635,13 @@ int main() {
         page1_pin.target = GuardEngine::build_cache_target(page1);
         page1_pin.verdict = GuardVerdict::Allow;
         page1_pin.confidence = 0.94f;
-        page1_pin.source = "hydrogen";
+        page1_pin.source = "helium";
         page1_pin.pinned = true;
         rcache.put(page1_pin, &rdb);
 
         auto dp1 = judge(page1, rsched.session(), rsvcs, rused, rrules, rcache, false);
         CHECK(dp1.verdict == GuardVerdict::Allow);
-        CHECK(dp1.source == "hydrogen");
+        CHECK(dp1.source == "helium");
         CHECK(!dp1.needs_ai_check);
 
         // New URL/page/title on the same website misses page1's cache and requests Tier 3 -> Tier 4
@@ -1685,7 +1690,7 @@ int main() {
         GuardEntry amb_pin = amb_entry;
         amb_pin.verdict = GuardVerdict::Allow;
         amb_pin.confidence = 0.94f;
-        amb_pin.source = "hydrogen";
+        amb_pin.source = "helium";
         amb_pin.category = "on_task_override";
         amb_pin.pinned = true;
         ucache.put(amb_pin, nullptr);
@@ -1770,7 +1775,7 @@ int main() {
 
         // Tier 3 is asked about the page's topic, not its site
         const std::string topic_req = GeminiClient::build_guard_decision_request(
-            "Study Physics", "", thermo_url, "Thermodynamics - Wikipedia");
+            "Study Physics", "", "", thermo_url, "Thermodynamics - Wikipedia");
         CHECK(topic_req.find("not the site it is on") != std::string::npos);
 
         // If YouTube also has a daily limit, page1 stays allowed (pinned) and page2 still goes to Tier 3
@@ -2416,6 +2421,67 @@ int main() {
         CHECK(s.complete_active(t0 + 100) && !s.session().active); // its time is up
     }
 
+    // A changed description has the task judged again, except what an appeal allowed
+    {
+        SqliteStore sdb;
+        CHECK(sdb.open(":memory:", /*seed_if_empty=*/false));
+        DecisionCache cache;
+        cache.put(GuardEntry{"Essay", "a.example", GuardVerdict::Block, 0.9f, "decision-2", "distraction", false}, &sdb);
+        cache.put(GuardEntry{"Physics", "a.example", GuardVerdict::Block, 0.9f, "decision-2", "distraction", false}, &sdb);
+        cache.pin_allow("Essay", "b.example", "helium", 0.94f, &sdb);
+        cache.forget_context("ESSAY", &sdb);
+        DecisionCache again;
+        again.load_from_store(sdb);
+        for (const DecisionCache* c : {&cache, &again}) {
+            CHECK(!c->lookup("Essay", "a.example") && c->lookup("Essay", "b.example") && c->lookup("Physics", "a.example"));
+            CHECK(c->list_entries().size() == 2);
+        }
+    }
+
+    // A block started by accident is cancelled: nothing is completed or logged, and its reminder still comes
+    {
+        SqliteStore sdb;
+        CHECK(sdb.open(":memory:", /*seed_if_empty=*/false));
+        const int64_t day = local_day_of(static_cast<int64_t>(std::time(nullptr)));
+        const int64_t t0 = local_epoch_at(day, 12 * 60), due = local_epoch_at(day, 15 * 60);
+        TaskBlock a{};
+        a.id = "t_a"; a.title = "Essay"; a.duration_minutes = 50; a.strictness = Strictness::L3_Lockdown;
+        a.start_date = day_key(day); a.start_time = "15:00";
+        CHECK(sdb.upsert_task(a));
+        const auto reminds = [&](SchedulerEngine& e, int64_t at) { return e.tick(1, at).fired_reminders.size(); };
+        {
+            SchedulerEngine s(sdb);
+            CHECK(!s.cancel_active(t0)); // nothing runs
+            CHECK(s.start_task("t_a", false, t0));
+            for (int i = 1; i <= 59; ++i) s.tick(1, t0 + i);
+            s.save_session(t0 + 59, /*force=*/true);
+        }
+        {
+            SchedulerEngine s(sdb); // also after a restart
+            CHECK(s.restore_session(t0 + 60) && session_can_cancel(s.session()));
+            CHECK(s.cancel_active(t0 + 60) && !s.session().active);
+            CHECK(!sdb.get_task("t_a")->active && !sdb.get_task("t_a")->completed && sdb.list_session_logs({}).empty());
+            CHECK(reminds(s, due) == 1);
+            // Started at its time and cancelled: that start has passed and is not told again
+            CHECK(s.start_task("t_a", false, due + 5) && s.cancel_active(due + 10) && reminds(s, due + 11) == 0);
+            // A strict block runs on after its first minute
+            CHECK(s.start_task("t_a", false, due + 20));
+            s.session().elapsed_seconds = 60;
+            CHECK(!s.cancel_active(due + 80) && s.session().active);
+            s.stop_active(due + 80, false);
+            // A Gentle one can go at any time; what it ran still counts
+            CHECK(s.start_ad_hoc("Show", "", "", LifeBucket::Fun, Strictness::L1_Gentle, 25, PadConfig{}, false, due + 100, "shelf"));
+            s.session().elapsed_seconds = 600;
+            CHECK(s.cancel_active(due + 700) && !s.session().active);
+            const auto logs = sdb.list_session_logs({});
+            CHECK(logs.size() == 1 && logs[0].duration_sec == 600 && !logs[0].completed);
+            // At 00:00 it is finished or extended, not cancelled
+            CHECK(s.start_ad_hoc("Show", "", "", LifeBucket::Fun, Strictness::L1_Gentle, 5, PadConfig{}, false, due + 800, "shelf"));
+            s.tick(300, due + 1100);
+            CHECK(s.session().soft_ended && !s.cancel_active(due + 1100));
+        }
+    }
+
     // A restart continues the block with the time it had left
     {
         SqliteStore sdb;
@@ -2423,6 +2489,7 @@ int main() {
         TaskBlock tb{};
         tb.id = "t_run"; tb.title = "Say \"hi\" \\ \xC3\xA9"; tb.duration_minutes = 50;
         tb.strictness = Strictness::L3_Lockdown; tb.bucket = LifeBucket::Hobby;
+        tb.description = "Two \"lines\"\nof it";
         tb.allowed.exe = "Code.exe"; tb.allowed.not_url = "^https://a\\.b/";
         tb.pad.seed = "PAD-1234"; tb.pad.min_hz = 250.0f;
         CHECK(sdb.upsert_task(tb));
@@ -2437,6 +2504,7 @@ int main() {
             const ActiveSession& s = b.session();
             CHECK(s.running && s.remaining_seconds == 2400 && s.elapsed_seconds == 600 && s.total_seconds == 3000);
             CHECK(s.title == tb.title && s.context_cluster == a.session().context_cluster);
+            CHECK(s.description == tb.description && sdb.get_task("t_run")->description == tb.description);
             CHECK(s.strictness == Strictness::L3_Lockdown && s.bucket == LifeBucket::Hobby && s.allowed == tb.allowed);
             CHECK(s.started_epoch_s == t0 && s.pad.seed == "PAD-1234" && s.pad.min_hz == 250.0f);
             // Only the clock moved: nothing to write until it is forced
@@ -2510,6 +2578,31 @@ int main() {
         const auto w = p.waiting(at(mon, 9));
         const std::string t1 = p.schedule(w[0], at(mon, 9, 5), 45, PadConfig{});
         const auto b1 = pdb.get_task(t1);
+        {   // Every new thing gets notes of its own, in the user's tuning
+            PadConfig mine{};
+            mine.timbre = PadTimbre::Glass; mine.min_hz = 300.0f; mine.note_count = 5;
+            std::unordered_set<std::string> todo, shelf;
+            SqliteStore sdb;
+            CHECK(sdb.open(":memory:", /*seed_if_empty=*/false));
+            SchedulerEngine ss(sdb);
+            Planner sp(sdb, ss);
+            for (int i = 0; i < 12; ++i) {
+                PlanItem it{};
+                it.id = sp.add("Thing", "Open", "");
+                it.title = "Thing"; it.step = "Open";
+                const auto t = sdb.get_task(sp.schedule(it, at(mon, 9), 25, mine));
+                CHECK(t && t->pad.timbre == PadTimbre::Glass && t->pad.min_hz == 300.0f && t->pad.note_count == 5);
+                if (t) todo.insert(t->pad.seed);
+                CHECK(ss.start_ad_hoc("Show", "", "", LifeBucket::Fun, Strictness::L1_Gentle, 25, mine, false, at(mon, 9), "shelf") && ss.session().pad.note_count == 5);
+                shelf.insert(ss.session().pad.seed);
+            }
+            CHECK(todo.size() > 8 && shelf.size() > 8);
+            // A habit and a block that exists keep the sound they have
+            mine.seed = "PAD-1234";
+            CHECK(ss.start_ad_hoc("Habit", "", "", LifeBucket::Work, Strictness::L1_Gentle, 5, mine, false, at(mon, 9), "habit") && ss.session().pad.seed == "PAD-1234");
+            const std::string was = b1 ? b1->pad.seed : "";
+            CHECK(p.schedule({t1, true, "x", "Open"}, at(mon, 9, 5), 45, mine) == t1 && pdb.get_task(t1)->pad.seed == was);
+        }
         CHECK(b1 && b1->start_time == "09:05" && b1->start_date == day_key(mon) && b1->end_time == "09:50" && b1->due_day == day_key(mon));
         CHECK(b1->tiny_action == "Open" && b1->strictness == Strictness::L2_Focused && ids(at(mon, 9)) == "late yday old soon any fun ");
         CHECK(p.schedule(w[2], at(mon, 11), 25, PadConfig{}) == "yday" && pdb.get_task("yday")->start_time == "11:00");
@@ -2559,13 +2652,74 @@ int main() {
             CHECK(sch2.collect_missed_reminders(at(mon + 4, 16), 3600).stale.empty());
         }
 
-        // Pausing with a note: a one-off block remembers it, a repeating one keeps its own first step
+        // Pausing with a note: it stays with the running block, never with the task
         CHECK(s.start_task("old", false, at(mon, 9)));
         s.note_next_step("Problem 4");
-        CHECK(s.session().tiny_action == "Problem 4" && pdb.get_task("old")->tiny_action == "Problem 4" && ids(at(mon, 9)).find("old") == std::string::npos);
+        CHECK(s.session().tiny_action == "Problem 4" && pdb.get_task("old")->tiny_action == "Open" && ids(at(mon, 9)).find("old") == std::string::npos);
         CHECK(s.start_task("gym", false, at(mon, 9)));
         s.note_next_step("Bench");
         CHECK(s.session().tiny_action == "Bench" && pdb.get_task("gym")->tiny_action == "Open");
+
+        // The checklist belongs to the running block; nothing of it is kept for the next time
+        {
+            SqliteStore cdb;
+            CHECK(cdb.open(":memory:", /*seed_if_empty=*/false));
+            TaskBlock t{};
+            t.id = "ph"; t.title = "Physics"; t.start_time = "09:00"; t.start_date = day_key(mon); t.strictness = Strictness::L3_Lockdown;
+            t.tiny_action = "Open"; t.steps = "Read\nCopy\n\n  Solve ";
+            CHECK(cdb.upsert_task(t) && cdb.get_task("ph")->steps == t.steps);
+            SchedulerEngine cs(cdb);
+            const auto marks = [&]() { std::string m; for (const auto& i : cs.session().checklist) m += i.done ? 'x' : '-'; return m; };
+            CHECK(cs.start_task("ph", false, at(mon, 9)) && marks() == "----" && cs.session().checklist[3].text == "Solve" && cs.session().tiny_action == "Open");
+            cs.toggle_step(0); cs.toggle_step(1);
+            CHECK(marks() == "xx--" && cs.session().tiny_action == "Copy");
+            cs.toggle_step(1);
+            CHECK(marks() == "x---" && cs.session().tiny_action == "Read");
+            cs.toggle_step(1); cs.toggle_step(99); cs.add_step("  Ask Sam "); cs.add_step("  ");
+            CHECK(marks() == "xx---" && cs.session().checklist[4].text == "Ask Sam" && cs.session().checklist[4].extra);
+            cs.save_session(at(mon, 9, 5), true);                       // a restart keeps the ticks
+            SchedulerEngine again(cdb);
+            CHECK(again.restore_session(at(mon, 9, 6)) && again.session().checklist == cs.session().checklist && again.session().tiny_action == "Copy");
+            TaskBlock e = *cdb.get_task("ph");                          // an edit keeps the ticks of what is still there
+            e.steps = "Copy\nRead\nSolve"; cdb.upsert_task(e); cs.refresh_steps(e);
+            CHECK(marks() == "x-x--" && cs.session().tiny_action == "Copy");
+            cs.note_next_step("Solve");
+            CHECK(cs.session().tiny_action == "Solve" && cdb.get_task("ph")->tiny_action == "Open");
+            cs.stop_active(at(mon, 9, 20));
+            CHECK(cs.start_task("ph", false, at(mon, 10)) && marks() == "----" && cs.session().pickup.empty() && cs.session().tiny_action == "Open"); // from the beginning
+            cs.note_next_step("Solve"); cs.toggle_step(3);
+            CHECK(cs.session().tiny_action == "Open");                  // from the noted step on, then what came before
+            for (size_t i = 0; i < 3; ++i) cs.toggle_step(i);
+            CHECK(marks() == "xxxx" && cs.session().active);            // ticking everything ends nothing
+            cs.stop_active(at(mon, 10, 5));
+            CHECK(cs.start_task("ph", false, at(mon, 11)));
+            cs.note_next_step("Call the office");                       // the user's own words
+            CHECK(cs.session().tiny_action == "Call the office");
+            cs.toggle_step(0);
+            CHECK(cs.session().tiny_action == "Copy");
+            cs.session().soft_ended = true;
+            CHECK(cs.complete_active(at(mon, 12)) && cdb.get_task("ph")->completed); // nothing had to be ticked
+            // From a shelf to a block, with all its steps
+            Planner cp(cdb, cs);
+            ShelfItem si{};
+            si.id = "it"; si.shelf = 0; si.title = "Report"; si.tiny_action = "Open"; si.steps = "Write\nSend";
+            CHECK(cdb.upsert_shelf_item(si));
+            const auto w2 = cp.waiting(at(mon, 13));
+            CHECK(w2.size() == 1 && w2[0].more == "Write\nSend");
+            const auto made = cdb.get_task(cp.schedule(w2[0], at(mon, 13), 25, PadConfig{}));
+            CHECK(made && made->steps == "Write\nSend" && made->tiny_action == "Open");
+            // An item keeps a length of its own; another one for the day goes to the block
+            si.id = "long"; si.title = "Long"; si.est_minutes = 300;
+            CHECK(cdb.upsert_shelf_item(si));
+            const auto w3 = cp.waiting(at(mon, 13));
+            CHECK(w3.size() == 1 && w3[0].minutes == 300);
+            const auto longer = cdb.get_task(cp.schedule(w3[0], at(mon, 13), 95, PadConfig{}));
+            CHECK(longer && longer->duration_minutes == 95 && longer->end_time == "14:35");
+            CHECK(cdb.delete_task(longer->id));
+            CHECK(checklist::split_list("- a\r\n* b\n\n3. c\n12) d\n[ ] e\n- [x] f\n\xE2\x80\xA2 g\n2026 plan") ==
+                  (std::vector<std::string>{"a", "b", "c", "d", "e", "f", "g", "2026 plan"}));
+            CHECK(checklist::steps_of("Start for 5 minutes", "x") == std::vector<std::string>{"x"} && checklist::more_of({"a", "b", "c"}) == "b\nc");
+        }
 
         AppSettings prefs = pdb.load_settings();
         CHECK(prefs.morning_plan && prefs.time_checks && prefs.plan_day.empty());

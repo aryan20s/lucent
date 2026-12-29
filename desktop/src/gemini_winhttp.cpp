@@ -66,7 +66,9 @@ std::optional<std::string> GeminiWinHttp::post_json(const std::string& full_url,
 
     HINTERNET hSession = WinHttpOpen(L"Lucent/0.2", WINHTTP_ACCESS_TYPE_DEFAULT_PROXY, WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
     if (!hSession) return std::nullopt;
-    WinHttpSetTimeouts(hSession, 4000, 4000, 8000, 12000);
+    // An appeal thinks and may search first; a decision is quick, or as good as offline
+    const bool thinks = full_url.find(":generateContent") != std::string::npos;
+    WinHttpSetTimeouts(hSession, 4000, 4000, 8000, thinks ? 60000 : 12000);
 
     HINTERNET hConn = WinHttpConnect(hSession, host, uc.nPort, 0);
     if (!hConn) {

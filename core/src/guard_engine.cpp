@@ -385,7 +385,7 @@ GuardDecision GuardEngine::evaluate(const GuardTarget& target,
     if (pinned && pinned->pinned) {
         const std::string source = pinned->source.empty() ? "cache" : pinned->source;
         return decide(pinned->verdict, source, pinned->verdict == kBlock ? "Blocked (pinned rule)"
-                                             : source == "hydrogen" ? "Allowed on appeal for this page" : "Allowed (pinned for this block)", pinned->confidence);
+                                             : source == "helium" || source == "hydrogen" /* approved before the model changed */ ? "Allowed on appeal for this page" : "Allowed (pinned for this block)", pinned->confidence);
     }
 
     if (service) {

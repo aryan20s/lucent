@@ -1,5 +1,6 @@
 #include "lucent/planner.hpp"
 
+#include "lucent/pad_synth.hpp"
 #include "lucent/recurrence.hpp"
 #include "lucent/text_util.hpp"
 
@@ -85,11 +86,11 @@ std::vector<PlanItem> Planner::waiting(int64_t now_s) const {
         if (start >= day_start) continue;
         const int64_t back = today - (start < local_epoch_at(day, sched_.reset_hour() * 60) ? day - 1 : day);
         put({t.id, true, t.title, first_step(t.tiny_action), t.launch_target, t.duration_minutes, t.due_day,
-             back == 1 ? "From yesterday" : "From " + short_date(today - back, today), t.bucket}, start);
+             back == 1 ? "From yesterday" : "From " + short_date(today - back, today), t.bucket, t.steps}, start);
     }
     for (const auto& s : store_.list_shelf_items()) {
         if (s.bucket != LifeBucket::Work || s.completed) continue;
-        put({s.id, false, s.title, first_step(s.tiny_action), s.launch_target, s.est_minutes, s.due_day, "To do"}, 0);
+        put({s.id, false, s.title, first_step(s.tiny_action), s.launch_target, s.est_minutes, s.due_day, "To do", LifeBucket::Work, s.steps}, 0);
     }
     std::stable_sort(rows.begin(), rows.end(), [](const Row& a, const Row& b) {
         return a.group != b.group ? a.group < b.group : a.order < b.order;
@@ -108,7 +109,7 @@ std::vector<NextUp> Planner::today(int64_t now_s) const {
         if (!o || sched_.day_bucket(o->start_epoch_s) != bucket) continue;
         const bool passed = o->start_epoch_s < now_s;
         if (passed && t.bucket != LifeBucket::Work && task_is_repeating(t)) continue;
-        out.push_back({{t.id, true, t.title, first_step(t.tiny_action), t.launch_target, o->duration_min, t.due_day, {}, t.bucket},
+        out.push_back({{t.id, true, t.title, first_step(t.tiny_action), t.launch_target, o->duration_min, t.due_day, {}, t.bucket, t.steps},
                        o->start_epoch_s, passed});
     }
     std::stable_sort(out.begin(), out.end(), [](const NextUp& a, const NextUp& b) { return a.start_epoch_s < b.start_epoch_s; });
@@ -213,11 +214,11 @@ std::vector<PlanItem> Planner::due_now(int64_t now_s) const {
     };
     for (const auto& t : store_.list_tasks()) {
         if (task_is_repeating(t) || t.completed || sched_.is_session_task(t.id)) continue;
-        put({t.id, true, t.title, first_step(t.tiny_action), t.launch_target, t.duration_minutes, t.due_day, {}, t.bucket});
+        put({t.id, true, t.title, first_step(t.tiny_action), t.launch_target, t.duration_minutes, t.due_day, {}, t.bucket, t.steps});
     }
     for (const auto& s : store_.list_shelf_items()) {
         if (s.bucket != LifeBucket::Work || s.completed) continue;
-        put({s.id, false, s.title, first_step(s.tiny_action), s.launch_target, s.est_minutes, s.due_day, {}});
+        put({s.id, false, s.title, first_step(s.tiny_action), s.launch_target, s.est_minutes, s.due_day, {}, LifeBucket::Work, s.steps});
     }
     std::stable_sort(out.begin(), out.end(), [](const PlanItem& a, const PlanItem& b) { return a.due_day < b.due_day; });
     return out;
@@ -243,7 +244,9 @@ std::string Planner::schedule(const PlanItem& item, int64_t start_s, int minutes
         t.due_day = item.due_day;
         t.bucket = LifeBucket::Work;
         t.strictness = Strictness::L2_Focused;
+        for (const auto& s : store_.list_shelf_items()) if (s.id == item.id) t.steps = s.steps;
         t.pad = pad;
+        t.pad.seed = PadSynth::random_seed(); // the tuning is the user's, the notes are its own
     }
     const int64_t day = local_day_of(start_s);
     t.tiny_action = item.step;

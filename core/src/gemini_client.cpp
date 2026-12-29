@@ -69,12 +69,12 @@ std::string GeminiClient::decisions_model() {
     return "gemini-decision-2";
 }
 
-std::string GeminiClient::hydrogen_endpoint() {
-    return "https://generativelanguage.googleapis.com/v1beta/models/gemini-4-hydrogen:generateContent";
+std::string GeminiClient::helium_endpoint() {
+    return "https://generativelanguage.googleapis.com/v1beta/models/gemini-helium:generateContent";
 }
 
-std::string GeminiClient::hydrogen_model() {
-    return "gemini-4-hydrogen";
+std::string GeminiClient::helium_model() {
+    return "gemini-helium";
 }
 
 std::string GeminiClient::parse_api_key_from_config(const std::string& config_contents) {
@@ -163,14 +163,16 @@ std::string GeminiClient::json_escape(const std::string& s) {
 
 std::string GeminiClient::build_guard_decision_request(
     const std::string& task_title,
-    const std::string& definition_of_done,
+    const std::string& description,
+    const std::string& step,
     const std::string& url_or_app,
     const std::string& window_title) {
     std::ostringstream oss;
     oss << "{"
         << "\"model\":\"" << decisions_model() << "\","
         << "\"input\":\"Active task: " << json_escape(task_title)
-        << "\\nDefinition of Done: " << json_escape(definition_of_done)
+        << (description.empty() ? "" : "\\nTask description: ") << json_escape(description)
+        << (step.empty() ? "" : "\\nCurrent step: ") << json_escape(step)
         << "\\nApp/URL: " << json_escape(url_or_app)
         << "\\nTitle: " << json_escape(window_title) << "\","
         << "\"questions\":{"
@@ -250,13 +252,14 @@ std::string GeminiClient::build_verification_decision_request(
 
 // Tier 4 runs with Google Search grounding so it can judge pages and topics newer than its
 // training data, and with medium thinking for a more careful verdict.
-static constexpr const char* kHydrogenConfig =
+static constexpr const char* kHeliumConfig =
     "\"tools\":[{\"google_search\":{}}],"
     "\"generationConfig\":{\"thinkingConfig\":{\"thinkingLevel\":\"medium\"}}";
 
-std::string GeminiClient::build_hydrogen_appeal_request(
+std::string GeminiClient::build_helium_appeal_request(
     const std::string& task_title,
-    const std::string& definition_of_done,
+    const std::string& description,
+    const std::string& step,
     const std::string& user_rebuttal,
     float prior_confidence,
     const std::string& base64_screenshot_png) {
@@ -268,17 +271,18 @@ std::string GeminiClient::build_hydrogen_appeal_request(
         << "\"contents\":[{\"role\":\"user\",\"parts\":[{\"text\":\""
         << "You are Lucent's fair appeal arbiter. Base decider (" << decisions_model() << ") scored "
         << conf_buf << " on Task: " << json_escape(task_title)
-        << " (DoD: " << json_escape(definition_of_done) << "). "
+        << (description.empty() ? "" : ". Task description: ") << json_escape(description)
+        << (step.empty() ? "" : ". Current step: ") << json_escape(step) << ". "
         << "User rebuttal: " << json_escape(user_rebuttal)
         << " Reply concisely with VERDICT: PASS or VERDICT: FAIL followed by a 1-sentence reason.\"}";
     if (!base64_screenshot_png.empty()) {
         oss << ",{\"inline_data\":{\"mime_type\":\"image/png\",\"data\":\"" << base64_screenshot_png << "\"}}";
     }
-    oss << "]}]," << kHydrogenConfig << "}";
+    oss << "]}]," << kHeliumConfig << "}";
     return oss.str();
 }
 
-std::string GeminiClient::build_hydrogen_exit_request(
+std::string GeminiClient::build_helium_exit_request(
     const std::string& task_title,
     const std::string& justification,
     const std::vector<EmergencyExitRecord>& prior_exits) {
@@ -293,7 +297,7 @@ std::string GeminiClient::build_hydrogen_exit_request(
         << ". Current reason: " << json_escape(justification)
         << ". Prior exits:\\n" << json_escape(hist.str())
         << "Give a calm, supportive 1-sentence accountability reflection.\"}]}],"
-        << kHydrogenConfig << "}";
+        << kHeliumConfig << "}";
     return oss.str();
 }
 
@@ -376,7 +380,7 @@ GuardEntry GeminiClient::parse_guard_decision_response(
     return e;
 }
 
-std::string GeminiClient::parse_hydrogen_text(const std::string& json_body) {
+std::string GeminiClient::parse_helium_text(const std::string& json_body) {
     // A grounded reply can split its answer over several parts of the first candidate's
     // "parts" array, so join every "text" in that array. Later "text" keys (for example
     // groundingSupports segments) sit outside it and are ignored.
@@ -420,12 +424,12 @@ std::string GeminiClient::parse_hydrogen_text(const std::string& json_body) {
     return trim_ascii(text);
 }
 
-VerificationResult GeminiClient::parse_verification_response(const std::string& json_body, bool is_hydrogen_appeal) {
+VerificationResult GeminiClient::parse_verification_response(const std::string& json_body, bool is_helium_appeal) {
     VerificationResult r{};
-    r.appealed = is_hydrogen_appeal;
-    if (is_hydrogen_appeal) {
-        r.model = hydrogen_model();
-        const std::string text = parse_hydrogen_text(json_body);
+    r.appealed = is_helium_appeal;
+    if (is_helium_appeal) {
+        r.model = helium_model();
+        const std::string text = parse_helium_text(json_body);
         const std::string& eval_str = text.empty() ? json_body : text;
 
         bool pass = false;

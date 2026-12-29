@@ -276,6 +276,7 @@ bool AppWindow::run_visual_qa(const std::wstring& out_dir) {
         TaskBlock qa_t1{};
         qa_t1.id = "qa_t1"; qa_t1.start_time = "14:00"; qa_t1.end_time = "14:45"; qa_t1.duration_minutes = 45;
         qa_t1.title = "Study Physics, Ch.4 Dynamics"; qa_t1.tiny_action = "Write Problem 1 variables";
+        qa_t1.steps = "Read section 4.1\nCopy the three formulas\nDo problems 1 to 5\nCheck the answers";
         qa_t1.launch_target = "https://ocw.mit.edu"; qa_t1.bucket = LifeBucket::Work; qa_t1.strictness = Strictness::L2_Focused;
         qa_t1.repeat = RepeatRule::weekly(0x3Eu); // Weekdays
         qa_t1.allowed.exe = "Code.exe, Obsidian.exe";
@@ -444,6 +445,80 @@ bool AppWindow::run_visual_qa(const std::wstring& out_dir) {
     settle_and_snap(L"11c_exit_before_other_block");
     close_modal();
     sched_.session().strictness = Strictness::L2_Focused;
+    {
+        // Cancelling a block, then a block made from a free-time suggestion with long texts, through the real controls
+        const auto press = [&](const char* id) {
+            render(true);
+            const auto b = std::find_if(buttons_.begin(), buttons_.end(), [&](const HitButton& x) { return x.hash == hash_cstr(id); });
+            if (b == buttons_.end()) return false;
+            const auto fn = b->on_click; // it may rebuild the buttons
+            fn();
+            return true;
+        };
+        const auto show_suggestion = [&](const wchar_t* name) {
+            render(true);
+            scroll_y_ = scroll_target_ = std::max(0.0f, content_height_ - viewport_height_);
+            settle_and_snap(name, /*reset_scroll=*/false);
+        };
+        sched_.session().elapsed_seconds = kCancelStrictSec;
+        const bool strict_kept = !press("t_cancel");
+        sched_.session().elapsed_seconds = 0;
+        const bool cancelled = press("t_cancel") && !sched_.session().active && !db_.get_task("qa_t1")->active;
+        show_suggestion(L"11d_suggestion");
+        toast_until_ms_ = 0; toast_msg_.clear();
+        const auto type = [&](const wchar_t* s) { for (; *s; ++s) on_char(*s); };
+        const bool filled = press("sg_new") && modal_ == ModalKind::NewBlock && editing_id_.empty() && in_block_title_ == L"Frieren" && composer_duration() == 24 &&
+                            comp_bucket_ == 2 && in_steps_.front() == L"Watch first 5 min" && in_block_launch_ == L"https://crunchyroll.com";
+        settle_and_snap(L"11e_block_from_suggestion");
+        focused_field_ = TextFieldId::BlockDescription;
+        type(L"Watch episode 12 with the art book open, and note how the backgrounds change between the village and the road.");
+        on_key_down(VK_RETURN);
+        type(L"Drawing references on Pixiv belong to it.");
+        focus_step(0);
+        select_all_text();
+        type(L"Open the episode, put the sketchbook and both pencils on the desk, and write the date and the episode number at the top of a new page before pressing play");
+        on_key_down(VK_RETURN);
+        type(L"Second step");
+        render(true);
+        on_key_down(VK_UP);
+        const bool up_one = focused_field_ == TextFieldId::Step0;
+        render(true);
+        const size_t end = edit_state().caret;
+        on_key_down(VK_UP); // to the line above, in the same step
+        const bool up_line = focused_field_ == TextFieldId::Step0 && edit_state().caret < end;
+        settle_and_snap(L"11f_long_description_and_step");
+        reveal_focus_ = true;
+        render(true);
+        modal_scroll_y_ = modal_scroll_target_;
+        settle_and_snap(L"11f2_long_step_editor", /*reset_scroll=*/false);
+        submit_active_modal();
+        const auto made = std::find_if(tasks_.begin(), tasks_.end(), [](const TaskBlock& x) { return x.title == "Frieren"; });
+        bool saved = false;
+        if (made != tasks_.end()) {
+            const std::string id = made->id;
+            saved = made->description.find("road.\nDrawing") != std::string::npos && made->tiny_action.size() > 120 && made->steps == "Second step" && !db_.list_shelf_items().empty();
+            steps_open_ = id;
+            settle_and_snap(L"11g_long_steps_to_read");
+            steps_open_.clear();
+            sched_.start_task(id, false, now_epoch());
+            reload_cache();
+            saved = saved && sched_.session().description == db_.get_task(id)->description;
+            settle_and_snap(L"11h_long_checklist");
+            sched_.toggle_step(0);
+            resize_win(740, 540);
+            settle_and_snap(L"11i_long_checklist_ticked_small");
+            resize_win(1060, 700);
+            sched_.cancel_active(now_epoch());
+            db_.delete_task(id);
+        }
+        std::ofstream{std::filesystem::path(out_dir + L"\\qa_cancel_check.txt")}
+            << std::boolalpha << "strict_kept_after_a_minute=" << strict_kept << "\ncancelled=" << cancelled << "\nblock_filled_in=" << filled
+            << "\nup_goes_to_step=" << up_one << "\nup_goes_a_line=" << up_line << "\nlong_texts_saved=" << saved << "\n";
+        toast_until_ms_ = 0; toast_msg_.clear();
+        focused_field_ = TextFieldId::None;
+        sched_.start_task("qa_t1", false, now_epoch());
+        reload_cache();
+    }
     page_ = NavPage::Schedule; settle_and_snap(L"12_schedule_populated");
     {
         // Calendar states: the side panel, a selected block, Day and Month views, quick add, the
@@ -742,12 +817,35 @@ bool AppWindow::run_visual_qa(const std::wstring& out_dir) {
     settle_and_snap(L"19a2_modal_habit_clock_invalid");
     open_modal(ModalKind::NewShelfItem);
     settle_and_snap(L"19b_modal_shelf_item");
+    // A length of its own: one out of range is told, a good one is saved and shown again
+    bool item_length_ok = false;
+    {
+        in_shelf_title_ = L"QA long episode";
+        comp_shelf_id_ = kWatchShelf;
+        comp_dur_custom_ = true;
+        in_block_dur_ = L"3";
+        submit_active_modal();
+        const bool refused = modal_ == ModalKind::NewShelfItem && focused_field_ == TextFieldId::BlockDuration;
+        settle_and_snap(L"19b1_modal_shelf_item_duration_invalid");
+        in_block_dur_ = L"50";
+        submit_active_modal();
+        const auto it = std::find_if(shelves_.begin(), shelves_.end(), [](const ShelfItem& i) { return i.title == "QA long episode"; });
+        if (it != shelves_.end()) {
+            const ShelfItem saved = *it;
+            open_edit_shelf(saved);
+            settle_and_snap(L"19b1b_modal_shelf_item_50_min");
+            item_length_ok = refused && saved.est_minutes == 50 && comp_dur_custom_ && composer_duration() == 50;
+            db_.delete_shelf_item(saved.id);
+            reload_cache();
+        }
+        open_modal(ModalKind::NewShelfItem);
+    }
     // Save with no title: the problem is told and the title gets focus
     submit_active_modal();
     settle_and_snap(L"19b2_modal_shelf_item_invalid");
     // Tab past the last field reaches the footer, which shows a focus ring
     in_shelf_title_ = L"Severance";
-    for (int i = 0; i < 4 && focused_btn_hash_ == 0; ++i) cycle_modal_field(false);
+    for (int i = 0; i < 6 && focused_btn_hash_ == 0; ++i) cycle_modal_field(false);
     settle_and_snap(L"19b3_modal_shelf_item_focus_ring");
     route_footer_key(VK_RIGHT);
     settle_and_snap(L"19b4_modal_shelf_item_focus_cancel");
@@ -763,10 +861,9 @@ bool AppWindow::run_visual_qa(const std::wstring& out_dir) {
     open_modal(ModalKind::PauseBlock);
     in_pause_note_ = L"Problem 4, part b";
     settle_and_snap(L"19d_modal_pause");
-    pause_stops_ = true;
     in_pause_note_.clear();
     submit_active_modal();
-    settle_and_snap(L"19d2_modal_not_finished");
+    settle_and_snap(L"19d2_modal_pause_no_step");
     shelf_id_ = 0;
     open_modal(ModalKind::NewShelfItem);
     in_shelf_title_ = L"Lab report";
@@ -781,14 +878,62 @@ bool AppWindow::run_visual_qa(const std::wstring& out_dir) {
         const std::string c = planner_.add("Sort the desk drawer", "", "");
         TaskBlock y{};
         y.id = "qa_yday"; y.title = "Lab report, results section"; y.start_date = day_key(today - 1); y.start_time = "16:00";
-        y.duration_minutes = 45; y.tiny_action = "Paste the table";
+        y.duration_minutes = 45; y.tiny_action = "Paste the table"; y.steps = "Make the two charts\nWrite the results\nSend it to Sam";
         db_.upsert_task(y);
         close_modal();
         reload_cache();
+        page_ = NavPage::Today;
+        const ActiveSession unticked = sched_.session();
+        sched_.session().checklist = checklist::fresh({"Write Problem 1 variables", "Read section 4.1", "Copy the three formulas", "Do problems 1 to 5", "Check the answers"});
+        sched_.session().soft_ended = false;
+        sched_.toggle_step(0); sched_.toggle_step(1);
+        settle_and_snap(L"23_checklist");
+        in_hero_step_ = L"Ask Sam about problem 3";
+        focused_field_ = TextFieldId::HeroStep;
+        on_key_down(VK_RETURN);
+        const bool added = sched_.session().checklist.size() == 6 && sched_.session().checklist.back().extra && in_hero_step_.empty();
+        focused_field_ = TextFieldId::None;
+        for (size_t i = 2; i < 6; ++i) sched_.toggle_step(i);
+        settle_and_snap(L"23b_checklist_all_done");
+        const bool still_runs = sched_.session().active && !sched_.session().soft_ended;
+        resize_win(1560, 860);
+        sched_.toggle_step(3);
+        settle_and_snap(L"23c_checklist_wide");
+        resize_win(740, 540);
+        settle_and_snap(L"23d_checklist_small");
+        resize_win(1060, 700);
+        open_edit_task(*db_.get_task("qa_yday"));
+        focus_step(1);
+        render(true); modal_scroll_y_ = modal_scroll_target_;
+        settle_and_snap(L"23e_edit_steps", /*reset_scroll=*/false);
+        const size_t n0 = in_steps_.size();
+        on_key_down(VK_RETURN);                                  // a new empty step after the second
+        const bool inserted = in_steps_.size() == n0 + 1 && in_steps_[2].empty() && focused_field_ == static_cast<TextFieldId>(static_cast<int>(TextFieldId::Step0) + 2);
+        on_key_down(VK_BACK);                                    // and gone again
+        const bool removed = in_steps_.size() == n0 && focused_field_ == static_cast<TextFieldId>(static_cast<int>(TextFieldId::Step0) + 1);
+        paste_steps(n0 - 1, {"One more", "And another"});
+        const bool pasted = typed_steps().size() == 6 && typed_steps().back() == "And another";
+        submit_active_modal();
+        const auto edited = db_.get_task("qa_yday");
+        const bool saved = modal_ == ModalKind::None && edited && edited->tiny_action == "Paste the table" &&
+                           checklist::steps_of(edited->tiny_action, edited->steps).size() == 6;
+        std::ofstream{std::filesystem::path(out_dir + L"\\qa_steps_check.txt")}
+            << "step_added_for_now=" << (added ? "true" : "false") << "\nall_ticked_still_runs=" << (still_runs ? "true" : "false")
+            << "\nenter_inserts=" << (inserted ? "true" : "false") << "\nbackspace_removes=" << (removed ? "true" : "false")
+            << "\npaste_adds=" << (pasted ? "true" : "false") << "\nedit_saved=" << (saved ? "true" : "false") << "\n";
+        db_.upsert_task(y);
+        reload_cache();
+        sched_.session() = unticked;
         const ActiveSession running = sched_.session();
         sched_.session() = ActiveSession{};
+        steps_open_ = "qa_yday";
         page_ = NavPage::Today;
         settle_and_snap(L"20_today_todo");
+        scroll_y_ = scroll_target_ = 400.0f;
+        settle_and_snap(L"23f_todo_steps", /*reset_scroll=*/false);
+        steps_open_ = "qa_t1";
+        settle_and_snap(L"23g_block_steps");
+        steps_open_.clear();
         in_capture_ = L"Return library books by Friday";
         focused_field_ = TextFieldId::CaptureStep;
         reveal_focus_ = true;
@@ -802,6 +947,22 @@ bool AppWindow::run_visual_qa(const std::wstring& out_dir) {
         plan_toggle("qa_yday");
         plan_toggle(c);
         settle_and_snap(L"21b_plan_picked");
+        {   // Another length for today: typed, kept while the next digits are not a length yet, never out of range
+            const auto minutes_of_a = [&]() { return plan_picks_.front().minutes; };
+            plan_minutes_id_ = a;
+            in_plan_minutes_ = L"25";
+            focused_field_ = TextFieldId::PlanMinutes;
+            select_all_text();
+            on_char(L'3'); const bool waits = minutes_of_a() == 25;
+            on_char(L'0'); const bool typed_ok = minutes_of_a() == 30;
+            settle_and_snap(L"21b2_plan_typing_length");
+            on_key_down(VK_RETURN);
+            const bool left = focused_field_ == TextFieldId::None && minutes_of_a() == 30;
+            settle_and_snap(L"21b3_plan_custom_length");
+            std::ofstream{std::filesystem::path(out_dir + L"\\qa_durations_check.txt")}
+                << "item_length_saved=" << (item_length_ok ? "true" : "false") << "\nplan_waits_for_digits=" << (waits ? "true" : "false")
+                << "\nplan_length_typed=" << (typed_ok ? "true" : "false") << "\nenter_keeps_it=" << (left ? "true" : "false") << "\n";
+        }
         plan_commit(true); // the third still needs its first step
         settle_and_snap(L"21c_plan_step_missing");
         resize_win(740, 540);

@@ -94,6 +94,7 @@ public:
     std::vector<GuardEntry> list_decision_cache(size_t limit = 64) const;
     bool upsert_decision_cache(const GuardEntry& entry);
     bool delete_decision_cache_entry(const std::string& context_cluster, const std::string& target);
+    bool delete_decisions_for(const std::string& context_cluster); // approved appeals stay
     bool clear_decision_cache();
 
     // Activity tracking (coalesced activity events + category rules)
@@ -167,6 +168,7 @@ public:
     // Persistent reminder delivery log (prevents double-firing across restarts & hibernation)
     bool has_reminder_fired(const std::string& key) const;
     bool mark_reminder_fired(const std::string& key, int64_t fired_epoch_s);
+    bool unmark_reminder_fired(const std::string& key);
     bool clear_fired_reminders();
 
     // Danger / QA helper: wipe user tables cleanly

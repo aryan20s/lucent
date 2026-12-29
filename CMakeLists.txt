@@ -30,6 +30,7 @@ if(WIN32)
         desktop/src/app_window_pages.cpp
         desktop/src/app_window_calendar.cpp
         desktop/src/app_window_plan.cpp
+        desktop/src/app_window_steps.cpp
         desktop/src/app_window_modals.cpp
         desktop/src/app_window_rules.cpp
         desktop/src/app_window_categories.cpp
@@ -39,6 +40,10 @@ if(WIN32)
     target_include_directories(lucent PRIVATE
         desktop/src
     )
+
+    # So a new version can be built while Lucent runs
+    add_custom_command(TARGET lucent PRE_LINK
+        COMMAND "${CMAKE_COMMAND}" "-DEXE=$<TARGET_FILE:lucent>" -P "${CMAKE_CURRENT_SOURCE_DIR}/cmake/free_exe.cmake")
 
     target_compile_definitions(lucent PRIVATE
         UNICODE

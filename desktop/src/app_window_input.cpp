@@ -13,7 +13,7 @@ using namespace lucent::win::detail;
 namespace {
 
 constexpr size_t kMaxText = 120;
-constexpr size_t kMaxRuleText = 2000; // regexes and app lists run longer than names
+constexpr size_t kMaxLongText = 2000; // regexes, app lists and descriptions run longer than names
 
 } // namespace
 
@@ -24,7 +24,6 @@ std::wstring* AppWindow::active_field_buffer() {
     case TextFieldId::BlockTiny:      return &in_block_tiny_;
     case TextFieldId::BlockLaunch:    return &in_block_launch_;
     case TextFieldId::ShelfTitle:     return &in_shelf_title_;
-    case TextFieldId::ShelfTiny:      return &in_shelf_tiny_;
     case TextFieldId::ShelfLaunch:    return &in_shelf_launch_;
     case TextFieldId::ShelfProgress:  return &in_shelf_progress_;
     case TextFieldId::ShelfName:      return &in_shelf_name_;
@@ -46,9 +45,12 @@ std::wstring* AppWindow::active_field_buffer() {
     case TextFieldId::PlanStep:       return &in_plan_step_;
     case TextFieldId::PauseNote:      return &in_pause_note_;
     case TextFieldId::PlanTime:       return &in_plan_time_;
+    case TextFieldId::PlanMinutes:    return &in_plan_minutes_;
+    case TextFieldId::BlockDescription: return &in_block_desc_;
     case TextFieldId::HoursFrom:      return &in_hours_from_;
     case TextFieldId::HoursTo:        return &in_hours_to_;
-    default: return rule_field_buffer(focused_field_);
+    case TextFieldId::HeroStep:       return &in_hero_step_;
+    default: return is_step_field(focused_field_) ? step_field_buffer(focused_field_) : rule_field_buffer(focused_field_);
     }
 }
 
@@ -56,21 +58,24 @@ void AppWindow::field_text_changed() {
     if (focused_field_ == TextFieldId::ActivityFilter) refresh_activity_summary();
     else if (focused_field_ == TextFieldId::CategorySearch) refresh_category_view();
     else if (focused_field_ == TextFieldId::PlanTime) plan_time_edited();
+    else if (focused_field_ == TextFieldId::PlanMinutes) plan_minutes_edited();
+    else if (is_step_field(focused_field_)) steps_tail();
     else if (focused_field_ == TextFieldId::HoursFrom || focused_field_ == TextFieldId::HoursTo) task_hours_edited();
     rule_text_edited();
 }
 
 void AppWindow::cycle_modal_field(bool reverse) {
     std::vector<TextFieldId> order;
+    const auto add_steps = [&]() { for (size_t i = 0; i < in_steps_.size(); ++i) order.push_back(static_cast<TextFieldId>(static_cast<int>(TextFieldId::Step0) + static_cast<int>(i))); };
     const auto add_rules = [&]() { for (const TextFieldId id : shown_rule_fields()) order.push_back(id); };
     if (modal_ == ModalKind::NewBlock) {
         // Top to bottom, as the composer shows them
-        order = {TextFieldId::BlockTitle};
+        order = {TextFieldId::BlockTitle, TextFieldId::BlockDescription};
         if (comp_rep_kind_ == 3) order.push_back(TextFieldId::RepeatEvery);
         if (comp_rep_kind_ != 0 && comp_rep_end_ == 2) order.push_back(TextFieldId::RepeatCount);
         order.push_back(TextFieldId::BlockTime);
         if (comp_dur_custom_) order.push_back(TextFieldId::BlockDuration);
-        order.push_back(TextFieldId::BlockTiny);
+        add_steps();
         if (comp_more_open_) {
             order.push_back(TextFieldId::BlockLaunch);
             if (comp_strict_ != Strictness::L1_Gentle) add_rules();
@@ -80,7 +85,10 @@ void AppWindow::cycle_modal_field(bool reverse) {
         if (comp_habit_trigger_ == TriggerType::Clock) order.push_back(TextFieldId::BlockTime);
         order.insert(order.end(), {TextFieldId::BlockTiny, TextFieldId::BlockLaunch});
     } else if (modal_ == ModalKind::NewShelfItem) {
-        order = {TextFieldId::ShelfTitle, TextFieldId::ShelfProgress, TextFieldId::ShelfTiny, TextFieldId::ShelfLaunch};
+        order = {TextFieldId::ShelfTitle, TextFieldId::ShelfProgress};
+        if (comp_dur_custom_) order.push_back(TextFieldId::BlockDuration);
+        add_steps();
+        order.push_back(TextFieldId::ShelfLaunch);
     } else if (modal_ == ModalKind::EditShelf) {
         order = {TextFieldId::ShelfName};
     } else if (modal_ == ModalKind::PauseBlock) {
@@ -163,8 +171,8 @@ std::wstring AppWindow::validate_active_modal(TextFieldId* field) const {
         at = TextFieldId::None;
         const std::string rule_problem = repeat_rule_problem(composer_rule(), comp_date_);
         if (!rule_problem.empty()) return to_wide(rule_problem);
-        at = TextFieldId::BlockTiny;
-        if (first_step(PlatformWin::to_utf8(in_block_tiny_)).empty()) return L"Write the first 5-minute step.";
+        at = TextFieldId::Step0;
+        if (typed_steps().empty()) return L"Write the first 5-minute step.";
         at = TextFieldId::None;
         if (comp_strict_ != Strictness::L1_Gentle) {
             const RulesProblem rp = rule_fields_problem(&at);
@@ -180,9 +188,11 @@ std::wstring AppWindow::validate_active_modal(TextFieldId* field) const {
     } else if (modal_ == ModalKind::NewShelfItem) {
         at = TextFieldId::ShelfTitle;
         if (PlatformWin::to_utf8(in_shelf_title_).empty()) return L"Enter a title for this item.";
-        at = TextFieldId::ShelfTiny;
+        at = TextFieldId::BlockDuration;
+        if (composer_duration() < 0) return L"Set a duration from 5 to 480 min.";
+        at = TextFieldId::Step0;
         const Shelf* on = shelf_list(comp_shelf_id_);
-        if (on && on->bucket == LifeBucket::Work && first_step(PlatformWin::to_utf8(in_shelf_tiny_)).empty()) return L"Write the first 5-minute step.";
+        if (on && on->bucket == LifeBucket::Work && typed_steps().empty()) return L"Write the first 5-minute step.";
     } else if (modal_ == ModalKind::PauseBlock) {
         at = TextFieldId::PauseNote;
         if (first_step(PlatformWin::to_utf8(in_pause_note_)).empty()) return L"Write where to pick this up again.";
@@ -248,6 +258,7 @@ void AppWindow::submit_active_modal() {
         }
         const TaskBlock before = t;
         t.title = title;
+        t.description = text::trim_ascii(PlatformWin::to_utf8(in_block_desc_));
         t.start_time = hhmm_of(composer_start_min());
         t.duration_minutes = composer_duration();
         t.end_time = SchedulerEngine::compute_end_hhmm(t.start_time, t.duration_minutes);
@@ -273,18 +284,23 @@ void AppWindow::submit_active_modal() {
         }
         t.bucket = static_cast<LifeBucket>(comp_bucket_);
         t.strictness = comp_strict_;
-        t.tiny_action = PlatformWin::to_utf8(in_block_tiny_);
+        const std::vector<std::string> steps = typed_steps();
+        t.tiny_action = steps.front();
+        t.steps = checklist::more_of(steps);
         t.launch_target = PlatformWin::to_utf8(in_block_launch_);
         t.allowed = rule_fields();
         t.pad = comp_pad_;
         db_.upsert_task(t);
+        const std::string cluster = (!t.context_cluster.empty() && t.context_cluster != "general") ? t.context_cluster : t.title;
+        if (t.description != before.description) guard_cache_.forget_context(cluster, &db_);
         const bool running_now = sched_.session().active && sched_.session().task_id == t.id;
         if (running_now && session_is_locked(sched_.session())) {
             show_toast(L"Saved. The running Lockdown block keeps its settings until it ends.");
         } else if (running_now) {
             sched_.session().title = sched_.session().tiny_mode ? (t.title + " (5 min)") : t.title;
-            sched_.session().context_cluster = (!t.context_cluster.empty() && t.context_cluster != "general") ? t.context_cluster : t.title;
-            sched_.session().tiny_action = t.tiny_action;
+            sched_.session().context_cluster = cluster;
+            sched_.session().description = t.description;
+            sched_.refresh_steps(t);
             sched_.session().launch_target = t.launch_target;
             sched_.session().allowed = t.allowed;
             sched_.session().strictness = t.strictness;
@@ -333,20 +349,22 @@ void AppWindow::submit_active_modal() {
             if (s.id.empty()) s.id = editing_id_;
         } else {
             s.id = SqliteStore::generate_id("s");
-            s.est_minutes = (comp_shelf_id_ == kWatchShelf) ? 24 : 25;
             s.energy_level = (comp_shelf_id_ == kWatchShelf) ? "Low" : "Med";
         }
         s.shelf = comp_shelf_id_;
         s.title = title;
+        s.est_minutes = composer_duration();
         s.progress_cursor = PlatformWin::to_utf8(in_shelf_progress_);
-        s.tiny_action = first_step(PlatformWin::to_utf8(in_shelf_tiny_));
+        const std::vector<std::string> steps = typed_steps();
+        s.tiny_action = steps.empty() ? std::string() : steps.front();
+        s.steps = checklist::more_of(steps);
         const Shelf* on = shelf_list(comp_shelf_id_);
         s.due_day = on && on->bucket == LifeBucket::Work ? comp_due_day_ : std::string();
         s.launch_target = PlatformWin::to_utf8(in_shelf_launch_);
         db_.upsert_shelf_item(s);
         planner_.mark_due({{s.id, false, {}, {}, {}, 0, s.due_day, {}}}, now_epoch()); // whoever set the date knows
         shelf_id_ = comp_shelf_id_;
-        in_shelf_title_.clear(); in_shelf_tiny_.clear(); in_shelf_launch_.clear(); in_shelf_progress_.clear();
+        in_shelf_title_.clear(); in_shelf_launch_.clear(); in_shelf_progress_.clear();
         reload_cache();
         close_modal();
     } else if (modal_ == ModalKind::EditShelf) {
@@ -392,10 +410,8 @@ void AppWindow::submit_active_modal() {
         close_modal();
     } else if (modal_ == ModalKind::PauseBlock) {
         sched_.note_next_step(first_step(PlatformWin::to_utf8(in_pause_note_)));
-        const bool stop = pause_stops_;
         close_modal();
-        if (stop) finish_block(/*done=*/false);
-        else pause_for(pause_minutes_);
+        pause_for(pause_minutes_);
         reload_cache();
     } else if (modal_ == ModalKind::EmergencyExit && exit_tab_ == 1) {
         submit_emergency_exit();
@@ -437,7 +453,7 @@ void AppWindow::submit_emergency_exit() {
     close_modal();
     if (is_repeat) {
         refresh_gemini_key_status();
-        dispatch_async_hydrogen_exit_reflection(row_id, task_title, reason, prior);
+        dispatch_async_helium_exit_reflection(row_id, task_title, reason, prior);
     }
     if (next) next();
 }
@@ -657,9 +673,22 @@ void AppWindow::on_key_down(WPARAM vk) {
             request_redraw();
             return;
         }
+        if (steps_key(vk, ctrl, shift)) return;
+        if (vk == VK_RETURN && focused_field_ == TextFieldId::BlockDescription && !ctrl) { // Ctrl+Enter saves
+            text_edit::insert(edit_state(), in_block_desc_, L"\n", field_max_length(), /*lines=*/true);
+            caret_ms_ = GetTickCount64();
+            reveal_focus_ = true;
+            request_redraw();
+            return;
+        }
+        if (focused_field_ == TextFieldId::HeroStep && ((ctrl && vk == 'V') || (shift && vk == VK_INSERT))) {
+            const std::string clip = PlatformWin::to_utf8(PlatformWin::paste_from_clipboard(hwnd_));
+            if (checklist::split_list(clip).size() > 1) { add_hero_steps(clip); return; }
+        }
         if (field_edit_key(vk, ctrl, shift)) return;
         if (vk == VK_TAB) {
             const bool adding = modal_ == ModalKind::None && (focused_field_ == TextFieldId::Capture || focused_field_ == TextFieldId::CaptureStep);
+            if (focused_field_ == TextFieldId::HeroStep) { focused_field_ = TextFieldId::None; request_redraw(); return; }
             const bool quick = focused_field_ == TextFieldId::QuickTitle || focused_field_ == TextFieldId::QuickStep;
             if (focused_field_ == TextFieldId::HoursFrom || focused_field_ == TextFieldId::HoursTo) {
                 focused_field_ = focused_field_ == TextFieldId::HoursFrom ? TextFieldId::HoursTo : TextFieldId::HoursFrom;
@@ -678,6 +707,9 @@ void AppWindow::on_key_down(WPARAM vk) {
                 focused_field_ = TextFieldId::None;
             } else if (modal_ == ModalKind::None && (focused_field_ == TextFieldId::Capture || focused_field_ == TextFieldId::CaptureStep)) {
                 capture_enter();
+            } else if (focused_field_ == TextFieldId::HeroStep) {
+                if (text::trim_ascii(PlatformWin::to_utf8(in_hero_step_)).empty()) focused_field_ = TextFieldId::None;
+                else add_hero_steps(PlatformWin::to_utf8(in_hero_step_));
             } else if (modal_ != ModalKind::None) {
                 submit_active_modal();
             } else {
@@ -817,8 +849,10 @@ void AppWindow::select_all_text() {
 
 size_t AppWindow::field_max_length() const {
     if (focused_field_ == TextFieldId::RepeatEvery) return 2;
-    if (focused_field_ == TextFieldId::RepeatCount || focused_field_ == TextFieldId::BlockDuration || focused_field_ == TextFieldId::LimitMins) return 3;
-    return is_rule_field(focused_field_) ? kMaxRuleText : kMaxText;
+    if (focused_field_ == TextFieldId::RepeatCount || focused_field_ == TextFieldId::BlockDuration || focused_field_ == TextFieldId::LimitMins ||
+        focused_field_ == TextFieldId::PlanMinutes) return 3;
+    if (is_step_field(focused_field_) || focused_field_ == TextFieldId::HeroStep) return checklist::kMaxStepChars;
+    return is_rule_field(focused_field_) || focused_field_ == TextFieldId::BlockDescription ? kMaxLongText : kMaxText;
 }
 
 size_t AppWindow::field_position(TextFieldId id, float x, float y) const {
@@ -857,7 +891,7 @@ bool AppWindow::field_edit_key(WPARAM vk, bool ctrl, bool shift) {
     } else if ((ctrl && vk == 'V') || (shift && vk == VK_INSERT)) {
         std::wstring clip = PlatformWin::paste_from_clipboard(hwnd_);
         if (field_max_length() <= 3) std::erase_if(clip, [](wchar_t c) { return c < L'0' || c > L'9'; });
-        text_edit::insert(st, *buf, clip, field_max_length());
+        text_edit::insert(st, *buf, clip, field_max_length(), /*lines=*/focused_field_ == TextFieldId::BlockDescription);
         changed = true;
     } else if (vk == VK_BACK || vk == VK_DELETE) {
         changed = text_edit::erase(st, *buf, vk == VK_DELETE, ctrl);
@@ -866,7 +900,7 @@ bool AppWindow::field_edit_key(WPARAM vk, bool ctrl, bool shift) {
     } else if (vk == VK_HOME || vk == VK_END) {
         size_t to = vk == VK_HOME ? 0 : buf->size();
         const auto it = field_layouts_.find(static_cast<int>(focused_field_));
-        if (!ctrl && is_rule_field(focused_field_) && it != field_layouts_.end() && it->second.layout) {
+        if (!ctrl && field_wraps(focused_field_) && it != field_layouts_.end() && it->second.layout) {
             // Of the wrapped line the cursor is on
             float cx = 0.0f, cy = 0.0f;
             DWRITE_HIT_TEST_METRICS m{};
@@ -874,7 +908,7 @@ bool AppWindow::field_edit_key(WPARAM vk, bool ctrl, bool shift) {
             to = field_position(focused_field_, it->second.x + (vk == VK_HOME ? 0.0f : 100000.0f), it->second.y + cy + m.height * 0.5f);
         }
         text_edit::move_to(st, *buf, to, shift);
-    } else if ((vk == VK_UP || vk == VK_DOWN) && is_rule_field(focused_field_)) {
+    } else if ((vk == VK_UP || vk == VK_DOWN) && field_wraps(focused_field_)) {
         const auto it = field_layouts_.find(static_cast<int>(focused_field_));
         if (it == field_layouts_.end() || !it->second.layout) return true;
         float cx = 0.0f, cy = 0.0f;
@@ -891,6 +925,15 @@ bool AppWindow::field_edit_key(WPARAM vk, bool ctrl, bool shift) {
     if (changed) field_text_changed();
     request_redraw();
     return true;
+}
+
+bool AppWindow::caret_on_edge_line(bool top) {
+    const auto it = field_layouts_.find(static_cast<int>(focused_field_));
+    if (it == field_layouts_.end() || !it->second.layout) return true;
+    float cx = 0.0f, cy = 0.0f;
+    DWRITE_HIT_TEST_METRICS m{};
+    it->second.layout->HitTestTextPosition(static_cast<UINT32>(edit_state().caret), FALSE, &cx, &cy, &m);
+    return top ? cy < m.height * 0.5f : cy + m.height * 1.5f > it->second.h;
 }
 
 void AppWindow::update_slider_from_x(SliderId id, float x, const HitSlider& hs) {

@@ -90,7 +90,7 @@ void AppWindow::draw_placeholder_message(
 AppWindow::FieldLayout& AppWindow::field_layout(TextFieldId id, const std::wstring& value, float room) {
     FieldLayout& fl = field_layouts_[static_cast<int>(id)];
     if (fl.layout && fl.text == value && std::abs(fl.room - room) < 0.5f) return fl;
-    const bool wrap = is_rule_field(id);
+    const bool wrap = field_wraps(id);
     fl.layout.Reset();
     fl.text = value;
     fl.room = room;
@@ -115,18 +115,25 @@ D2D1_RECT_F field_text_rect(const D2D1_RECT_F& r, float trail) {
 
 // Match patterns run long, so their fields wrap and grow: all of a pattern can be read and edited.
 float AppWindow::rule_field_height(TextFieldId id, float width, float one_line_h) {
-    const D2D1_RECT_F tr = field_text_rect(D2D1::RectF(0.0f, 0.0f, width, one_line_h), rule_field_trail(id));
-    const FieldLayout& fl = field_layout(id, *rule_field_buffer(id), tr.right - tr.left);
-    return std::max(one_line_h, std::ceil(fl.h) + 16.0f);
+    return wrapped_field_height(id, *rule_field_buffer(id), width, one_line_h, 16.0f, rule_field_trail(id));
+}
+
+bool AppWindow::field_wraps(TextFieldId id) noexcept {
+    return is_rule_field(id) || is_step_field(id) || id == TextFieldId::HeroStep || id == TextFieldId::BlockDescription;
+}
+
+float AppWindow::wrapped_field_height(TextFieldId id, const std::wstring& value, float width, float one_line_h, float pad, float trail) {
+    const D2D1_RECT_F tr = field_text_rect(D2D1::RectF(0.0f, 0.0f, width, one_line_h), trail);
+    return std::max(one_line_h, std::ceil(field_layout(id, value, tr.right - tr.left).h) + pad);
 }
 
 void AppWindow::draw_text_input(D2D1_RECT_F r, TextFieldId id, const std::wstring& value, std::wstring_view placeholder, float trail) {
     const bool foc = (focused_field_ == id);
-    const bool wrap = is_rule_field(id);
+    const bool wrap = field_wraps(id);
     const D2D1_RECT_F tr = field_text_rect(r, trail);
     const float room = tr.right - tr.left;
     FieldLayout& fl = field_layout(id, value, room);
-    draw_glass_well(r, foc, kCornerRadius);
+    if (!field_bare_ || foc) draw_glass_well(r, foc, kCornerRadius);
 
     // The cursor, in the text's own coordinates
     DWRITE_HIT_TEST_METRICS cm{};
@@ -690,6 +697,11 @@ void AppWindow::draw_sidebar(float sb_w, float h) {
         dc_->DrawLine(D2D1::Point2F(12.0f, bot), D2D1::Point2F(sb_w - 12.0f, bot), brush_.Get(), 1.0f);
     }
 
+    // A new version was put in place while this one runs; the running block goes on in it
+    if (new_version_.ready()) {
+        const float up_top = park_top - 24.0f - kButtonH;
+        draw_button(D2D1::RectF(12.0f, up_top, sb_w - 12.0f, up_top + kButtonH), L"Restart to Update", "sb_update", 5, [this]() { restart(); });
+    }
     draw_button(D2D1::RectF(12.0f, park_top, sb_w - 12.0f, park_top + kButtonH), L"Park & Close…", "sb_park", 0, [this]() {
         when_unlocked([this]() {
             shutdown_show_sugg_ = false;

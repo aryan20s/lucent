@@ -469,6 +469,47 @@ class Segmented(
     }
 }
 
+/** How long something takes: the usual lengths, or one typed. */
+class DurationPicker(ctx: Context, minutes: Int, onChange: () -> Unit = {}) {
+    companion object {
+        val USUAL = listOf(15, 25, 45, 60)
+        const val PROBLEM = "Set a duration from 5 to 480 min."
+        fun valid(text: String): Int? = text.toIntOrNull()?.takeIf { it in 5..480 }
+    }
+
+    private var index = USUAL.indexOf(minutes).let { if (it < 0) USUAL.size else it }
+    private val custom = LabeledField(ctx, "Minutes", "90", if (minutes in USUAL) "90" else "$minutes", InputType.TYPE_CLASS_NUMBER)
+    val view: LinearLayout = Ui.vbox(ctx)
+
+    /** -1 while what is typed is no length. */
+    val minutes: Int get() = USUAL.getOrNull(index) ?: valid(custom.value) ?: -1
+
+    init {
+        fun show() { custom.view.visibility = if (index == USUAL.size) View.VISIBLE else View.GONE }
+        view.addView(Ui.text(ctx, "Duration", TextType.Small, R.color.text_secondary).apply { setPadding(ctx.px(2), 0, 0, ctx.px(6)) })
+        view.addView(Segmented(ctx, USUAL.map { "$it" } + "Custom", index) {
+            index = it
+            custom.error(null)
+            show()
+            onChange()
+        }, Ui.lp().apply { bottomMargin = ctx.px(10) })
+        view.addView(custom.view)
+        show()
+        custom.edit.addTextChangedListener(object : android.text.TextWatcher {
+            override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) {}
+            override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {}
+            override fun afterTextChanged(s: android.text.Editable?) = onChange()
+        })
+    }
+
+    /** True when it can be saved; otherwise says what is wrong. */
+    fun check(): Boolean {
+        custom.error(if (minutes < 0) PROBLEM else null)
+        if (minutes < 0) custom.edit.requestFocus()
+        return minutes > 0
+    }
+}
+
 /** A horizontal meter: filled fraction with an optional target tick, or segmented by check-in interval. */
 class MeterView(
     ctx: Context,

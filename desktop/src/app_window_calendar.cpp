@@ -1410,7 +1410,7 @@ float AppWindow::draw_cal_details_card(D2D1_RECT_F r, const CalItem& it, int64_t
     enum class Extra { None, Restore, Sound };
     struct Row { const wchar_t* k; std::wstring v; Extra extra; float vh; };
     std::vector<Row> rows;
-    rows.reserve(8);
+    rows.reserve(10);
     rows.push_back({L"When", W(date_word(it.o.day, today) + ", " + span_text(it.o.start_min, it.o.duration_min)), Extra::None, 0.0f});
     if (it.o.moved) {
         const int usual = std::max(0, minute_of_day(t.start_time));
@@ -1420,6 +1420,7 @@ float AppWindow::draw_cal_details_card(D2D1_RECT_F r, const CalItem& it, int64_t
     rows.push_back({L"Repeats", W(repeat_rule_label(t.repeat, task_first_day(t), today)), Extra::None, 0.0f});
     rows.push_back({L"Life bucket", W(bucket_label(t.bucket)), Extra::None, 0.0f});
     rows.push_back({L"Strictness", strict_word(t.strictness), Extra::None, 0.0f});
+    if (!t.description.empty()) rows.push_back({L"Description", W(t.description), Extra::None, 0.0f});
     if (!t.tiny_action.empty()) rows.push_back({L"First step", W(t.tiny_action), Extra::None, 0.0f});
     if (!t.launch_target.empty()) rows.push_back({L"Opens", W(t.launch_target), Extra::None, 0.0f});
     if (rule_match::has_rules(t.allowed) && t.strictness != Strictness::L1_Gentle) rows.push_back({L"Allowed apps", W(rule_match::rules_summary(t.allowed)), Extra::None, 0.0f});
@@ -1536,7 +1537,7 @@ void AppWindow::draw_cal_popovers(float w, float h) {
             cal_close_popovers();
             const std::wstring step = in_quick_step_;
             open_new_block(q.day, q.start, q.end - q.start, q.bucket, title);
-            in_block_tiny_ = step;
+            load_steps(PlatformWin::to_utf8(step), {});
         });
     } else {
         cal_qa_rect_ = D2D1::RectF(0, 0, 0, 0);

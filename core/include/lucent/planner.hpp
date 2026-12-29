@@ -37,6 +37,7 @@ struct PlanItem {
     std::string due_day;
     std::string note;     // why it is here: "Overdue", "From yesterday", or its shelf
     LifeBucket bucket = LifeBucket::Work;
+    std::string more;     // the steps after `step`, one a line
 };
 
 // What to do now: a block of today, or something waiting.

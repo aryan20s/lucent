@@ -30,6 +30,8 @@ public:
     void pin_allow(const std::string& context_cluster, const std::string& target, const std::string& source, float confidence, SqliteStore* db);
     // Unclear verdicts last as long as the block they were made in.
     void forget_uncertain();
+    // The task's description changed, so it is judged again. What an appeal allowed stays.
+    void forget_context(const std::string& context_cluster, SqliteStore* db = nullptr);
     // Of "https://a.example/b Title", the address; anything else is returned whole.
     static std::string page_of(const std::string& target);
     uint64_t revision() const noexcept { return revision_; } // changes with the entries

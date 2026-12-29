@@ -8,7 +8,7 @@ import org.json.JSONObject
 import java.util.concurrent.Executors
 
 /**
- * Gemini access for the guard (Tier 3 decisions) and Hydrogen (Tier 4 appeals, exit reflections).
+ * Gemini access for the guard (Tier 3 decisions) and Helium (Tier 4 appeals, exit reflections).
  * The key lives in this app's private preferences; QA runs never reach the network.
  */
 object Ai {
@@ -28,7 +28,7 @@ object Ai {
 
     private fun endpoint(kind: String): String = JSONObject(LucentCore.nGeminiEndpoints()).optString(kind)
 
-    /** Posts [body] to the decisions or hydrogen endpoint; [done] runs on the main thread (null on failure). */
+    /** Posts [body] to the decisions or helium endpoint; [done] runs on the main thread (null on failure). */
     fun post(ctx: Context, kind: String, body: String, done: (String?) -> Unit) {
         val k = key(ctx)
         if (LucentCore.qaMode || k.isBlank() || body.isBlank()) {

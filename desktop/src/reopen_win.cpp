@@ -104,6 +104,37 @@ bool wait_until(int64_t epoch_s) {
     return launch_helper(L"wait " + std::to_wstring(epoch_s));
 }
 
+bool start_again(bool to_tray) {
+    return launch(to_tray ? kTrayFlag : L"--again");
+}
+
+namespace {
+
+// When the file at this program's path was written, or 0. A file still being written cannot be opened.
+uint64_t version_on_disk() {
+    const HANDLE f = CreateFileW(own_path().c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, 0, nullptr);
+    if (f == INVALID_HANDLE_VALUE) return 0;
+    FILETIME w{};
+    LARGE_INTEGER size{};
+    const bool ok = GetFileTime(f, nullptr, nullptr, &w) && GetFileSizeEx(f, &size) && size.QuadPart > 0;
+    CloseHandle(f);
+    return ok ? (static_cast<uint64_t>(w.dwHighDateTime) << 32) | w.dwLowDateTime : 0;
+}
+
+} // namespace
+
+NewVersion::NewVersion() : at_start_(version_on_disk()), seen_(at_start_) {}
+
+bool NewVersion::check() {
+    if (ready_ || at_start_ == 0) return false;
+    const uint64_t now = version_on_disk();
+    if (now == 0 || now == at_start_) { quiet_ = 0; return false; }
+    if (now != seen_) { seen_ = now; quiet_ = 0; return false; }
+    if (++quiet_ < 5) return false;
+    ready_ = true;
+    return true;
+}
+
 void announce_opened() {
     if (HANDLE e = OpenEventW(EVENT_MODIFY_STATE, FALSE, kOpenedEvent)) {
         SetEvent(e);

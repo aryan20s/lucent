@@ -52,7 +52,9 @@ std::string also_line(const std::vector<std::string>& titles) {
 }
 
 void write_plan_item(JW& w, const PlanItem& i) {
-    w.o().ks("id", i.id).kb("task", i.is_task).ks("title", i.title).ks("step", i.step).ks("launch", i.launch_target)
+    w.o();
+    write_steps(w, i.step, i.more);
+    w.ks("id", i.id).kb("task", i.is_task).ks("title", i.title).ks("step", i.step).ks("launch", i.launch_target)
         .kn("minutes", i.minutes).ks("due", i.due_day).ks("note", i.note).kn("bucket", static_cast<int>(i.bucket)).c();
 }
 
@@ -125,7 +127,7 @@ Card card_what_next(int64_t now) {
     c.buttons.emplace_back("Break 10 min", act_min("break", 10));
     if (next) c.buttons.emplace_back("Start Next", act_item(next->item, next->start_epoch_s > 0, false));
     else c.buttons.emplace_back("Choose Next\u2026", act("plan"));
-    if (idea) c.buttons.emplace_back("Open Shelf Item", JW().o().ks("act", "shelf").ks("id", idea->id).c().str());
+    if (idea) c.buttons.emplace_back("Create Block\u2026", JW().o().ks("act", "shelf").ks("id", idea->id).c().str());
     c.buttons.emplace_back("Free Time", act("free"));
     return c;
 }
@@ -278,7 +280,7 @@ std::vector<Pick> read_picks(const std::string& text) {
         Pick p{};
         std::string m, at;
         if (!std::getline(f, p.id, '\t') || !std::getline(f, m, '\t') || !std::getline(f, at)) continue;
-        p.minutes = std::clamp(std::atoi(m.c_str()), 5, 240);
+        p.minutes = std::clamp(std::atoi(m.c_str()), 5, 480);
         p.at = std::strtoll(at.c_str(), nullptr, 10);
         out.push_back(std::move(p));
     }
@@ -368,7 +370,7 @@ Java_com_lucent_app_LucentCore_nOffer(JNIEnv* env, jclass, jstring jjson) {
     return to_j(env, w.str());
 }
 
-// A button of a card. Returns {"ok", "launch", "open": "" | "plan" | "stop" | "exit", "pick", "reminders"}.
+// A button of a card. Returns {"ok", "launch", "open": "" | "plan" | "exit" | "block", "pick", "reminders"}.
 JNIEXPORT jstring JNICALL
 Java_com_lucent_app_LucentCore_nAct(JNIEnv* env, jclass, jstring jjson) {
     std::lock_guard<std::mutex> lock(g_mu);
@@ -392,7 +394,7 @@ Java_com_lucent_app_LucentCore_nAct(JNIEnv* env, jclass, jstring jjson) {
     } else if (a == "pause_more") {
         g_pause_until = now + jnum(j, "min", 5) * 60;
     } else if (a == "not_finished") {
-        open = "stop";
+        if (s.active && (s.soft_ended || !s.running) && !session_is_locked(s)) finish_block_locked(false, now);
     } else if (a == "break") {
         g_break_until = now + jnum(j, "min", 10) * 60;
         g_time.wait_until(g_break_until);
@@ -405,7 +407,7 @@ Java_com_lucent_app_LucentCore_nAct(JNIEnv* env, jclass, jstring jjson) {
         PlanItem item{};
         bool found = false, timed = jbool(j, "timed", false);
         if (const auto t = jbool(j, "task", false) ? g_db.get_task(id) : std::nullopt) {
-            item = {t->id, true, t->title, first_step(t->tiny_action), t->launch_target, t->duration_minutes, t->due_day, {}, t->bucket};
+            item = {t->id, true, t->title, first_step(t->tiny_action), t->launch_target, t->duration_minutes, t->due_day, {}, t->bucket, t->steps};
             timed = timed || !item.step.empty(); // a block starts as it is
             found = true;
         } else if (const auto w = find_waiting(id, now)) {
@@ -418,13 +420,8 @@ Java_com_lucent_app_LucentCore_nAct(JNIEnv* env, jclass, jstring jjson) {
         if (!r.plan_pick.empty()) { open = "plan"; pick = r.plan_pick; ok = true; }
         else if (found && session_is_strict(s) && !r.ok) open = "exit";
     } else if (a == "shelf") {
-        ok = false;
-        for (const auto& i : g_db.list_shelf_items()) {
-            if (i.id != jstr(j, "id")) continue;
-            ok = g_sched->start_ad_hoc(i.title, i.tiny_action, i.launch_target, i.bucket, Strictness::L1_Gentle, i.est_minutes,
-                                       g_db.load_settings().default_pad, false, now, "shelf");
-            if (ok) launch = i.launch_target;
-        }
+        open = "block"; // the block dialog, filled in from the item
+        pick = jstr(j, "id");
     }
     save_state_locked();
     JW w;
@@ -464,17 +461,6 @@ Java_com_lucent_app_LucentCore_nPauseFor(JNIEnv* env, jclass, jint minutes, jstr
     if (ok) g_pause_until = now + static_cast<int64_t>(minutes) * 60;
     save_state_locked();
     return ok ? JNI_TRUE : JNI_FALSE;
-}
-
-JNIEXPORT void JNICALL
-Java_com_lucent_app_LucentCore_nStopFor(JNIEnv* env, jclass, jstring jnote) {
-    std::lock_guard<std::mutex> lock(g_mu);
-    ensure_sched_locked();
-    const int64_t now = now_epoch();
-    wall_tick_locked(now);
-    if (session_is_locked(g_sched->session())) return;
-    g_sched->note_next_step(first_step(from_j(env, jnote)));
-    finish_block_locked(false, now);
 }
 
 // ---- Plan Today and To Do --------------------------------------------------------------------

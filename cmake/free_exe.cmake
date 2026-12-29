@@ -1,0 +1,15 @@
+# A running Lucent keeps its file open, so the linker cannot write a new one. Windows lets a file in use be
+# renamed: the running copy goes on from the old file and offers to restart once the new one is there.
+get_filename_component(dir "${EXE}" DIRECTORY)
+file(GLOB old "${dir}/lucent.old*.exe")
+foreach(f ${old})
+    execute_process(COMMAND "${CMAKE_COMMAND}" -E rm -f "${f}" ERROR_QUIET OUTPUT_QUIET)
+endforeach()
+if(EXISTS "${EXE}")
+    execute_process(COMMAND "${CMAKE_COMMAND}" -E rm -f "${EXE}" ERROR_QUIET OUTPUT_QUIET)
+    if(EXISTS "${EXE}")
+        string(TIMESTAMP stamp "%Y%m%d%H%M%S")
+        file(RENAME "${EXE}" "${dir}/lucent.old${stamp}.exe")
+        message(STATUS "Lucent is open: it offers to restart when this build is done")
+    endif()
+endif()

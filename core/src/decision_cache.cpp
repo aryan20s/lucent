@@ -93,6 +93,15 @@ void DecisionCache::forget_uncertain() {
     ++revision_;
 }
 
+void DecisionCache::forget_context(const std::string& context_cluster, SqliteStore* db) {
+    const std::string ctx = to_lower_ascii(context_cluster);
+    const auto stale = [&](const GuardEntry& e) { return !e.pinned && to_lower_ascii(e.context_cluster) == ctx; };
+    std::erase_if(insertion_order_, [&](const std::string& key) { return stale(entries_.at(key)); });
+    std::erase_if(entries_, [&](const auto& kv) { return stale(kv.second); });
+    ++revision_;
+    if (db && db->is_open()) db->delete_decisions_for(ctx);
+}
+
 void DecisionCache::remove(const std::string& context_cluster, const std::string& target, SqliteStore* db) {
     const std::string key = normalize_key(context_cluster, target);
     entries_.erase(key);

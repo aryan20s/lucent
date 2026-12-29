@@ -20,7 +20,10 @@ import com.lucent.app.ui.Btn
 import com.lucent.app.ui.ButtonSize
 import com.lucent.app.ui.CaptureView
 import com.lucent.app.ui.Dims
+import com.lucent.app.ui.DurationPicker
 import com.lucent.app.ui.LabeledField
+import com.lucent.app.ui.LucentDialog
+import com.lucent.app.ui.Segmented
 import com.lucent.app.ui.TextType
 import com.lucent.app.ui.Ui
 import com.lucent.app.ui.col
@@ -36,7 +39,6 @@ class PlanActivity : Activity() {
         const val EXTRA_COVER = "cover"
         const val EXTRA_PICK = "pick"
         private const val MAX_PICKS = 3
-        private val MINUTES = intArrayOf(15, 25, 45, 60)
     }
 
     private class Pick(val id: String, var minutes: Int, var at: Long)
@@ -141,7 +143,7 @@ class PlanActivity : Activity() {
         val on = picks.find { it.id == id }
         if (on != null) picks.remove(on)
         else if (picks.size >= MAX_PICKS) message = "Three is enough for one day. Unselect one first."
-        else LucentCore.todo().first.find { it.id == id }?.let { picks.add(Pick(id, it.minutes.coerceIn(5, 240), 0)) }
+        else LucentCore.todo().first.find { it.id == id }?.let { picks.add(Pick(id, it.minutes.coerceIn(5, 480), 0)) }
         fill()
     }
 
@@ -242,8 +244,11 @@ class PlanActivity : Activity() {
             TimePickerDialog(ctx, { _, h, m -> p.at = LucentCore.nNextAt(h * 60 + m); fill() },
                 c.get(java.util.Calendar.HOUR_OF_DAY), c.get(java.util.Calendar.MINUTE), true).show()
         }.apply { contentDescription = "Start time" })
-        for (m in MINUTES) controls.addView(Ui.button(ctx, "$m", if (p.minutes == m) Btn.Primary else Btn.Neutral) { p.minutes = m; fill() }
-            .apply { contentDescription = "$m minutes" }, Ui.lp(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply { marginStart = px(6) })
+        val usual = DurationPicker.USUAL
+        val at = usual.indexOf(p.minutes).let { i -> if (i < 0) usual.size else i }
+        controls.addView(Segmented(ctx, usual.map { m -> "$m" } + (if (at == usual.size) "${p.minutes} min" else "Custom"), at) { i ->
+            if (i < usual.size) { p.minutes = usual[i]; fill() } else askLength(p)
+        }, Ui.lp(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply { marginStart = px(8) })
         box.addView(controls, Ui.lp().apply { topMargin = px(8) })
         if (it.id == stepId) {
             val f = LabeledField(ctx, "First 5-minute step", "Open the document and write the title")
@@ -252,6 +257,23 @@ class PlanActivity : Activity() {
             box.addView(Ui.button(ctx, "Set Step") { saveStep() })
         }
         return box
+    }
+
+    /** Any other length, for today only: what is saved with the item stays. */
+    private fun askLength(p: Pick) {
+        val dlg = LucentDialog(this, "Duration")
+        val f = LabeledField(this, "Minutes", "90", "${p.minutes}", android.text.InputType.TYPE_CLASS_NUMBER)
+        dlg.add(f.view)
+        dlg.action("Set Duration", Btn.Primary) {
+            val m = DurationPicker.valid(f.value)
+            if (m == null) f.error(DurationPicker.PROBLEM)
+            else { p.minutes = m; dlg.dismiss() }
+        }
+        dlg.cancel()
+        dlg.onDismiss = { if (!isFinishing) fill() }
+        dlg.show()
+        f.edit.requestFocus()
+        f.edit.selectAll()
     }
 
     private fun saveStep(): Boolean {

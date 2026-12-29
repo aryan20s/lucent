@@ -287,13 +287,30 @@ MatchRules read_match(const std::string& obj) {
                                        jstr(obj, "not_exe"), jstr(obj, "not_title"), jstr(obj, "not_url"), jstr(obj, "not_package")});
 }
 
+// All steps of a task or item, the first 5-minute one first
+void write_steps(JW& w, const std::string& first, const std::string& more) {
+    w.k("steps").a();
+    for (const auto& s : checklist::steps_of(first, more)) w.s(s);
+    w.ca();
+}
+
+// "steps" from a dialog: one a line, the first one first
+template <typename Item>
+void read_steps(const std::string& j, Item& item) {
+    if (!jhas(j, "steps")) return;
+    const std::vector<std::string> steps = checklist::steps_of({}, jstr(j, "steps"));
+    item.tiny_action = steps.empty() ? std::string() : steps.front();
+    item.steps = checklist::more_of(steps);
+}
+
 void write_task(JW& w, const TaskBlock& t, int64_t now, int64_t today, const std::string& logical) {
-    w.o().ks("id", t.id).ks("title", t.title).ks("start_time", t.start_time).ks("end_time", t.end_time)
+    w.o().ks("id", t.id).ks("title", t.title).ks("description", t.description).ks("start_time", t.start_time).ks("end_time", t.end_time)
         .kn("dur", t.duration_minutes).kn("strict", static_cast<int>(t.strictness)).kn("bucket", static_cast<int>(t.bucket))
         .ks("tiny", t.tiny_action).ks("launch", t.launch_target).ks("allowed_summary", rule_match::rules_summary(t.allowed))
         .ks("start_date", t.start_date).kb("completed", t.completed).kb("active", t.active)
         .ks("status", t.status).kn("snooze", t.snooze_count)
         .kb("done_today", task_completed_for_day(t, logical));
+    write_steps(w, t.tiny_action, t.steps);
     w.k("allowed");
     write_match(w, t.allowed);
     w.k("repeat");
@@ -340,20 +357,25 @@ std::string reminders_json(const std::vector<ReminderEvent>& evs) {
 void write_session(JW& w, const ActiveSession& s) {
     w.o().kb("active", s.active).kb("running", s.running).kb("tiny", s.tiny_mode).kb("extended", s.extended_from_tiny)
         .kb("soft_ended", s.soft_ended).ks("task_id", s.task_id).ks("source", s.source_kind).ks("anchor", s.habit_anchor)
-        .ks("title", s.title).ks("context", s.context_cluster).ks("dod", s.definition_of_done)
+        .ks("title", s.title).ks("context", s.context_cluster).ks("description", s.description)
         .ks("tiny_action", s.tiny_action).ks("launch", s.launch_target)
         .kn("bucket", static_cast<int>(s.bucket)).kn("strict", static_cast<int>(s.strictness))
         .kn("total", s.total_seconds).kn("remaining", s.remaining_seconds).kn("elapsed", s.elapsed_seconds)
-        .kn("started", s.started_epoch_s);
+        .kn("started", s.started_epoch_s).ks("used_start", s.used_start).kb("can_cancel", session_can_cancel(s));
     w.k("pad");
     write_pad(w, s.pad);
     w.k("allowed");
     write_match(w, s.allowed);
-    w.c();
+    w.ks("checks", checklist::to_text(s.checklist)).ks("pickup", s.pickup).kn("next", checklist::next_index(s.checklist, s.pickup));
+    w.k("checklist").a();
+    for (const auto& c : s.checklist) w.o().ks("text", c.text).kb("done", c.done).c();
+    w.ca().c();
 }
 
 void write_shelf(JW& w, const ShelfItem& s) {
-    w.o().ks("id", s.id).kn("shelf", s.shelf).kn("bucket", static_cast<int>(s.bucket)).ks("title", s.title).kn("est", s.est_minutes)
+    w.o();
+    write_steps(w, s.tiny_action, s.steps);
+    w.ks("id", s.id).kn("shelf", s.shelf).kn("bucket", static_cast<int>(s.bucket)).ks("title", s.title).kn("est", s.est_minutes)
         .ks("energy", s.energy_level).ks("progress", s.progress_cursor).ks("launch", s.launch_target)
         .ks("tiny", s.tiny_action).ks("due", s.due_day).ks("due_label", due_label(s.due_day, local_day_of(now_epoch()))).c();
 }
@@ -411,9 +433,12 @@ bool restore_state_locked(int64_t now) {
     s.habit_anchor = jstr(so, "anchor");
     s.title = jstr(so, "title");
     s.context_cluster = jstr(so, "context");
-    s.definition_of_done = jstr(so, "dod");
+    s.description = jstr(so, "description");
     s.tiny_action = jstr(so, "tiny_action");
+    s.checklist = checklist::from_text(jstr(so, "checks"));
+    s.pickup = jstr(so, "pickup");
     s.launch_target = jstr(so, "launch");
+    s.used_start = jstr(so, "used_start");
     const std::string allowed = jobj(so, "allowed");
     s.allowed = read_match(allowed);
     s.bucket = static_cast<LifeBucket>(std::clamp<int64_t>(jnum(so, "bucket", 0), 0, 3));
@@ -471,11 +496,6 @@ std::unordered_map<std::string, int64_t> used_map_locked(const std::vector<Categ
     return used;
 }
 
-std::string session_dod() {
-    const auto& s = g_sched->session();
-    return !s.definition_of_done.empty() ? s.definition_of_done : s.tiny_action;
-}
-
 // The Tier 3 request for `tgt`, or empty when nothing identifies it or a check for it is in flight.
 std::string ai_request_locked(JW& w, const GuardTarget& tgt, int64_t now) {
     const std::string ctx = GuardEngine::session_context_cluster(g_sched->session());
@@ -486,7 +506,7 @@ std::string ai_request_locked(JW& w, const GuardTarget& tgt, int64_t now) {
     if (auto it = g_ai_inflight.find(norm); it != g_ai_inflight.end() && now - it->second < 30) return {};
     g_ai_inflight[norm] = now;
     const std::string url_or_app = !etgt.url.empty() ? etgt.url : (!etgt.domain.empty() ? etgt.domain : etgt.app_exe);
-    const std::string body = GeminiClient::build_guard_decision_request(ctx, session_dod(), url_or_app, etgt.window_title);
+    const std::string body = GeminiClient::build_guard_decision_request(ctx, g_sched->session().description, g_sched->session().tiny_action, url_or_app, etgt.window_title);
     w.o().ks("context", ctx).ks("target_key", target_key).ks("norm", norm).ks("body", body).c();
     return norm;
 }
@@ -586,7 +606,8 @@ void refresh_session_from_task_locked(const TaskBlock& t) {
     if (session_is_locked(s)) return; // a running Lockdown block keeps its settings until it ends
     s.title = s.tiny_mode ? (t.title + " (5 min)") : t.title;
     s.context_cluster = (!t.context_cluster.empty() && t.context_cluster != "general") ? t.context_cluster : t.title;
-    s.tiny_action = t.tiny_action;
+    s.description = t.description;
+    g_sched->refresh_steps(t);
     s.launch_target = t.launch_target;
     s.allowed = t.allowed;
     s.strictness = t.strictness;
@@ -1010,6 +1031,7 @@ Java_com_lucent_app_LucentCore_nSaveTask(JNIEnv* env, jclass, jstring jjson) {
     }
     const TaskBlock before = t;
     t.title = text::trim_ascii(jstr(j, "title", t.title));
+    t.description = text::trim_ascii(jstr(j, "description", t.description));
     t.start_time = jstr(j, "start_time", t.start_time);
     t.duration_minutes = static_cast<int>(std::clamp<int64_t>(jnum(j, "dur", t.duration_minutes), 5, 480));
     t.end_time = SchedulerEngine::compute_end_hhmm(t.start_time, t.duration_minutes);
@@ -1036,9 +1058,11 @@ Java_com_lucent_app_LucentCore_nSaveTask(JNIEnv* env, jclass, jstring jjson) {
     t.strictness = static_cast<Strictness>(std::clamp<int64_t>(jnum(j, "strict", static_cast<int>(t.strictness)), 1, 3));
     t.tiny_action = jstr(j, "tiny", t.tiny_action);
     t.launch_target = jstr(j, "launch", t.launch_target);
+    read_steps(j, t);
     if (jhas(j, "allowed")) t.allowed = read_match(jobj(j, "allowed"));
     if (jhas(j, "pad")) t.pad = read_pad(jobj(j, "pad"), t.pad);
     g_db.upsert_task(t);
+    if (t.description != before.description) g_cache.forget_context(!t.context_cluster.empty() && t.context_cluster != "general" ? t.context_cluster : t.title, &g_db);
     refresh_session_from_task_locked(t);
     return to_j(env, t.id);
 }
@@ -1193,13 +1217,14 @@ Java_com_lucent_app_LucentCore_nSaveShelf(JNIEnv* env, jclass, jstring jjson) {
         if (s.id.empty()) s.id = id;
     } else {
         s.id = SqliteStore::generate_id("s");
-        s.est_minutes = (shelf == kWatchShelf) ? 24 : 25;
         s.energy_level = (shelf == kWatchShelf) ? "Low" : "Med";
     }
     s.shelf = shelf;
     s.title = text::trim_ascii(jstr(j, "title", s.title));
     s.progress_cursor = jstr(j, "progress", s.progress_cursor);
+    s.est_minutes = static_cast<int>(std::clamp<int64_t>(jnum(j, "est", s.est_minutes), 5, 480));
     s.tiny_action = jstr(j, "tiny");
+    read_steps(j, s);
     s.launch_target = jstr(j, "launch", s.launch_target);
     if (jhas(j, "due")) s.due_day = jstr(j, "due");
     for (const auto& l : g_db.list_shelves()) if (l.id == shelf && l.bucket != LifeBucket::Work) s.due_day.clear();
@@ -1511,10 +1536,36 @@ Java_com_lucent_app_LucentCore_nStartAdHoc(JNIEnv* env, jclass, jstring jjson) {
                           static_cast<LifeBucket>(std::clamp<int64_t>(jnum(j, "bucket", 0), 0, 3)),
                           static_cast<Strictness>(std::clamp<int64_t>(jnum(j, "strict", 1), 1, 4)),
                           static_cast<int>(std::clamp<int64_t>(jnum(j, "dur", 25), 1, 480)), pad,
-                          jbool(j, "tiny5", false), now, jstr(j, "source", "ad_hoc"), jstr(j, "anchor"));
+                          jbool(j, "tiny5", false), now, jstr(j, "source", "ad_hoc"), jstr(j, "anchor"), jstr(j, "more_steps"));
     if (!ok) return JNI_FALSE;
     save_state_locked();
     return JNI_TRUE;
+}
+
+JNIEXPORT void JNICALL
+Java_com_lucent_app_LucentCore_nToggleStep(JNIEnv*, jclass, jint index) {
+    std::lock_guard<std::mutex> lock(g_mu);
+    ensure_sched_locked();
+    if (index >= 0) g_sched->toggle_step(static_cast<size_t>(index));
+    save_state_locked();
+}
+
+JNIEXPORT void JNICALL
+Java_com_lucent_app_LucentCore_nAddStep(JNIEnv* env, jclass, jstring jtext) {
+    std::lock_guard<std::mutex> lock(g_mu);
+    ensure_sched_locked();
+    g_sched->add_step(from_j(env, jtext));
+    save_state_locked();
+}
+
+// A pasted list as steps: ["…"]
+JNIEXPORT jstring JNICALL
+Java_com_lucent_app_LucentCore_nSplitList(JNIEnv* env, jclass, jstring jtext) {
+    JW w;
+    w.a();
+    for (const auto& s : checklist::split_list(from_j(env, jtext))) w.s(s);
+    w.ca();
+    return to_j(env, w.str());
 }
 
 JNIEXPORT void JNICALL
@@ -1585,6 +1636,20 @@ Java_com_lucent_app_LucentCore_nStop(JNIEnv*, jclass, jboolean log_partial) {
     save_state_locked();
 }
 
+// The block was started by accident. Returns the minutes that still count, or -1 when it can no longer be cancelled.
+JNIEXPORT jint JNICALL
+Java_com_lucent_app_LucentCore_nCancel(JNIEnv*, jclass) {
+    std::lock_guard<std::mutex> lock(g_mu);
+    ensure_sched_locked();
+    const int64_t now = now_epoch();
+    wall_tick_locked(now);
+    const int ran = g_sched->session().elapsed_seconds;
+    const bool ok = g_sched->cancel_active(now);
+    if (ok) g_pause_until = 0;
+    save_state_locked();
+    return ok ? (ran >= 180 ? ran / 60 : 0) : -1;
+}
+
 JNIEXPORT jint JNICALL
 Java_com_lucent_app_LucentCore_nParkCount(JNIEnv*, jclass) {
     std::lock_guard<std::mutex> lock(g_mu);
@@ -1635,7 +1700,7 @@ Java_com_lucent_app_LucentCore_nUtilityUnlock(JNIEnv*, jclass) {
 }
 
 // Full Exit: records the reason, ends the block with partial credit, and hands back the
-// Hydrogen reflection request when this is not the first exit.
+// Helium reflection request when this is not the first exit.
 JNIEXPORT jstring JNICALL
 Java_com_lucent_app_LucentCore_nEmergencyExit(JNIEnv* env, jclass, jstring jreason) {
     std::lock_guard<std::mutex> lock(g_mu);
@@ -1656,13 +1721,13 @@ Java_com_lucent_app_LucentCore_nEmergencyExit(JNIEnv* env, jclass, jstring jreas
     save_state_locked();
     JW w;
     w.o().kn("id", row).kb("repeat", is_repeat)
-        .ks("body", is_repeat ? GeminiClient::build_hydrogen_exit_request(title, reason, prior) : std::string()).c();
+        .ks("body", is_repeat ? GeminiClient::build_helium_exit_request(title, reason, prior) : std::string()).c();
     return to_j(env, w.str());
 }
 
 JNIEXPORT jstring JNICALL
 Java_com_lucent_app_LucentCore_nSaveExitReflection(JNIEnv* env, jclass, jlong id, jstring jbody) {
-    const std::string reflection = GeminiClient::parse_hydrogen_text(from_j(env, jbody));
+    const std::string reflection = GeminiClient::parse_helium_text(from_j(env, jbody));
     std::lock_guard<std::mutex> lock(g_mu);
     if (!reflection.empty() && id > 0) g_db.update_emergency_exit_reflection(id, reflection);
     return to_j(env, reflection);
@@ -1945,7 +2010,7 @@ Java_com_lucent_app_LucentCore_nAppealRequest(JNIEnv* env, jclass, jstring jjson
         ? (url + (title.empty() ? "" : (" (" + title + ")")))
         : (!domain.empty() ? (domain + " - " + title) : (app + " - " + title));
     const std::string rebuttal = "Target: " + target_desc + ". User reason: " + jstr(j, "reason");
-    return to_j(env, GeminiClient::build_hydrogen_appeal_request(ctx, session_dod(), rebuttal, 0.50f));
+    return to_j(env, GeminiClient::build_helium_appeal_request(ctx, g_sched->session().description, g_sched->session().tiny_action, rebuttal, 0.50f));
 }
 
 JNIEXPORT jstring JNICALL
@@ -1981,7 +2046,7 @@ Java_com_lucent_app_LucentCore_nApplyAppeal(JNIEnv* env, jclass, jstring jjson, 
         }
     }
     const std::string cache_target = jstr(j, "cache_target");
-    g_cache.pin_allow(jstr(j, "context"), cache_target, "hydrogen", 0.94f, &g_db);
+    g_cache.pin_allow(jstr(j, "context"), cache_target, "helium", 0.94f, &g_db);
     w.o().kb("network", true).kb("approved", true).kb("whitelisted", whitelisted).ks("app", tgt.app_exe).c();
     return to_j(env, w.str());
 }
@@ -1989,7 +2054,7 @@ Java_com_lucent_app_LucentCore_nApplyAppeal(JNIEnv* env, jclass, jstring jjson, 
 JNIEXPORT jstring JNICALL
 Java_com_lucent_app_LucentCore_nGeminiEndpoints(JNIEnv* env, jclass) {
     JW w;
-    w.o().ks("decisions", GeminiClient::decisions_endpoint()).ks("hydrogen", GeminiClient::hydrogen_endpoint()).c();
+    w.o().ks("decisions", GeminiClient::decisions_endpoint()).ks("helium", GeminiClient::helium_endpoint()).c();
     return to_j(env, w.str());
 }
 

@@ -20,6 +20,23 @@ int quick_restarts(const std::wstring& cmd);
 
 // Reopens Lucent in the tray at `epoch_s`, unless it was opened before.
 bool wait_until(int64_t epoch_s);
+// Opens Lucent again now; the caller closes this one. False when it could not be started.
+bool start_again(bool to_tray);
+
+// Whether the program file was replaced since this process started.
+class NewVersion {
+public:
+    NewVersion();
+    bool check(); // once a second; true when it has just become ready
+    bool ready() const noexcept { return ready_; }
+
+private:
+    uint64_t at_start_ = 0;
+    uint64_t seen_ = 0;
+    int quiet_ = 0; // seconds without another change: the file is complete
+    bool ready_ = false;
+};
+
 // Lucent is open: a helper still waiting is not needed any more.
 void announce_opened();
 

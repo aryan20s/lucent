@@ -153,8 +153,7 @@ class MainActivity : Activity() {
             wasClosed = LucentCore.settings.closed
             changed()
         }
-        // A dialog being filled in is not covered by a card, unless the block itself is over or paused
-        if (!LucentCore.qaMode && (LucentDialog.open == 0 || s.active)) Prompts.offer(this, present = LucentDialog.open == 0)
+        if (!LucentCore.qaMode) Prompts.offer(this, present = LucentDialog.open == 0)
         val cue = if (LucentCore.settings.sightline) LucentCore.nSightline() else ""
         if (cue != lastCue) {
             lastCue = cue
@@ -220,8 +219,8 @@ class MainActivity : Activity() {
                     changed()
                 } })
             }
+            "block" -> LucentCore.shelves().find { it.id == i.getStringExtra("shelf_item") }?.let { com.lucent.app.ui.BlockComposer.fromShelf(this, it) }
             "appeal" -> i.getStringExtra("appeal")?.let { Dialogs.appeal(this, JSONObject(it)) }
-            "stop" -> if (LucentCore.session().active) Dialogs.pause(this, stop = true)
         }
     }
 

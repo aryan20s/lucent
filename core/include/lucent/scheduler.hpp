@@ -1,5 +1,6 @@
 #pragma once
 
+#include "lucent/checklist.hpp"
 #include "lucent/recurrence.hpp"
 #include "lucent/sqlite_store.hpp"
 #include "lucent/types.hpp"
@@ -32,8 +33,10 @@ struct ActiveSession {
     std::string habit_anchor;          // Trigger label when started from a habit reminder
     std::string title;
     std::string context_cluster;       // Clean task title/cluster (without " (5 min)" suffix) for cache & Guard
-    std::string definition_of_done;
-    std::string tiny_action;
+    std::string description;           // the task's, for Tier 3 and Tier 4
+    std::string tiny_action;           // the step to do now: follows the checklist
+    std::vector<ChecklistItem> checklist; // the task's steps with this block's ticks
+    std::string pickup;                // the next step noted when pausing; gone with the session
     std::string launch_target;
     MatchRules allowed;                // Per-block whitelist synced from TaskBlock::allowed
     LifeBucket bucket = LifeBucket::Work;
@@ -43,6 +46,7 @@ struct ActiveSession {
     int remaining_seconds = 0;
     int elapsed_seconds = 0;
     int64_t started_epoch_s = 0;
+    std::string used_start;            // the scheduled start this block used up early; cancelling gives it back
 };
 
 // A Focused or Lockdown block whose time is not up yet: nothing else may take its place.
@@ -50,9 +54,15 @@ inline bool session_is_strict(const ActiveSession& s) noexcept {
     return s.active && !s.soft_ended &&
            (s.strictness == Strictness::L2_Focused || s.strictness == Strictness::L3_Lockdown);
 }
-// A Lockdown block whose time is not up yet: only Emergency Exit ends it early.
+// A Lockdown block whose time is not up yet: after its first minute only Emergency Exit ends it early.
 inline bool session_is_locked(const ActiveSession& s) noexcept {
     return session_is_strict(s) && s.strictness == Strictness::L3_Lockdown;
+}
+// A block started by accident can be cancelled: a Gentle one at any time, a strict one in its first minute,
+// so that cancelling is no way around Emergency Exit.
+inline constexpr int kCancelStrictSec = 60;
+inline bool session_can_cancel(const ActiveSession& s) noexcept {
+    return s.active && !s.soft_ended && (!session_is_strict(s) || s.elapsed_seconds < kCancelStrictSec);
 }
 // Whether the guard judges apps and sites for `s`: Lockdown always, Focused while a Work block runs.
 inline bool session_guards(const ActiveSession& s) noexcept {
@@ -137,7 +147,12 @@ public:
                       Strictness strictness, int duration_minutes,
                       const PadConfig& pad, bool tiny_5min, int64_t now_epoch_s,
                       const std::string& source_kind = "ad_hoc",
-                      const std::string& habit_anchor = "");
+                      const std::string& habit_anchor = "",
+                      const std::string& more_steps = "");
+    // The checklist of the running block. Ticks and added lines are gone when it ends.
+    void toggle_step(size_t index);
+    void add_step(const std::string& text);
+    void refresh_steps(const TaskBlock& t); // the task was edited: ticks stay with their step
     bool pause() noexcept;                         // false: a Lockdown block does not pause
     void resume() noexcept;
     void extend_minutes(int minutes) noexcept;
@@ -148,6 +163,9 @@ public:
     // after the last one; completing a habit does not.
     std::vector<ReminderEvent> complete_block(int64_t now_epoch_s);
     void stop_active(int64_t now_epoch_s = 0, bool log_partial = true);
+    // Ends a block that was not meant to run: not completed, and a start still to come today reminds again.
+    // Time from 3 minutes on is logged, as for any stopped block. False: session_can_cancel() says no.
+    bool cancel_active(int64_t now_epoch_s);
 
     // Park & Close: today's unfinished one-off Work blocks move to the same time a day later. Repeating
     // ones keep their time and still remind today.

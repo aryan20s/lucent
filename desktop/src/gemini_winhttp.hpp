@@ -14,7 +14,7 @@ public:
     static std::string api_key_from_config();
     static bool has_api_key();
 
-    // Sends a POST JSON request to Google Gemini API (Decisions or Hydrogen) via native WinHTTP
+    // Sends a POST JSON request to Google Gemini API (Decisions or Helium) via native WinHTTP
     // Authenticates with the `x-goog-api-key` header and returns body only on HTTP 2xx.
     static std::optional<std::string> post_json(const std::string& full_url, const std::string& json_body);
 };

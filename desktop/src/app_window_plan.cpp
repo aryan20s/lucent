@@ -184,7 +184,7 @@ void AppWindow::plan_toggle(const std::string& id) {
     } else if (plan_picks_.size() >= kMaxPicks) {
         plan_msg_ = L"Three is enough for one day. Unselect one first.";
     } else {
-        plan_picks_.push_back({id, std::clamp(item->minutes, 5, 240), 0});
+        plan_picks_.push_back({id, std::clamp(item->minutes, 5, 480), 0});
     }
     refresh_plan();
     ask_plan_step();
@@ -196,6 +196,13 @@ void AppWindow::plan_time_edited() {
     const int minute = t.size() >= 4 ? minute_of_day(t) : -1;
     if (minute < 0) return; // still typing
     for (auto& p : plan_picks_) if (p.id == plan_time_id_) p.at = Planner::next_at(minute, now_epoch());
+    refresh_plan();
+}
+
+void AppWindow::plan_minutes_edited() {
+    const int m = std::atoi(typed(in_plan_minutes_).c_str());
+    if (m < 5 || m > 480) return; // still typing; the last good length stays
+    for (auto& p : plan_picks_) if (p.id == plan_minutes_id_) p.minutes = m;
     refresh_plan();
 }
 
@@ -390,16 +397,33 @@ float AppWindow::draw_plan_rows(float l, float y, float r) {
         draw_button_dyn(del, L"×", "px_" + it.id, 6, [this, it]() { drop_item(it); });
         float right = del.left - kLargeSpacing;
         if (on) {
-            constexpr float bw = 40.0f;
-            float x = right - bw * 4.0f - 4.0f * 3.0f;
+            constexpr float bw = 40.0f, cw = 62.0f;
+            float x = right - cw - (bw + 4.0f) * 4.0f;
             const float seg = x;
+            const bool typing = plan_minutes_id_ == it.id && focused_field_ == TextFieldId::PlanMinutes;
+            const bool usual = std::find(std::begin(kPlanMinutes), std::end(kPlanMinutes), pick->minutes) != std::end(kPlanMinutes);
             for (const int m : kPlanMinutes) {
-                draw_button_dyn(centered_in_row(head, x + bw, bw, kRowButtonH), std::to_wstring(m), "pm_" + std::to_string(m) + it.id, pick->minutes == m ? 5 : 0,
+                draw_button_dyn(centered_in_row(head, x + bw, bw, kRowButtonH), std::to_wstring(m), "pm_" + std::to_string(m) + it.id, pick->minutes == m && !typing ? 5 : 0,
                                 [this, id = it.id, m]() {
+                    if (focused_field_ == TextFieldId::PlanMinutes) focused_field_ = TextFieldId::None;
                     for (auto& p : plan_picks_) if (p.id == id) p.minutes = m;
                     refresh_plan();
                 });
                 x += bw + 4.0f;
+            }
+            // Any other length, for today only: what is saved with the item stays
+            const D2D1_RECT_F mr = centered_in_row(head, right, cw, kRowButtonH);
+            if (typing) {
+                draw_suffix_field(mr, TextFieldId::PlanMinutes, in_plan_minutes_, L"min");
+            } else {
+                draw_button_dyn(mr, usual ? std::wstring(L"Custom") : std::to_wstring(pick->minutes) + L" min", "pmc_" + it.id, usual ? 0 : 5,
+                                [this, id = it.id, m = pick->minutes]() {
+                    plan_minutes_id_ = id;
+                    in_plan_minutes_ = std::to_wstring(m);
+                    focused_field_ = TextFieldId::PlanMinutes;
+                    focused_btn_hash_ = 0;
+                    select_all_text();
+                });
             }
             // The time is a button that turns into a field
             const std::string time = nth < plan_slots_.size() ? slot_text(plan_slots_[nth], now_epoch()) : std::string();
@@ -473,7 +497,7 @@ bool AppWindow::plan_key(WPARAM vk, bool shift) {
         caret_to_end();
     } else if (vk == VK_RETURN || (vk == VK_SPACE && f == TextFieldId::None)) {
         if (f == TextFieldId::PlanStep) save_plan_step();
-        else if (f == TextFieldId::PlanTime) focused_field_ = TextFieldId::None;
+        else if (f == TextFieldId::PlanTime || f == TextFieldId::PlanMinutes) focused_field_ = TextFieldId::None;
         else if (f == TextFieldId::Capture && blank(in_capture_)) { focused_field_ = TextFieldId::None; focused_btn_hash_ = hash_cstr("pl_start"); }
         else if (f != TextFieldId::None) capture_enter();
         else if (const auto b = std::find_if(buttons_.begin(), buttons_.end(), [&](const HitButton& x) { return x.enabled && x.hash == focused_btn_hash_; });
@@ -576,7 +600,11 @@ float AppWindow::draw_todo_card(D2D1_RECT_F view, float y) {
     const size_t shown = std::min(todo_items_.size(), kTodoRows);
     const bool more = todo_items_.size() > shown;
     const float capture_h = kLabelRow + kFieldRowH + (blank(in_capture_) ? 0.0f : kMediumSpacing + kLabelRow + kFieldRowH);
-    const float rows_h = static_cast<float>(shown) * (kPlanRowH + kRowGap);
+    float rows_h = static_cast<float>(shown) * (kPlanRowH + kRowGap);
+    constexpr float kOpenPad = 10.0f;
+    const float steps_w = view.right - view.left - kCardPadding * 2.0f - 88.0f;
+    const auto open_h = [&](const PlanItem& it, const std::vector<std::string>& steps) { return steps_open_ == it.id ? std::max(kRowButtonH, step_lines_height(steps, steps_w)) + kOpenPad : 0.0f; };
+    for (size_t i = 0; i < shown; ++i) rows_h += open_h(todo_items_[i], checklist::steps_of(todo_items_[i].step, todo_items_[i].more));
     const D2D1_RECT_F c = D2D1::RectF(view.left, y, view.right, y + kCardHeaderH + capture_h + (shown > 0 ? kLargeSpacing + rows_h - kRowGap : 0.0f) + (more ? 26.0f : 0.0f) + kCardPadding);
     draw_glass_card(c);
     draw_text(L"To Do", card_title_band(c, c.left + kCardPadding, c.right - kCardPadding), fmt_h2_.Get(), kTextPrimary);
@@ -585,20 +613,30 @@ float AppWindow::draw_todo_card(D2D1_RECT_F view, float y) {
     float cy = draw_capture(l, c.top + kCardHeaderH, r) + kLargeSpacing;
     for (size_t i = 0; i < shown; ++i) {
         const PlanItem it = todo_items_[i];
+        const auto steps = checklist::steps_of(it.step, it.more);
         const D2D1_RECT_F row = D2D1::RectF(l, cy, r, cy + kPlanRowH);
-        draw_glass_well(row, false, kCornerRadius);
+        const float below = open_h(it, steps);
+        draw_glass_well(D2D1::RectF(l, cy, r, row.bottom + below), false, kCornerRadius);
         const D2D1_RECT_F del = centered_in_row(row, row.right - kRowPadX, kRowButtonH, kRowButtonH);
         const D2D1_RECT_F go = centered_in_row(row, del.left - kRowBtnGap, 58.0f, kRowButtonH);
         const D2D1_RECT_F five = centered_in_row(row, go.left - kRowBtnGap, 54.0f, kRowButtonH);
         draw_button_dyn(del, L"×", "tx_" + it.id, 6, [this, it]() { drop_item(it); });
         draw_button_dyn(go, L"Start", "tw_" + it.id, 0, [this, it]() { start_item(it, false); });
         draw_button_dyn(five, L"5 min", "tv_" + it.id, 0, [this, it]() { start_item(it, true); });
-        const float tr = five.left - kLargeSpacing, tx = row.left + kRowPadX;
+        const bool narrow = r - l < 480.0f;
+        const D2D1_RECT_F stp = centered_in_row(row, five.left - kRowBtnGap, narrow ? 40.0f : 74.0f, kRowButtonH);
+        if (steps.empty()) draw_button_dyn(stp, narrow ? L"+" : L"Steps…", "stp_" + it.id, 0, [this, it]() { edit_plan_item(it); });
+        else draw_steps_button(stp, it.id, steps.size(), narrow);
+        if (below > 0.0f) {
+            draw_step_lines(l + 8.0f, row.bottom, r - 80.0f, steps);
+            draw_button_dyn(D2D1::RectF(r - kRowPadX - 56.0f, row.bottom, r - kRowPadX, row.bottom + kRowButtonH), L"Edit…", "ty_" + it.id, 0, [this, it]() { edit_plan_item(it); });
+        }
+        const float tr = stp.left - kLargeSpacing, tx = row.left + kRowPadX;
         draw_text(to_wide(it.title), D2D1::RectF(tx, row.top + 7.0f, tr, row.top + 27.0f), fmt_body_.Get(), kTextPrimary);
         const float nw = std::ceil(measure_text_w(to_wide(it.note), fmt_small_.Get())) + 14.0f;
         draw_text(to_wide(it.note), D2D1::RectF(tx, row.top + 27.0f, std::min(tr, tx + nw), row.top + 45.0f), fmt_small_.Get(), it.due_day.empty() ? kTextMuted : kAccentAmber);
         if (!it.step.empty() && tx + nw < tr) draw_text(to_wide(it.step), D2D1::RectF(tx + nw, row.top + 27.0f, tr, row.top + 45.0f), fmt_small_.Get(), kTextMuted);
-        cy = row.bottom + kRowGap;
+        cy = row.bottom + below + kRowGap;
     }
     if (more) {
         draw_text(std::to_wstring(todo_items_.size() - shown) + L" more in Plan Today", D2D1::RectF(l, cy, r, cy + 18.0f), fmt_small_.Get(), kTextMuted);
@@ -645,6 +683,14 @@ void AppWindow::finish_block(bool done) {
     dispatch_reminders(after);
 }
 
+void AppWindow::cancel_block() {
+    const int minutes = sched_.session().elapsed_seconds >= 180 ? sched_.session().elapsed_seconds / 60 : 0; // logged from 3 min on
+    if (!sched_.cancel_active(now_epoch())) return;
+    pause_until_s_ = 0;
+    reload_cache();
+    show_toast(minutes > 0 ? L"Block cancelled. Its " + std::to_wstring(minutes) + L" min still count." : std::wstring(L"Block cancelled"));
+}
+
 void AppWindow::pause_for(int minutes) {
     if (!sched_.pause()) {
         show_toast(L"A Lockdown block cannot be paused.");
@@ -655,14 +701,13 @@ void AppWindow::pause_for(int minutes) {
     request_redraw();
 }
 
-void AppWindow::open_pause(bool stop) {
+void AppWindow::open_pause() {
     if (session_is_locked(sched_.session())) {
         show_toast(L"A Lockdown block cannot be paused.");
         return;
     }
     if (in_tray_) restore_from_tray();
     open_modal(ModalKind::PauseBlock);
-    pause_stops_ = stop;
     pause_minutes_ = 10;
     in_pause_note_ = to_wide(first_step(sched_.session().tiny_action));
     focused_field_ = TextFieldId::PauseNote;
@@ -705,10 +750,10 @@ void AppWindow::prompt_block_end() {
     c.repeat_sec = 30;
     const auto extend = [this]() { sched_.extend_minutes(15); };
     const auto done = [this]() { finish_block(true); };
-    const auto open = [this]() { open_pause(/*stop=*/true); };
+    const auto stop = [this]() { finish_block(false); };
     if (s.task_id.empty()) show_prompt(std::move(c), {{L"Done", done}, {L"Extend 15 min", extend}});
-    else if (s.tiny_mode) show_prompt(std::move(c), {{L"Keep Going 15 min", extend}, {L"Enough for Now", [this]() { finish_block(false); }}, {L"All Finished", done}});
-    else show_prompt(std::move(c), {{L"Done", done}, {L"Extend 15 min", extend}, {L"Not Finished", open}});
+    else if (s.tiny_mode) show_prompt(std::move(c), {{L"Keep Going 15 min", extend}, {L"Enough for Now", stop}, {L"All Finished", done}});
+    else show_prompt(std::move(c), {{L"Done", done}, {L"Extend 15 min", extend}, {L"Not Finished", stop}});
 }
 
 void AppWindow::prompt_paused() {
@@ -722,7 +767,7 @@ void AppWindow::prompt_paused() {
     c.repeat_sec = 60;
     show_prompt(std::move(c), {{L"Resume", [this]() { pause_until_s_ = 0; sched_.resume(); }},
                                {L"5 More Minutes", [this]() { pause_until_s_ = now_epoch() + 300; }},
-                               {L"Stop for Now", [this]() { open_pause(/*stop=*/true); }}});
+                               {L"Stop for Now", [this]() { finish_block(false); }}});
 }
 
 void AppWindow::prompt_what_next() {
@@ -744,12 +789,7 @@ void AppWindow::prompt_what_next() {
     if (next) b.emplace_back(L"Start Next", [this, n = *next]() { start_next(n, false); });
     else b.emplace_back(L"Choose Next…", [this]() { open_plan(false); });
     if (fun) {
-        b.emplace_back(L"Open Shelf Item", [this, item = *idea]() {
-            start_session([this, item]() {
-                return sched_.start_ad_hoc(item.title, item.tiny_action, item.launch_target, item.bucket, Strictness::L1_Gentle,
-                                           item.est_minutes, settings_.default_pad, false, now_epoch(), "shelf");
-            }, item.launch_target);
-        });
+        b.emplace_back(L"Create Block…", [this, item = *idea]() { open_block_from(item); });
     }
     b.emplace_back(L"Free Time", [this]() { free_time(); });
     show_prompt(std::move(c), std::move(b));

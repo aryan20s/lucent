@@ -23,6 +23,7 @@ add_library(lucent_core STATIC
     src/sqlite_store.cpp
     src/activity_files.cpp
     src/scheduler.cpp
+    src/checklist.cpp
     src/planner.cpp
     src/recurrence.cpp
     src/activity.cpp

@@ -8,20 +8,22 @@ namespace lucent {
 
 // Pure C++20 JSON payload builders, config token parser, and response parsers for:
 //  - Gemini Decisions API (v1beta, model: gemini-decision-2, zero output tokens)
-//  - Gemini 4 Hydrogen (model: gemini-4-hydrogen, multimodal reasoning for appeals & repeat exits)
+//  - Gemini Helium (model: gemini-helium, multimodal reasoning for appeals & repeat exits)
 class GeminiClient {
 public:
     static std::string decisions_endpoint();
     static std::string decisions_model();
-    static std::string hydrogen_endpoint();
-    static std::string hydrogen_model();
+    static std::string helium_endpoint();
+    static std::string helium_model();
 
     // Extracts Gemini API token from a local config file (INI/key=value or simple JSON)
     static std::string parse_api_key_from_config(const std::string& config_contents);
 
+    // `description` is what the user wrote about the task and `step` what they are on; either may be empty.
     static std::string build_guard_decision_request(
         const std::string& task_title,
-        const std::string& definition_of_done,
+        const std::string& description,
+        const std::string& step,
         const std::string& url_or_app,
         const std::string& window_title);
 
@@ -31,14 +33,15 @@ public:
         const std::string& evidence_summary,
         const std::string& base64_screenshot_png = "");
 
-    static std::string build_hydrogen_appeal_request(
+    static std::string build_helium_appeal_request(
         const std::string& task_title,
-        const std::string& definition_of_done,
+        const std::string& description,
+        const std::string& step,
         const std::string& user_rebuttal,
         float prior_confidence,
         const std::string& base64_screenshot_png = "");
 
-    static std::string build_hydrogen_exit_request(
+    static std::string build_helium_exit_request(
         const std::string& task_title,
         const std::string& justification,
         const std::vector<EmergencyExitRecord>& prior_exits);
@@ -54,10 +57,10 @@ public:
 
     static VerificationResult parse_verification_response(
         const std::string& json_body,
-        bool is_hydrogen_appeal);
+        bool is_helium_appeal);
 
-    // Extracts the generated text reflection from a Gemini 4 Hydrogen generateContent response
-    static std::string parse_hydrogen_text(const std::string& json_body);
+    // Extracts the generated text reflection from a Gemini Helium generateContent response
+    static std::string parse_helium_text(const std::string& json_body);
 
     static std::string json_escape(const std::string& s);
 };

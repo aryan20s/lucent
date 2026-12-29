@@ -29,6 +29,7 @@ class TodayPage(host: MainActivity) : Page(host) {
     private var meter: MeterView? = null
     private var shownRunning: Boolean? = null
     private var shownActive: Boolean? = null
+    private var shownCancel = false
 
     override fun build(): View {
         val ctx = host
@@ -36,6 +37,7 @@ class TodayPage(host: MainActivity) : Page(host) {
         val s = LucentCore.session()
         shownRunning = s.running
         shownActive = s.active
+        shownCancel = s.canCancel
         val (waiting, next) = LucentCore.todo()
         guardNotice()?.let { content.addView(it) }
         content.addView(hero(s, next))
@@ -47,7 +49,7 @@ class TodayPage(host: MainActivity) : Page(host) {
 
     override fun tick(s: SessionState) {
         // A state change (paused elsewhere, block ended) redraws; otherwise only the clock moves
-        if (s.active != shownActive || (s.active && s.running != shownRunning)) {
+        if (s.active != shownActive || (s.active && (s.running != shownRunning || s.canCancel != shownCancel))) {
             host.refresh()
             return
         }
@@ -89,6 +91,7 @@ class TodayPage(host: MainActivity) : Page(host) {
             left.addView(Ui.line(ctx, "${LucentCore.strictLabel(s.strict)}    $meta", TextType.Small, R.color.text_muted))
             left.addView(Ui.text(ctx, s.title, TextType.H1).apply { setPadding(0, ctx.px(6), 0, 0) })
             val sub = when {
+                s.allTicked -> "All steps are done"
                 s.tinyAction.isNotEmpty() -> "Next step: ${s.tinyAction}"
                 s.launchTarget.isNotEmpty() -> s.launchTarget
                 else -> "Focus session in progress"
@@ -107,20 +110,30 @@ class TodayPage(host: MainActivity) : Page(host) {
             meter = m
             card.addView(m, Ui.lp().apply { topMargin = ctx.px(14); bottomMargin = ctx.px(14) })
 
+            if (s.checklist.isNotEmpty() && s.source != "habit") {
+                card.addView(ChecklistView(ctx) { host.refresh() }.show(s).view, Ui.lp().apply { bottomMargin = ctx.px(12) })
+            }
+
             // Lockdown is neither paused nor shortened; Emergency Exit is its one way out
             if (!s.isLocked) card.addView(Ui.buttonRow(ctx, listOf(
                 Ui.button(ctx, if (s.running) "Pause" else "Resume") {
-                    if (s.running) Dialogs.pause(host, stop = false) else { LucentCore.nTogglePause(); host.changed() }
+                    if (s.running) Dialogs.pause(host) else { LucentCore.nTogglePause(); host.changed() }
                 },
                 Ui.button(ctx, "Adjust…") { Dialogs.adjust(host) }
             )))
             val actions = mutableListOf<View>()
+            if (s.canCancel) actions.add(Ui.button(ctx, "Cancel", Btn.Neutral, ButtonSize.Regular) {
+                val kept = LucentCore.nCancel()
+                host.changed()
+                if (kept > 0) host.toast("Block cancelled. Its $kept min still count.")
+                else if (kept == 0) host.toast("Block cancelled")
+            })
             if (s.isLocked) actions.add(Ui.button(ctx, "Emergency Exit…", Btn.Neutral, ButtonSize.Regular) { Dialogs.emergencyExit(host) })
-            else actions.add(Ui.button(ctx, "Complete Block", if (s.launchTarget.isEmpty()) Btn.Primary else Btn.Neutral, ButtonSize.Regular) {
+            else actions.add(Ui.button(ctx, "Complete Block", if (s.launchTarget.isEmpty() || s.allTicked) Btn.Primary else Btn.Neutral, ButtonSize.Regular) {
                 completeBlock(host)
             })
             if (s.launchTarget.isNotEmpty()) {
-                actions.add(Ui.button(ctx, "Open Target", Btn.Primary, ButtonSize.Regular) {
+                actions.add(Ui.button(ctx, "Open Target", if (s.allTicked) Btn.Neutral else Btn.Primary, ButtonSize.Regular) {
                     if (!IntentLauncher.launch(ctx, s.launchTarget)) host.toast("Could not open target. Check the address or app.")
                 })
             }
@@ -139,6 +152,7 @@ class TodayPage(host: MainActivity) : Page(host) {
             card.addView(Ui.text(ctx, if (next != null) "Up next, ${next.whenText}" else "Nothing is waiting. Plan something small.", TextType.Small, R.color.text_secondary)
                 .apply { setPadding(0, ctx.px(4), 0, 0) })
             card.addView(MeterView(ctx, 0f, ctx.col(R.color.accent_cyan)), Ui.lp().apply { topMargin = ctx.px(14); bottomMargin = ctx.px(14) })
+            next?.item?.takeIf { it.steps.size > 1 }?.let { card.addView(StepLines.view(ctx, it.steps), Ui.lp().apply { bottomMargin = ctx.px(12) }) }
             card.addView(Ui.buttonRow(ctx, listOfNotNull(
                 Ui.button(ctx, "Plan Today…", if (next == null) Btn.Primary else Btn.Neutral, ButtonSize.Regular) { host.openPlan() },
                 next?.let { n -> Ui.button(ctx, "Start", Btn.Primary, ButtonSize.Regular) { startItem(n.item, n.timed, false) } }
@@ -157,6 +171,25 @@ class TodayPage(host: MainActivity) : Page(host) {
         }
     }
 
+    /** "4 ▾": opens the steps below its row. */
+    private fun stepsButton(id: String, n: Int): View = Ui.button(host, "$n " + if (stepsOpen == id) "▴" else "▾") {
+        stepsOpen = if (stepsOpen == id) "" else id
+        host.refresh()
+    }.apply { contentDescription = Ui.count(n, "step", "steps") }
+
+    private fun openSteps(steps: List<String>, item: PlanItem?): View {
+        val ctx = host
+        val box = StepLines.view(ctx, steps).apply { setPadding(ctx.px(12), 0, ctx.px(12), ctx.px(10)) }
+        if (item != null) box.addView(Ui.gapTop(Ui.buttonRow(ctx, listOf(
+            Ui.button(ctx, "Edit…") { editItem(item) }, Ui.button(ctx, "5 min") { startItem(item, false, true) })), ctx, 8))
+        return box
+    }
+
+    private fun editItem(item: PlanItem) {
+        if (item.isTask) LucentCore.task(item.id)?.let { BlockComposer.open(host, it) }
+        else LucentCore.shelves().find { it.id == item.id }?.let { Dialogs.shelfItem(host, it, it.shelf) }
+    }
+
     private fun todoCard(items: List<PlanItem>): View {
         val ctx = host
         val card = Ui.card(ctx, "To Do")
@@ -164,13 +197,14 @@ class TodayPage(host: MainActivity) : Page(host) {
         for (it in items.take(TODO_ROWS)) {
             val sub = it.note + if (it.step.isEmpty()) "" else "    " + it.step
             card.addView(Ui.row(ctx, it.title, sub, listOf(
-                Ui.button(ctx, "5 min") { startItem(it, false, true) },
+                if (it.steps.isEmpty()) Ui.button(ctx, "Steps…") { editItem(it) } else stepsButton(it.id, it.steps.size),
                 Ui.button(ctx, "Start") { startItem(it, false, false) },
                 Ui.button(ctx, "×", Btn.Flat, ButtonSize.Icon) {
                     if (it.isTask) LucentCore.nDeleteTask(it.id) else LucentCore.nDeleteShelf(it.id)
                     host.deleted("${it.title} deleted")
                 }.apply { contentDescription = "Delete ${it.title}" }
             )))
+            if (stepsOpen == it.id) card.addView(openSteps(it.steps, it))
         }
         if (items.size > TODO_ROWS) card.addView(Ui.text(ctx, "${items.size - TODO_ROWS} more in Plan Today", TextType.Small, R.color.text_muted))
         return card
@@ -203,11 +237,13 @@ class TodayPage(host: MainActivity) : Page(host) {
                 }
             }
             val title = t.title
-            val row = Ui.row(ctx, title, Ui.span(start, dur), trailing,
+            val listed = !active && t.steps.size > 1 // a running block's steps are above, with their ticks
+            val row = Ui.row(ctx, title, Ui.span(start, dur), if (listed) listOf(stepsButton(t.id, t.steps.size)) + trailing else trailing,
                 titleColor = if (done) R.color.text_muted else R.color.text_primary) { BlockComposer.open(host, t) }
             if (active) row.background = Ui.ripple(ctx, Ui.round(ctx, 0x2E5CD4FF, 0x665CD4FF, Dims.RADIUS))
             row.contentDescription = "$title, ${Ui.span(start, dur)}. Edit"
             card.addView(row)
+            if (listed && stepsOpen == t.id) card.addView(openSteps(t.steps, null))
         }
         return card
     }
@@ -240,8 +276,7 @@ class TodayPage(host: MainActivity) : Page(host) {
         }
         val row = Ui.hbox(ctx)
         row.addView(Ui.buttonRow(ctx, listOf(
-            Ui.button(ctx, "Open") { startShelf(host, item, false) },
-            Ui.button(ctx, "5 min") { startShelf(host, item, true) },
+            Ui.button(ctx, "Create Block…") { BlockComposer.fromShelf(host, item) },
             Ui.button(ctx, "↻", size = ButtonSize.Icon) { suggestionIndex++; host.refresh() }.apply { contentDescription = "Another suggestion" }
         )), Ui.lp(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
         row.addView(Ui.button(ctx, "Hide") { suggestionHidden = true; host.refresh() })
@@ -251,6 +286,7 @@ class TodayPage(host: MainActivity) : Page(host) {
 
     companion object {
         private const val TODO_ROWS = 4
+        private var stepsOpen = "" // the task whose steps are open
         var suggestionIndex = 0
         var suggestionHidden = false
 
@@ -267,11 +303,11 @@ class TodayPage(host: MainActivity) : Page(host) {
             Reminders.dispatch(host, com.lucent.app.ReminderData.list(after))
         }
 
-        /** Starts a shelf item as a session that counts as its shelf's life bucket. */
-        fun startShelf(host: MainActivity, item: ShelfItem, tiny: Boolean) {
+        /** Starts a shelf item for 5 minutes, as a session that counts as its shelf's life bucket. */
+        fun startShelf(host: MainActivity, item: ShelfItem) {
             Dialogs.afterBlock(host, LucentCore.session().isStrict) {
                 LucentCore.startAdHoc(item.title, item.tinyAction, item.launchTarget, item.bucket,
-                    if (tiny) 5 else item.estMinutes, tiny, source = "shelf")
+                    5, true, source = "shelf", steps = item.steps)
                 if (item.launchTarget.isNotEmpty()) IntentLauncher.launch(host, item.launchTarget)
                 host.selectTab(MainActivity.TAB_TODAY)
                 host.changed()

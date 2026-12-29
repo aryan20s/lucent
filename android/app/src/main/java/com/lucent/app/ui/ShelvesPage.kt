@@ -72,7 +72,7 @@ class ShelvesPage(host: MainActivity) : Page(host) {
                     host.refresh()
                 }.apply { contentDescription = "Next episode or step" })
             }
-            actions.add(Ui.button(ctx, "5 min") { TodayPage.startShelf(host, it, true) })
+            actions.add(Ui.button(ctx, "5 min") { TodayPage.startShelf(host, it) })
             actions.add(Ui.button(ctx, "Open") {
                 if (it.launchTarget.isEmpty()) host.toast("No link or app configured for this item.")
                 else if (!IntentLauncher.launch(ctx, it.launchTarget)) host.toast("Could not open target. Check the address or app.")

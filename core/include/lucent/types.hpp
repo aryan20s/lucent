@@ -116,7 +116,7 @@ struct TaskBlock {
     std::string end_time = "17:30";
     int duration_minutes = 60;
     std::string title;
-    std::string definition_of_done;
+    std::string description;          // what the task involves, in the user's words; Tier 3 and Tier 4 read it
     std::string context_cluster = "general";
     Strictness strictness = Strictness::L2_Focused;
     PadConfig pad{};
@@ -140,6 +140,7 @@ struct TaskBlock {
     std::string last_completed_day;   // YYYY-MM-DD logical day bucket when repeating block was last completed
     MatchRules allowed;               // Per-block whitelist: what Focused and Lockdown always let through
     std::string due_day;              // YYYY-MM-DD it has to be finished by, or empty
+    std::string steps;                // the steps after tiny_action, one a line (checklist.hpp)
 };
 
 inline bool task_is_repeating(const TaskBlock& t) noexcept {
@@ -211,6 +212,7 @@ struct ShelfItem {
     std::string tiny_action;
     bool completed = false;
     std::string due_day;              // YYYY-MM-DD, or empty
+    std::string steps;                // the steps after tiny_action, one a line
 };
 
 struct UsageSpan {
@@ -466,7 +468,7 @@ struct GuardEntry {
     std::string target; // URL / domain + title
     GuardVerdict verdict = GuardVerdict::Allow;
     float confidence = 0.95f;
-    std::string source = "cache"; // tier0-rule | cache | decision-2 | hydrogen | offline
+    std::string source = "cache"; // tier0-rule | cache | decision-2 | helium | offline
     std::string category = "study_research";
     bool pinned = false;
 };

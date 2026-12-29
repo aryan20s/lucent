@@ -17,7 +17,7 @@ namespace lucent {
 struct GuardDecision {
     GuardVerdict verdict = GuardVerdict::Allow;
     float confidence = 1.0f;
-    std::string source = "local-allow"; // system | utility-unlock | task-whitelist | quota | quota-focus | tier0-drift | cache | decision-2 | hydrogen | offline | local-allow
+    std::string source = "local-allow"; // system | utility-unlock | task-whitelist | quota | quota-focus | tier0-drift | cache | decision-2 | helium | offline | local-allow
     std::string reason;
     std::string matched_service_id;
     std::string matched_service_name;

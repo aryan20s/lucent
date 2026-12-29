@@ -23,6 +23,9 @@ public:
     bool create(HINSTANCE hInstance, ID2D1Factory* d2d, IDWriteFactory* dwrite, std::function<void()> on_click);
     void destroy();
     void set_visible(bool visible, bool immediate = false);
+    // Windows can drop a topmost window behind normal ones and leave its topmost style set.
+    // Raises the shown pill again when that happened, without taking focus; otherwise moves nothing.
+    void keep_on_top();
     void update_content(const std::wstring& title, const std::wstring& timing, bool is_active, bool is_running);
     D2D1_RECT_F pill_rect_dip() const noexcept;
 
@@ -31,6 +34,7 @@ private:
     void repaint() override { render_layered(); }
     void remeasure_layout();
     void position_corner();
+    bool behind_normal_window() const noexcept;
     void step_animation();
     void render_layered();
     void draw_pill(ID2D1RenderTarget* rt);

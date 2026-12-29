@@ -106,7 +106,9 @@ data class TaskItem(
     val firstDay: String,
     val repeatLabel: String,
     val today: Occurrence?,
-    val nextLabel: String
+    val nextLabel: String,
+    val steps: List<String> = emptyList(),
+    val description: String = ""
 ) {
     val repeating: Boolean get() = rule.freq != 0
 
@@ -126,11 +128,14 @@ data class TaskItem(
                     Occurrence(it.optInt("start"), it.optInt("dur"), it.optBoolean("moved"), it.optString("series_day"),
                         it.optString("day"), it.optLong("epoch"))
                 },
-                nextLabel = o.optString("next_label")
+                nextLabel = o.optString("next_label"), steps = strings(o.optJSONArray("steps")), description = o.optString("description")
             )
         }
     }
 }
+
+/** A JSON array of strings. */
+fun strings(a: JSONArray?): List<String> = if (a == null) emptyList() else (0 until a.length()).map { a.getString(it) }
 
 /** One block occurrence on a calendar day. */
 data class AgendaItem(
@@ -158,13 +163,14 @@ data class ShelfItem(
     val launchTarget: String,
     val tinyAction: String,
     val due: String,
-    val dueLabel: String
+    val dueLabel: String,
+    val steps: List<String> = emptyList()
 ) {
     companion object {
         fun from(o: JSONObject) = ShelfItem(
             o.optString("id"), o.optInt("shelf"), o.optInt("bucket"), o.optString("title"), o.optInt("est", 25),
             o.optString("energy"), o.optString("progress"), o.optString("launch"), o.optString("tiny"),
-            o.optString("due"), o.optString("due_label")
+            o.optString("due"), o.optString("due_label"), strings(o.optJSONArray("steps"))
         )
     }
 }
@@ -172,11 +178,13 @@ data class ShelfItem(
 /** Something to do that has no time today: an unfinished block of an earlier day, or a Work shelf item. */
 data class PlanItem(
     val id: String, val isTask: Boolean, val title: String, val step: String, val launch: String,
-    val minutes: Int, val due: String, val note: String, val bucket: Int
+    val minutes: Int, val due: String, val note: String, val bucket: Int,
+    val steps: List<String> = emptyList()
 ) {
     companion object {
         fun from(o: JSONObject) = PlanItem(o.optString("id"), o.optBoolean("task"), o.optString("title"), o.optString("step"),
-            o.optString("launch"), o.optInt("minutes", 25), o.optString("due"), o.optString("note"), o.optInt("bucket"))
+            o.optString("launch"), o.optInt("minutes", 25), o.optString("due"), o.optString("note"), o.optInt("bucket"),
+            strings(o.optJSONArray("steps")))
 
         fun list(a: JSONArray?): List<PlanItem> = if (a == null) emptyList() else (0 until a.length()).map { from(a.getJSONObject(it)) }
     }
@@ -260,8 +268,15 @@ data class SessionState(
     val remainingSec: Int = 0,
     val totalSec: Int = 0,
     val elapsedSec: Int = 0,
-    val pad: PadTuning = PadTuning()
+    val pad: PadTuning = PadTuning(),
+    val checklist: List<Check> = emptyList(),
+    val nextStep: Int = -1, // the one to do now
+    val canCancel: Boolean = false // Gentle at any time, a strict block in its first minute
 ) {
+    data class Check(val text: String, val done: Boolean)
+
+    val allTicked: Boolean get() = checklist.isNotEmpty() && checklist.all { it.done }
+
     /** A Focused or Lockdown block whose time is not up: nothing else may take its place. */
     val isStrict: Boolean get() = active && !softEnded && (strict == 2 || strict == 3)
 
@@ -273,7 +288,9 @@ data class SessionState(
             o.optBoolean("active"), o.optBoolean("running"), o.optBoolean("tiny"), o.optBoolean("soft_ended"),
             o.optString("task_id"), o.optString("source"), o.optString("title"), o.optString("context"),
             o.optString("tiny_action"), o.optString("launch"), o.optInt("bucket"), o.optInt("strict", 1),
-            o.optInt("remaining"), o.optInt("total"), o.optInt("elapsed"), PadTuning.from(o.optJSONObject("pad"))
+            o.optInt("remaining"), o.optInt("total"), o.optInt("elapsed"), PadTuning.from(o.optJSONObject("pad")),
+            (o.optJSONArray("checklist") ?: JSONArray()).let { a -> (0 until a.length()).map { i -> a.getJSONObject(i).let { Check(it.optString("text"), it.optBoolean("done")) } } },
+            o.optInt("next", -1), o.optBoolean("can_cancel")
         )
     }
 }
@@ -396,12 +413,15 @@ object LucentCore {
     @JvmStatic external fun nStartTask(id: String, tiny: Boolean): Boolean
     @JvmStatic external fun nStartAdHoc(json: String): Boolean
     @JvmStatic external fun nTogglePause()
+    @JvmStatic external fun nToggleStep(index: Int)
+    @JvmStatic external fun nAddStep(text: String)
+    @JvmStatic external fun nSplitList(text: String): String
     @JvmStatic external fun nPauseFor(minutes: Int, note: String): Boolean
-    @JvmStatic external fun nStopFor(note: String)
     @JvmStatic external fun nExtend(mins: Int)
     @JvmStatic external fun nShrink(secs: Int)
     @JvmStatic external fun nComplete(): String
     @JvmStatic external fun nStop(logPartial: Boolean)
+    @JvmStatic external fun nCancel(): Int
     @JvmStatic external fun nParkCount(): Int
     @JvmStatic external fun nPark()
     @JvmStatic external fun nSuggestion(preferFun: Boolean, index: Int): String
@@ -608,10 +628,11 @@ object LucentCore {
 
     fun startAdHoc(
         title: String, tiny: String, launch: String, bucket: Int, durMin: Int, tiny5m: Boolean,
-        strict: Int = 1, source: String = "ad_hoc", anchor: String = "", pad: PadTuning? = null
+        strict: Int = 1, source: String = "ad_hoc", anchor: String = "", pad: PadTuning? = null, steps: List<String> = emptyList()
     ): Boolean {
         val o = JSONObject().put("title", title).put("tiny", tiny).put("launch", launch).put("bucket", bucket)
             .put("dur", durMin).put("tiny5", tiny5m).put("strict", strict).put("source", source).put("anchor", anchor)
+            .put("more_steps", steps.drop(1).joinToString("\n"))
         if (pad != null) o.put("pad", pad.toJson())
         val ok = nStartAdHoc(o.toString())
         loadSettings()
@@ -637,6 +658,9 @@ object LucentCore {
                 if (r.isHabit) "habit" else "ad_hoc", if (r.isHabit) r.reason else "", r.pad
             )
         }
+
+    /** A pasted list as steps, without bullets and numbers. */
+    fun splitList(text: String): List<String> = strings(JSONArray(nSplitList(text)))
 
     fun randomSeed(): String = nativeRandomSeed()
 

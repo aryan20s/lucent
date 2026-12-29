@@ -83,29 +83,27 @@ object Dialogs {
 
     // ---- Session --------------------------------------------------------------------------------
 
-    /** Pause Block, or Not Finished ([stop]): both keep where to pick it up again. */
-    fun pause(host: MainActivity, stop: Boolean) {
+    /** Pause Block: how long, and the next step, kept until the block ends. */
+    fun pause(host: MainActivity) {
         val s = LucentCore.session()
         if (s.isLocked) {
             host.toast("A Lockdown block cannot be paused.")
             return
         }
-        val dlg = LucentDialog(host, if (stop) "Not Finished" else "Pause Block")
+        val dlg = LucentDialog(host, "Pause Block")
         val note = LabeledField(host, "Next step, to pick this up again", "Solve problem 4", s.tinyAction.takeIf { it != "Start for 5 minutes" } ?: "")
         dlg.add(note.view)
         var minutes = 10
-        if (!stop) {
-            val choices = intArrayOf(5, 10, 15, 30)
-            dlg.add(label(host, "Remind after"))
-            dlg.add(gap(Segmented(host, choices.map { "$it min" }, 1) { minutes = choices[it] }, host))
-        }
-        dlg.action(if (stop) "Stop for Now" else "Pause", Btn.Primary) {
+        val choices = intArrayOf(5, 10, 15, 30)
+        dlg.add(label(host, "Remind after"))
+        dlg.add(gap(Segmented(host, choices.map { "$it min" }, 1) { minutes = choices[it] }, host))
+        dlg.action("Pause", Btn.Primary) {
             if (note.value.isEmpty()) {
                 note.error("Write where to pick this up again.")
                 note.edit.requestFocus()
                 return@action
             }
-            if (stop) LucentCore.nStopFor(note.value) else LucentCore.nPauseFor(minutes, note.value)
+            LucentCore.nPauseFor(minutes, note.value)
             dlg.dismiss()
             host.changed()
         }
@@ -150,7 +148,7 @@ object Dialogs {
         }
         choice("Shrink to 10-Minute Step", Btn.Primary) { LucentCore.nShrink(600) }
         choice("Switch to 20-Minute Sprint", Btn.Neutral) { LucentCore.nShrink(1200) }
-        dlg.add(gap(Ui.button(host, "Pause Block…", Btn.Neutral, ButtonSize.Regular) { dlg.dismiss(); pause(host, stop = false) }, host, 8))
+        dlg.add(gap(Ui.button(host, "Pause Block…", Btn.Neutral, ButtonSize.Regular) { dlg.dismiss(); pause(host) }, host, 8))
         dlg.cancel()
         dlg.show()
     }
@@ -214,9 +212,9 @@ object Dialogs {
             well.addView(Ui.text(host, meta, TextType.Small, R.color.text_muted).apply { setPadding(0, host.px(6), 0, 0) })
             box.addView(well)
             dlg.leadingAction("↻ Another", Btn.Neutral) { TodayPage.suggestionIndex++; fill() }
-            dlg.action("Open Now", Btn.Primary) {
+            dlg.action("Create Block…", Btn.Primary) {
                 dlg.dismiss()
-                if (pick.launchTarget.isNotEmpty()) IntentLauncher.launch(host, pick.launchTarget)
+                BlockComposer.fromShelf(host, pick)
             }
             dlg.action("Close") { dlg.dismiss() }
         }
@@ -273,7 +271,7 @@ object Dialogs {
                     host.changed()
                     then?.invoke()
                     if (res.optBoolean("repeat") && Ai.available(host)) {
-                        Ai.post(host, "hydrogen", res.optString("body")) { resp ->
+                        Ai.post(host, "helium", res.optString("body")) { resp ->
                             if (resp == null) return@post
                             val reflection = LucentCore.nSaveExitReflection(res.optLong("id"), resp)
                             if (reflection.isNotEmpty()) host.toast(reflection)
@@ -341,7 +339,7 @@ object Dialogs {
             Ui.setEnabled(submit, false)
             say("Checking the appeal…", true)
             val req = JSONObject(ev.toString()).put("reason", why)
-            Ai.post(host, "hydrogen", LucentCore.nAppealRequest(req.toString())) { resp ->
+            Ai.post(host, "helium", LucentCore.nAppealRequest(req.toString())) { resp ->
                 pending = false
                 submit.text = "Submit Appeal"
                 Ui.setEnabled(submit, true)
@@ -458,8 +456,10 @@ object Dialogs {
         row.addView(title.view, Ui.lp(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply { bottomMargin = host.px(12) })
         row.addView(progress.view, Ui.lp(host.px(104)).apply { marginStart = host.px(8); bottomMargin = host.px(12) })
         dlg.add(row)
-        val tiny = LabeledField(host, "First 5-minute step (optional for hobbies and fun)", "Open the document", item?.tinyAction?.takeIf { it != "Start for 5 minutes" } ?: "")
-        dlg.add(tiny.view)
+        val duration = DurationPicker(host, item?.estMinutes ?: 25)
+        dlg.add(duration.view)
+        val steps = StepsEditor(host, item?.steps ?: emptyList(), required = lists.any { it.id == shelf && it.bucket == 0 })
+        dlg.add(steps.view)
         // A due date, for things on a Work shelf
         var due = item?.due.orEmpty()
         val today = Days.today()
@@ -485,7 +485,10 @@ object Dialogs {
         dueBox.addView(gap(picked, host, 8))
         showPicked()
         fun workShelf() = lists.any { it.id == shelf && it.bucket == 0 }
-        shelfChanged = { dueBox.visibility = if (workShelf()) View.VISIBLE else View.GONE }
+        shelfChanged = {
+            dueBox.visibility = if (workShelf()) View.VISIBLE else View.GONE
+            steps.setRequired(workShelf())
+        }
         shelfChanged()
         dlg.add(dueBox)
         val launch = LabeledField(host, "Link or app to open (optional)", "Web link or app package", item?.launchTarget ?: "",
@@ -504,13 +507,13 @@ object Dialogs {
                 title.edit.requestFocus()
                 return@action
             }
-            if (tiny.value.isEmpty() && lists.any { it.id == shelf && it.bucket == 0 }) {
-                tiny.error("Write the first 5-minute step.")
-                tiny.edit.requestFocus()
+            if (!duration.check()) return@action
+            if (steps.steps().isEmpty() && workShelf()) {
+                steps.error("Write the first 5-minute step.")
                 return@action
             }
             LucentCore.nSaveShelf(JSONObject().put("id", item?.id ?: "").put("shelf", shelf).put("title", title.value)
-                .put("progress", progress.value).put("tiny", tiny.value).put("launch", launch.value).put("due", due).toString())
+                .put("progress", progress.value).put("est", duration.minutes).put("steps", steps.steps().joinToString("\n")).put("launch", launch.value).put("due", due).toString())
             dlg.dismiss()
             host.changed()
         }
@@ -738,7 +741,8 @@ object Dialogs {
         dlg.add(Ui.keyValue(host, "Repeats", t.repeatLabel))
         dlg.add(Ui.keyValue(host, "Life bucket", LucentCore.bucketLabel(t.bucket)))
         dlg.add(Ui.keyValue(host, "Strictness", LucentCore.strictLabel(t.strict)))
-        if (t.tiny.isNotEmpty()) dlg.add(Ui.keyValue(host, "First step", t.tiny))
+        if (t.steps.isNotEmpty()) dlg.add(Ui.keyValue(host, if (t.steps.size > 1) "Steps" else "First step", t.steps.joinToString("\n")))
+        if (t.description.isNotEmpty()) dlg.add(Ui.keyValue(host, "Description", t.description))
         if (t.launch.isNotEmpty()) dlg.add(Ui.keyValue(host, "Opens", t.launch))
         if (t.allowedSummary.isNotEmpty() && t.strict != 1) dlg.add(Ui.keyValue(host, "Allowed apps", t.allowedSummary))
         val sound = Ui.hbox(host)

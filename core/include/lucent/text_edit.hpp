@@ -89,11 +89,12 @@ inline bool erase_selection(State& st, std::wstring& s) {
     return true;
 }
 
-// Replaces the selection. Control characters are dropped, and so is what would pass `max_len`.
-inline void insert(State& st, std::wstring& s, std::wstring_view text, size_t max_len) {
+// Replaces the selection. Control characters are dropped (line breaks only without `lines`), and so is what
+// would pass `max_len`.
+inline void insert(State& st, std::wstring& s, std::wstring_view text, size_t max_len, bool lines = false) {
     erase_selection(st, s);
     std::wstring in;
-    for (const wchar_t c : text) if (c >= 32 && c != 127) in.push_back(c);
+    for (const wchar_t c : text) if ((c >= 32 && c != 127) || (lines && c == L'\n')) in.push_back(c);
     const size_t room = s.size() < max_len ? max_len - s.size() : 0;
     if (in.size() > room) in.resize(detail::snap(in, room));
     s.insert(st.caret, in);

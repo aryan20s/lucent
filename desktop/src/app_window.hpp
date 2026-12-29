@@ -109,8 +109,11 @@ enum class TextFieldId : int {
     PlanStep,      // Plan Today: the missing first step of something chosen
     PauseNote,
     PlanTime,      // Plan Today: the time of something chosen
+    PlanMinutes,   // and its length, when it is none of the usual ones
+    BlockDescription, // several lines
     HoursFrom,     // Settings: the hours tasks are planned in
     HoursTo,
+    HeroStep,      // the running block's checklist: a step for now
     // Match rules, match and except of each kind, consecutive (app_window_rules.cpp)
     RuleExe,
     RuleNotExe,
@@ -119,7 +122,9 @@ enum class TextFieldId : int {
     RuleUrl,
     RuleNotUrl,
     RulePackage,
-    RuleNotPackage
+    RuleNotPackage,
+    // The steps of a task being written, consecutive (app_window_steps.cpp)
+    Step0 = 1000
 };
 
 struct HitButton {
@@ -213,6 +218,7 @@ private:
     void toggle_pause();
     void request_quit();
     void quit_now();
+    void restart(); // closes and opens again at once, with the new version when there is one
     void quit_for(bool until_tomorrow); // Lucent reopens in the tray after an hour or at the daily reset
     int64_t next_reset_s() const;
     // The usage check-in waiting for an answer ("" / 0: none); the browser extension shows it in-tab.
@@ -226,9 +232,9 @@ private:
     void submit_emergency_exit();
     void set_input_stats(bool on);
     bool open_database(const std::string& path);
-    void dispatch_async_gemini_check(const std::string& ctx, const std::string& dod,
+    void dispatch_async_gemini_check(const std::string& ctx, const std::string& description, const std::string& step,
                                      const GuardTarget& tgt);
-    void dispatch_async_hydrogen_exit_reflection(int64_t exit_row_id,
+    void dispatch_async_helium_exit_reflection(int64_t exit_row_id,
                                                  const std::string& task_title,
                                                  const std::string& justification,
                                                  const std::vector<EmergencyExitRecord>& prior_exits);
@@ -289,11 +295,35 @@ private:
     void drop_item(const PlanItem& item);
     void refresh_todo();
     float draw_todo_card(D2D1_RECT_F view, float y);
+
+    // Steps and the checklist (app_window_steps.cpp)
+    static bool is_step_field(TextFieldId id) noexcept;
+    std::wstring* step_field_buffer(TextFieldId id);
+    void load_steps(const std::string& first, const std::string& more);
+    void steps_tail();
+    std::vector<std::string> typed_steps() const;
+    void focus_step(size_t i);
+    void paste_steps(size_t at, const std::vector<std::string>& lines);
+    bool steps_key(WPARAM vk, bool ctrl, bool shift);
+    float draw_steps_editor(float l, float y, float r, bool required);
+    void draw_glyph_button(D2D1_RECT_F r, std::wstring_view glyph, const std::string& id, D2D1_COLOR_F col, std::function<void()> on_click);
+    bool shows_checklist() const noexcept;
+    float check_row_height(const ChecklistItem& item, bool is_next, float w);
+    float checklist_height(float w);
+    void draw_checklist(float l, float y, float r);
+    void add_hero_steps(const std::string& typed);
+    float step_line_height(const std::string& step, float w);
+    float step_lines_height(const std::vector<std::string>& steps, float w);
+    void draw_step_lines(float l, float y, float r, const std::vector<std::string>& steps);
+    void draw_steps_button(D2D1_RECT_F r, const std::string& id, size_t n, bool narrow);
+    void edit_plan_item(const PlanItem& item);
     void start_item(const PlanItem& item, bool tiny);
     void start_next(const NextUp& n, bool tiny);
     void finish_block(bool done);
+    void cancel_block(); // it was started by accident
+    void open_block_from(const ShelfItem& item); // New Block, filled in from a free-time suggestion
     void pause_for(int minutes);
-    void open_pause(bool stop); // asks for the next step first
+    void open_pause(); // asks for the next step first
     bool on_day_off() const noexcept { return settings_.off_duty && days_off_.today; }
     bool parking_costs_a_day() const noexcept; // Park & Close before any work today
     std::wstring next_day_off_text() const;
@@ -309,6 +339,7 @@ private:
     void prompt_due(const std::vector<PlanItem>& due);
     void start_due(const PlanItem& item, bool tiny);
     void plan_time_edited();
+    void plan_minutes_edited();
     void load_task_hours();
     void task_hours_edited();
     void offer_prompts(int64_t now_s, uint32_t idle_s);
@@ -507,9 +538,12 @@ private:
     RepeatRule composer_rule() const;
     int composer_start_min() const;   // -1 when the start time is not HH:MM
     int composer_duration() const;    // -1 when not 5 to 480 min
+    void set_composer_duration(int minutes);
+    void draw_duration_choices(float l, float y, float r, float h); // the usual lengths, or one typed
     TaskBlock composer_preview() const;
     void set_composer_repeat_kind(int kind);
     void open_new_block(int64_t day, int start_min, int dur, int bucket, const std::wstring& title);
+    std::wstring in_block_desc_;
     int64_t default_new_block_day() const;
     void refresh_composer_hints();
     // A field-like button that opens a picker: label on the left, ▾ on the right.
@@ -561,7 +595,7 @@ private:
     // Dialogs whose body scrolls (wheel, Page Up/Down, scrollbar)
     bool modal_scrolls() const noexcept {
         return modal_ == ModalKind::NewBlock || modal_ == ModalKind::NewHabit ||
-               modal_ == ModalKind::EditCategoryRule;
+               modal_ == ModalKind::EditCategoryRule || modal_ == ModalKind::NewShelfItem;
     }
     struct FieldLayout {
         std::wstring text;
@@ -579,6 +613,9 @@ private:
     size_t field_max_length() const;
     FieldLayout& field_layout(TextFieldId id, const std::wstring& value, float room);
     float rule_field_height(TextFieldId id, float width, float one_line_h);
+    static bool field_wraps(TextFieldId id) noexcept; // long text goes on on the next line, and the field grows
+    float wrapped_field_height(TextFieldId id, const std::wstring& value, float width, float one_line_h, float pad = 16.0f, float trail = 0.0f);
+    bool caret_on_edge_line(bool top); // the first or last line of the focused field
     float rule_field_trail(TextFieldId id) const; // room for the recent-apps chevron
     std::wstring reset_time_label() const;
     bool over_text_field(float x, float y) const;
@@ -685,6 +722,7 @@ private:
     bool quitting_ = false;
     bool maximize_on_show_ = false; // started in the tray, maximized before
     reopen::Watcher watcher_;
+    reopen::NewVersion new_version_; // another lucent.exe has taken this one's place
     bool tray_added_ = false;
     HICON tray_icon_ = nullptr;
 
@@ -779,6 +817,7 @@ private:
     Microsoft::WRL::ComPtr<IDWriteTextFormat> fmt_h2_center_;
     Microsoft::WRL::ComPtr<IDWriteTextFormat> fmt_small_mid_;   // 12 regular, centered
     Microsoft::WRL::ComPtr<IDWriteTextFormat> fmt_wrap_small_;  // 12 regular, wraps, top-aligned
+    Microsoft::WRL::ComPtr<IDWriteTextFormat> fmt_wrap_body_, fmt_wrap_body_bold_; // 13.5, wraps, top-aligned
     Microsoft::WRL::ComPtr<IDWriteTextFormat> fmt_wrap_h2_;     // 14.5 semibold, wraps, top-aligned
     TextRunCache text_cache_;
 
@@ -1049,6 +1088,8 @@ private:
     std::wstring in_plan_step_;
     std::string plan_time_id_;          // the chosen thing whose time is being typed
     std::wstring in_plan_time_;
+    std::string plan_minutes_id_;       // the chosen thing whose length is being typed
+    std::wstring in_plan_minutes_;
     std::vector<ReminderEvent> missed_; // of today, from while Lucent was closed
     int64_t due_checked_min_ = -1;
     std::wstring in_hours_from_;
@@ -1072,7 +1113,6 @@ private:
     int64_t pause_until_s_ = 0;
     int64_t break_until_s_ = 0;
     bool ask_next_ = false;             // a block just ended
-    bool pause_stops_ = false;          // the Pause dialog ends the block, unfinished
     int pause_minutes_ = 10;
     std::wstring in_pause_note_;
     std::vector<std::function<void()>> prompt_actions_;
@@ -1083,7 +1123,10 @@ private:
     int comp_shelf_bucket_ = 2; // of the list being edited
     std::wstring in_shelf_name_;
     std::wstring in_shelf_title_;
-    std::wstring in_shelf_tiny_;
+    std::vector<std::wstring> in_steps_{1}; // the block or shelf dialog's steps, with an empty one last
+    std::wstring in_hero_step_;
+    std::string steps_open_; // the task whose steps show below its row on Today
+    bool field_bare_ = false; // draw_text_input without a frame of its own
     std::wstring in_shelf_launch_;
     std::wstring in_shelf_progress_;
     std::string editing_id_; // Empty = creating new item; non-empty = editing existing ID

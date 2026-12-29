@@ -102,7 +102,7 @@ GuardEntry StateStore::evaluate_guard(const std::string& target) {
 VerificationResult StateStore::run_base_verification(const std::string& note) {
     VerificationResult r{};
     r.model = "gemini-decision-2";
-    // If note provides clear verifiable detail, simulate high-confidence pass; otherwise ambiguous so user can test Hydrogen appeal
+    // If note provides clear verifiable detail, simulate high-confidence pass; otherwise ambiguous so user can test Helium appeal
     const bool strong = note.size() >= 60 && note.find("verified") != std::string::npos;
     r.dod_probability = strong ? 0.91f : 0.44f;
     r.passed = strong;
@@ -111,7 +111,7 @@ VerificationResult StateStore::run_base_verification(const std::string& note) {
     r.unlock_minutes_awarded = strong ? 15 : 0;
     r.reasoning = strong
         ? "Definition of Done clearly satisfied."
-        : "Uncertain legibility (44%) — escalate to Gemini 4 Hydrogen if you disagree.";
+        : "Uncertain legibility (44%) — escalate to Gemini Helium if you disagree.";
     if (r.passed) {
         active_task().completed = true;
         unlock_minutes_ += r.unlock_minutes_awarded;
@@ -119,9 +119,9 @@ VerificationResult StateStore::run_base_verification(const std::string& note) {
     return r;
 }
 
-VerificationResult StateStore::run_hydrogen_appeal(const std::string& rebuttal) {
+VerificationResult StateStore::run_helium_appeal(const std::string& rebuttal) {
     VerificationResult r{};
-    r.model = "gemini-4-hydrogen";
+    r.model = "gemini-helium";
     r.appealed = true;
     const bool valid = rebuttal.size() >= 12;
     r.passed = valid;

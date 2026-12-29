@@ -46,14 +46,22 @@ ActiveSession fresh_session(bool tiny_5min, int duration_minutes, int64_t now_ep
     return s;
 }
 
+// tiny_action tells the step to do now. With every step ticked, the last one it told stays.
+void follow_checklist(ActiveSession& s) {
+    if (const int i = checklist::next_index(s.checklist, s.pickup); i >= 0) s.tiny_action = s.checklist[static_cast<size_t>(i)].text;
+    else if (!s.pickup.empty() && std::none_of(s.checklist.begin(), s.checklist.end(), [&](const ChecklistItem& c) { return c.text == s.pickup; })) s.tiny_action = s.pickup;
+}
+
 ActiveSession session_for_task(const TaskBlock& t, bool tiny_5min, int64_t now_epoch_s) {
     ActiveSession s = fresh_session(tiny_5min, t.duration_minutes, now_epoch_s);
     s.task_id = t.id;
     s.source_kind = "block";
     s.title = tiny_5min ? (t.title + " (5 min)") : t.title;
     s.context_cluster = (!t.context_cluster.empty() && t.context_cluster != "general") ? t.context_cluster : t.title;
-    s.definition_of_done = t.definition_of_done;
+    s.description = t.description;
     s.tiny_action = t.tiny_action;
+    s.checklist = checklist::fresh(checklist::steps_of(t.tiny_action, t.steps));
+    follow_checklist(s);
     s.launch_target = t.launch_target;
     s.allowed = t.allowed;
     s.bucket = t.bucket;
@@ -70,7 +78,8 @@ ReminderEvent make_reminder(std::string id, const Source& src, std::string trigg
     ev.source_id = src.id;
     ev.is_habit = std::is_same_v<Source, HabitTrigger>;
     ev.title = src.title;
-    ev.tiny_action = src.tiny_action.empty() ? kDefaultTinyAction : src.tiny_action;
+    ev.tiny_action = src.tiny_action;
+    if (ev.tiny_action.empty()) ev.tiny_action = kDefaultTinyAction;
     ev.launch_target = src.launch_target;
     ev.strictness = src.strictness;
     ev.bucket = src.bucket;
@@ -151,9 +160,12 @@ std::string session_json(const ActiveSession& s) {
     str("anchor", s.habit_anchor);
     str("title", s.title);
     str("context", s.context_cluster);
-    str("dod", s.definition_of_done);
+    str("description", s.description);
     str("tiny_action", s.tiny_action);
+    str("checklist", checklist::to_text(s.checklist));
+    str("pickup", s.pickup);
     str("launch", s.launch_target);
+    str("used_start", s.used_start);
     str("allow_exe", s.allowed.exe);
     str("allow_title", s.allowed.title);
     str("allow_url", s.allowed.url);
@@ -193,9 +205,12 @@ ActiveSession session_from_json(const std::string& j) {
     s.habit_anchor = str("anchor");
     s.title = str("title");
     s.context_cluster = str("context");
-    s.definition_of_done = str("dod");
+    s.description = str("description");
     s.tiny_action = str("tiny_action");
+    s.checklist = checklist::from_text(str("checklist"));
+    s.pickup = str("pickup");
     s.launch_target = str("launch");
+    s.used_start = str("used_start");
     s.allowed = MatchRules{str("allow_exe"), str("allow_title"), str("allow_url"), str("allow_package"),
                            str("except_exe"), str("except_title"), str("except_url"), str("except_package")};
     s.bucket = static_cast<LifeBucket>(std::clamp(static_cast<int>(num("bucket")), 0, 3));
@@ -285,14 +300,17 @@ bool SchedulerEngine::start_task(const std::string& task_id, bool tiny_5min, int
     if (!task_opt.has_value() || session_is_strict(session_)) return false;
     stop_active(now_epoch_s, /*log_partial=*/true);
     const auto occ = occurrence_for_day(*task_opt, now_epoch_s);
+    std::string used_start;
     if (occ.has_value()) {
         const std::string key = occurrence_key(*task_opt, *occ);
+        if (!occurrence_consumed(*task_opt, *occ)) used_start = key;
         store_.mark_reminder_fired(key, now_epoch_s);
         fired_clock_keys_.insert(key);
     }
     store_.set_active_task(task_opt->id, tiny_5min);
     // A day changed on its own runs for its own length
     session_ = session_for_task(occ.has_value() ? as_occurrence(*task_opt, *occ) : *task_opt, tiny_5min, now_epoch_s);
+    session_.used_start = used_start;
     return true;
 }
 
@@ -324,7 +342,7 @@ bool SchedulerEngine::start_ad_hoc(
     const std::string& launch_target, LifeBucket bucket,
     Strictness strictness, int duration_minutes,
     const PadConfig& pad, bool tiny_5min, int64_t now_epoch_s,
-    const std::string& source_kind, const std::string& habit_anchor) {
+    const std::string& source_kind, const std::string& habit_anchor, const std::string& more_steps) {
     if (session_is_strict(session_)) return false;
     stop_active(now_epoch_s, /*log_partial=*/true);
     store_.set_active_task(""); // An ad-hoc session replaces any active task block
@@ -334,10 +352,12 @@ bool SchedulerEngine::start_ad_hoc(
     session_.title = title;
     session_.context_cluster = title;
     session_.tiny_action = tiny_action;
+    session_.checklist = checklist::fresh(checklist::steps_of(tiny_action, more_steps));
     session_.launch_target = launch_target;
     session_.bucket = bucket;
     session_.strictness = strictness;
     session_.pad = PadSynth::sanitized(pad);
+    if (source_kind == "shelf") session_.pad.seed = PadSynth::random_seed(); // it has no sound of its own yet
     return true;
 }
 
@@ -367,11 +387,31 @@ void SchedulerEngine::extend_minutes(int minutes) noexcept {
 
 void SchedulerEngine::note_next_step(const std::string& step) {
     if (!session_.active || step.empty()) return;
-    session_.tiny_action = step;
-    auto t = session_.task_id.empty() ? std::nullopt : store_.get_task(session_.task_id);
-    if (!t || task_is_repeating(*t)) return;
-    t->tiny_action = step;
-    store_.upsert_task(*t);
+    session_.pickup = step;
+    follow_checklist(session_);
+}
+
+void SchedulerEngine::toggle_step(size_t index) {
+    if (!session_.active || index >= session_.checklist.size()) return;
+    auto& items = session_.checklist;
+    items[index].done = !items[index].done;
+    // Words of the user's own are followed until the list is used again
+    if (std::none_of(items.begin(), items.end(), [&](const ChecklistItem& c) { return c.text == session_.pickup; })) session_.pickup.clear();
+    follow_checklist(session_);
+}
+
+void SchedulerEngine::add_step(const std::string& text_in) {
+    const std::string step = text::trim_ascii(text_in);
+    if (!session_.active || step.empty() || session_.checklist.size() >= checklist::kMaxSteps) return;
+    session_.checklist.push_back({step, false, true});
+    follow_checklist(session_);
+}
+
+void SchedulerEngine::refresh_steps(const TaskBlock& t) {
+    if (!is_session_task(t.id)) return;
+    session_.checklist = checklist::merged(checklist::steps_of(t.tiny_action, t.steps), session_.checklist);
+    session_.tiny_action = t.tiny_action;
+    follow_checklist(session_);
 }
 
 SessionLog SchedulerEngine::log_active_session(int64_t ended_s, int64_t dur_s, bool completed) {
@@ -402,9 +442,7 @@ bool SchedulerEngine::complete_active(int64_t now_epoch_s) {
     if (session_is_locked(session_)) return false;
     if (session_.active) {
         const int64_t ended_s = (now_epoch_s > 0) ? now_epoch_s : static_cast<int64_t>(std::time(nullptr));
-        if (!session_.task_id.empty()) {
-            store_.mark_task_completed_for_day(session_.task_id, day_bucket(ended_s));
-        }
+        if (!session_.task_id.empty()) store_.mark_task_completed_for_day(session_.task_id, day_bucket(ended_s));
         const SessionLog log = log_active_session(ended_s, session_.elapsed_seconds, /*completed=*/true);
         if (log.source_kind == "habit") {
             store_.add_milestone_event(MilestoneEvent{
@@ -427,6 +465,21 @@ void SchedulerEngine::stop_active(int64_t now_epoch_s, bool log_partial) {
         store_.set_active_task("");
     }
     end_session();
+}
+
+bool SchedulerEngine::cancel_active(int64_t now_epoch_s) {
+    if (!session_can_cancel(session_)) return false;
+    if (!session_.used_start.empty()) {
+        const auto t = store_.get_task(session_.task_id);
+        const auto occ = t ? occurrence_for_day(*t, now_epoch_s) : std::nullopt;
+        // One that has passed stays used, or it would be reported as missed
+        if (occ && occ->start_epoch_s > now_epoch_s && occurrence_key(*t, *occ) == session_.used_start) {
+            store_.unmark_reminder_fired(session_.used_start);
+            fired_clock_keys_.erase(session_.used_start);
+        }
+    }
+    stop_active(now_epoch_s, /*log_partial=*/true);
+    return true;
 }
 
 SchedulerTickResult SchedulerEngine::fast_forward_seconds(int seconds, int64_t now_epoch_s) {

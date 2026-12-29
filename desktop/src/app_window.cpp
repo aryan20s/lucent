@@ -337,6 +337,8 @@ void AppWindow::refresh_sightline() {
         sightline_.update_content(to_wide(st.title), to_wide(st.timing), st.is_active, st.is_running);
     }
     sightline_.set_visible(want);
+    // Never raised over a block card or the full-screen plan; the next tick after they close does it
+    if (want && !plan_cover_ && !guard_overlay_.is_visible()) sightline_.keep_on_top();
 }
 
 const wchar_t* AppWindow::strict_word(Strictness s) noexcept {
@@ -483,6 +485,7 @@ void AppWindow::show_tray_menu() {
                                         : L"Plan Today…");
     AppendMenuW(menu, MF_STRING | (settings_.sightline_enabled ? MF_CHECKED : 0), kCmdTraySight, L"Show Corner Sightline");
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+    AppendMenuW(menu, MF_STRING, kCmdTrayRestart, new_version_.ready() ? L"Restart to Update" : L"Restart Lucent");
     AppendMenuW(menu, MF_STRING, kCmdTrayQuit, L"Quit Lucent");
 
     POINT pt{};
@@ -502,6 +505,8 @@ void AppWindow::show_tray_menu() {
     } else if (cmd == kCmdTraySight) {
         settings_.sightline_enabled = !settings_.sightline_enabled;
         persist_settings();
+    } else if (cmd == kCmdTrayRestart) {
+        restart();
     } else if (cmd == kCmdTrayQuit) {
         request_quit();
     }
@@ -541,7 +546,7 @@ void AppWindow::start_task_session(const std::string& task_id, bool tiny, const 
 
 void AppWindow::toggle_pause() {
     if (sched_.session().running) {
-        open_pause(/*stop=*/false);
+        open_pause();
         return;
     }
     pause_until_s_ = 0;
@@ -564,6 +569,18 @@ void AppWindow::request_quit() {
 
 void AppWindow::quit_now() {
     quitting_ = true;
+    PostMessageW(hwnd_, WM_CLOSE, 0, 0);
+}
+
+// Free at any time, in Lockdown too: the block goes on in the Lucent that opens, so nothing is got out of.
+void AppWindow::restart() {
+    quitting_ = true; // or the new one would find this one and only show it
+    flush_dirty_state(/*finalize_open_intervals=*/false);
+    if (!reopen::start_again(in_tray_)) {
+        quitting_ = false;
+        show_toast(L"Lucent could not start again, so it stays open");
+        return;
+    }
     PostMessageW(hwnd_, WM_CLOSE, 0, 0);
 }
 
@@ -789,14 +806,14 @@ void AppWindow::open_modal(ModalKind m, bool keep_edit_state) {
         editing_id_.clear();
         if (m == ModalKind::NewBlock || m == ModalKind::NewHabit) {
             in_block_title_.clear();
+            in_block_desc_.clear();
             in_block_time_ = L"19:00";
             in_block_tiny_.clear();
+            load_steps({}, {});
             in_block_launch_.clear();
             set_rule_fields({});
             comp_bucket_ = 0;
-            comp_dur_min_ = 25;
-            comp_dur_custom_ = false;
-            in_block_dur_ = L"25";
+            set_composer_duration(25);
             comp_strict_ = Strictness::L2_Focused;
             // A new block is dated: the day in view, else today
             comp_date_ = default_new_block_day();
@@ -818,9 +835,10 @@ void AppWindow::open_modal(ModalKind m, bool keep_edit_state) {
         } else if (m == ModalKind::NewShelfItem) {
             comp_shelf_id_ = shelf_id_;
             in_shelf_title_.clear();
-            in_shelf_tiny_.clear();
+            load_steps({}, {});
             in_shelf_launch_.clear();
             in_shelf_progress_ = (shelf_id_ == kWatchShelf) ? L"Ep 1" : L"";
+            set_composer_duration(25);
             comp_due_day_.clear();
         } else if (m == ModalKind::EditShelf) {
             in_shelf_name_.clear();
@@ -893,14 +911,13 @@ void AppWindow::open_modal(ModalKind m, bool keep_edit_state) {
 void AppWindow::open_edit_task(const TaskBlock& t) {
     editing_id_ = t.id;
     in_block_title_ = to_wide(t.title);
+    in_block_desc_ = to_wide(t.description);
     in_block_time_ = to_wide(t.start_time.empty() ? "19:00" : t.start_time);
-    in_block_tiny_ = to_wide(first_step(t.tiny_action));
+    load_steps(t.tiny_action, t.steps);
     in_block_launch_ = to_wide(t.launch_target);
     set_rule_fields(t.allowed);
     comp_bucket_ = std::clamp(static_cast<int>(t.bucket), 0, 2);
-    comp_dur_min_ = std::clamp(t.duration_minutes, 5, 480);
-    comp_dur_custom_ = !(comp_dur_min_ == 15 || comp_dur_min_ == 25 || comp_dur_min_ == 45 || comp_dur_min_ == 60);
-    in_block_dur_ = std::to_wstring(comp_dur_min_);
+    set_composer_duration(t.duration_minutes);
     comp_strict_ = (t.strictness == Strictness::Rest) ? Strictness::L1_Gentle : t.strictness;
 
     // When: the first day (today for a repeating block saved without one), the rule and its end
@@ -951,10 +968,11 @@ void AppWindow::open_edit_shelf(const ShelfItem& s) {
     editing_id_ = s.id;
     comp_shelf_id_ = s.shelf;
     in_shelf_title_ = to_wide(s.title);
-    in_shelf_tiny_ = to_wide(first_step(s.tiny_action));
+    load_steps(s.tiny_action, s.steps);
     comp_due_day_ = s.due_day;
     in_shelf_launch_ = to_wide(s.launch_target);
     in_shelf_progress_ = to_wide(s.progress_cursor);
+    set_composer_duration(s.est_minutes);
     open_modal(ModalKind::NewShelfItem, /*keep_edit_state=*/true);
 }
 
@@ -1058,6 +1076,7 @@ void AppWindow::on_one_second_tick() {
         days_off_ = db_.days_off(today_b);
     }
     if (end_off_duty_if_over(settings_, telemetry_.day_bucket)) persist_settings();
+    if (!qa_mode_ && !memory_db_ && new_version_.check()) request_redraw();
 
     // 1. Drain zero-hook Raw Input telemetry (RAM-only atomics; zero SQLite writes here!)
     if (settings_.input_stats_enabled) {
@@ -1164,7 +1183,7 @@ void AppWindow::on_one_second_tick() {
 void AppWindow::dispatch_guard_check(const GuardTarget& tgt) {
     const ActiveSession& s = sched_.session();
     dispatch_async_gemini_check(GuardEngine::session_context_cluster(s),
-                                !s.definition_of_done.empty() ? s.definition_of_done : s.tiny_action, tgt);
+                                s.description, s.tiny_action, tgt);
 }
 
 void AppWindow::sample_activity_and_guard(bool from_win_event) {
@@ -1560,9 +1579,7 @@ void AppWindow::submit_guard_appeal() {
 
     const GuardShieldEvent ev = appeal_event_;
     const std::string ctx = ev.context_cluster.empty() ? GuardEngine::session_context_cluster(sched_.session()) : ev.context_cluster;
-    const std::string dod = !sched_.session().definition_of_done.empty()
-        ? sched_.session().definition_of_done
-        : sched_.session().tiny_action;
+    const std::string description = sched_.session().description, step = sched_.session().tiny_action;
     const std::string target_desc = !ev.url.empty()
         ? (ev.url + (ev.window_title.empty() ? "" : (" (" + ev.window_title + ")")))
         : (!ev.domain.empty() ? (ev.domain + " - " + ev.window_title) : (ev.app_exe + " - " + ev.window_title));
@@ -1570,9 +1587,9 @@ void AppWindow::submit_guard_appeal() {
 
     HWND target_hwnd = hwnd_;
 
-    std::thread([inbox = ai_, target_hwnd, ev, ctx, dod, rebuttal]() {
-        const std::string h_req = GeminiClient::build_hydrogen_appeal_request(ctx, dod, rebuttal, 0.50f);
-        auto h_resp = GeminiWinHttp::post_json(GeminiClient::hydrogen_endpoint(), h_req);
+    std::thread([inbox = ai_, target_hwnd, ev, ctx, description, step, rebuttal]() {
+        const std::string h_req = GeminiClient::build_helium_appeal_request(ctx, description, step, rebuttal, 0.50f);
+        auto h_resp = GeminiWinHttp::post_json(GeminiClient::helium_endpoint(), h_req);
         PendingAppealResult out{};
         out.event = ev;
         if (h_resp.has_value()) {
@@ -1585,7 +1602,7 @@ void AppWindow::submit_guard_appeal() {
     }).detach();
 }
 
-void AppWindow::dispatch_async_gemini_check(const std::string& ctx, const std::string& dod,
+void AppWindow::dispatch_async_gemini_check(const std::string& ctx, const std::string& description, const std::string& step,
                                             const GuardTarget& tgt) {
     if (qa_mode_ || !gemini_key_available_ || !hwnd_) return;
     // Key on the enriched target, exactly as GuardEngine::evaluate() looks it up
@@ -1609,8 +1626,8 @@ void AppWindow::dispatch_async_gemini_check(const std::string& ctx, const std::s
     const std::string active_task_id = sched_.session().task_id;
     HWND target_hwnd = hwnd_;
 
-    std::thread([inbox = ai_, target_hwnd, ctx, dod, tgt, active_task_id, url_or_app, title, target_key, norm]() {
-        const std::string req_json = GeminiClient::build_guard_decision_request(ctx, dod, url_or_app, title);
+    std::thread([inbox = ai_, target_hwnd, ctx, description, step, tgt, active_task_id, url_or_app, title, target_key, norm]() {
+        const std::string req_json = GeminiClient::build_guard_decision_request(ctx, description, step, url_or_app, title);
         auto resp = GeminiWinHttp::post_json(GeminiClient::decisions_endpoint(), req_json);
         if (resp.has_value() && GeminiClient::is_valid_decision_response(*resp)) {
             // Uncertain results (< 0.70) block by default; Tier 4 runs only if the user appeals
@@ -1628,7 +1645,7 @@ void AppWindow::dispatch_async_gemini_check(const std::string& ctx, const std::s
     }).detach();
 }
 
-void AppWindow::dispatch_async_hydrogen_exit_reflection(int64_t exit_row_id,
+void AppWindow::dispatch_async_helium_exit_reflection(int64_t exit_row_id,
                                                         const std::string& task_title,
                                                         const std::string& justification,
                                                         const std::vector<EmergencyExitRecord>& prior_exits) {
@@ -1636,10 +1653,10 @@ void AppWindow::dispatch_async_hydrogen_exit_reflection(int64_t exit_row_id,
     HWND target_hwnd = hwnd_;
 
     std::thread([inbox = ai_, target_hwnd, exit_row_id, task_title, justification, prior_exits]() {
-        const std::string req_json = GeminiClient::build_hydrogen_exit_request(task_title, justification, prior_exits);
-        auto resp = GeminiWinHttp::post_json(GeminiClient::hydrogen_endpoint(), req_json);
+        const std::string req_json = GeminiClient::build_helium_exit_request(task_title, justification, prior_exits);
+        auto resp = GeminiWinHttp::post_json(GeminiClient::helium_endpoint(), req_json);
         if (!resp.has_value()) return;
-        const std::string reflection = GeminiClient::parse_hydrogen_text(*resp);
+        const std::string reflection = GeminiClient::parse_helium_text(*resp);
         if (reflection.empty()) return;
         inbox->deliver(target_hwnd, [&](AiInbox& in) { in.exit_reflections.push_back(PendingExitReflection{exit_row_id, reflection}); });
     }).detach();
@@ -1707,7 +1724,7 @@ void AppWindow::process_completed_gemini_results() {
             }
 
             // Always persist exact target/page in SQLite DecisionCache (for websites, ONLY this exact URL/page/title!)
-            guard_cache_.pin_allow(ev.context_cluster, ev.cache_target, "hydrogen", 0.94f, &db_);
+            guard_cache_.pin_allow(ev.context_cluster, ev.cache_target, "helium", 0.94f, &db_);
 
             if (!ev.app_exe.empty() && ev.app_exe != "browser") {
                 audio_muter_.unmute_app(ev.app_exe);

@@ -24,12 +24,24 @@ constexpr UINT kCmdTrayOpen      = 2001;
 constexpr UINT kCmdTrayQuick     = 2002;
 constexpr UINT kCmdTraySight     = 2003;
 constexpr UINT kCmdTrayQuit      = 2004;
+constexpr UINT kCmdTrayRestart   = 2005;
 
 constexpr const wchar_t* kKeyLabels[30] = {
     L"Q", L"W", L"E", L"R", L"T", L"Y", L"U", L"I", L"O", L"P", L"Bksp",
     L"A", L"S", L"D", L"F", L"G", L"H", L"J", L"K", L"L", L"Enter",
     L"Shift", L"Z", L"X", L"C", L"V", L"B", L"N", L"M", L"Space"
 };
+
+// The rhythm shared by every form
+constexpr float kDlgTitleStep = 40.0f; // title row (28) + 12
+constexpr float kLabelH       = 17.0f;
+constexpr float kLabelStep    = 19.0f; // label + 2
+constexpr float kFieldH       = 34.0f; // text inputs and in-form buttons
+constexpr float kChoiceH      = 28.0f; // segmented choices
+constexpr float kFormGap      = 12.0f;
+constexpr float kHintGap      = 4.0f;  // control to its help line
+constexpr float kHintH        = 18.0f;
+constexpr float kErrH         = 32.0f;
 
 inline bool pt_in_rect(float x, float y, D2D1_RECT_F r) noexcept {
     return x >= r.left && x <= r.right && y >= r.top && y <= r.bottom;
