@@ -25,7 +25,7 @@ float AppWindow::draw_page_title(D2D1_RECT_F view, float y, std::wstring_view ti
     const float base = y + 26.0f;
     draw_cap(title, view.left, base - kCap28, view.right, fmt_page_.Get(), kTextPrimary);
     const float used = std::ceil(measure_text_w(title, fmt_page_.Get())) + 14.0f;
-    draw_cap(sub, view.left + used, base - kCap15, view.right, fmt_body_.Get(), kTextSecondary);
+    draw_cap(sub, view.left + used, base - kCap15, view.right, fmt_nav_.Get(), kTextSecondary);
     float w = -kGapTight;
     for (const auto& a : actions) w += button_w(a.label) + kGapTight;
     const bool beside = view.left + used + w <= view.right; // else the actions get a line of their own
@@ -249,7 +249,7 @@ float AppWindow::draw_blocks_card(D2D1_RECT_F at) {
         if (tasks_[ti].id == steps_open_) if (const auto s = steps_of(tasks_[ti]); s.size() > 1) list_h += step_lines_height(s, r - l - kTimeW) + kGapTight;
     }
     const bool none = today_task_indices_.empty();
-    const float body_h = none ? kEmptyTextH : list_h - (kRowH - kButtonH);
+    const float body_h = none ? kEmptyTextH : list_h - (kRowH - kRowBtnH);
     const D2D1_RECT_F c = D2D1::RectF(at.left, at.top, at.right, at.top + pad * 2.0f + kCap18 + kGapPart + body_h + kGapCard + kButtonH);
     draw_card(c);
     float y = draw_cap(L"Today’s Blocks", l, c.top + pad, r, fmt_h2_.Get(), kTextPrimary) + kGapPart;
@@ -258,7 +258,7 @@ float AppWindow::draw_blocks_card(D2D1_RECT_F at) {
         draw_empty(l, y, r, L"No blocks scheduled for today", L"Create a time block to receive an on-time reminder.");
         return c.bottom;
     }
-    y -= (kRowH - kButtonH) * 0.5f;
+    y -= (kRowH - kRowBtnH) * 0.5f;
     bool line = false; // none above the first row, nor beside the active one or open steps
     for (const size_t ti : today_task_indices_) {
         const TaskBlock& t = tasks_[ti];
@@ -270,7 +270,7 @@ float AppWindow::draw_blocks_card(D2D1_RECT_F at) {
 
         float x = r; // controls, right to left
         const auto place = [&](float w, const std::wstring& label, const std::string& id, int style, std::function<void()> fn) {
-            draw_button_dyn(D2D1::RectF(x - w, mid - kButtonH * 0.5f, x, mid + kButtonH * 0.5f), label, id, style, std::move(fn));
+            draw_button_dyn(D2D1::RectF(x - w, mid - kRowBtnH * 0.5f, x, mid + kRowBtnH * 0.5f), label, id, style, std::move(fn));
             x -= w + 4.0f;
         };
         const auto edit = [this, ti]() { if (ti < tasks_.size()) open_edit_task(tasks_[ti]); };
@@ -286,12 +286,12 @@ float AppWindow::draw_blocks_card(D2D1_RECT_F at) {
         }
         place(t.active || done ? 64.0f : 52.0f, L"Edit…", "te_" + t.id, kBtnQuiet, edit);
         if (t.active) {
-            draw_mid(L"Active", x - 56.0f, mid, x, fmt_small_mid_.Get(), kAccentCyan);
+            draw_mid(L"Active", x - 56.0f, mid, x, fmt_fine_mid_.Get(), kAccentCyan);
             x -= 60.0f;
         }
         if (steps.size() > 1) {
             const float w = steps_button_w(narrow);
-            draw_steps_button(D2D1::RectF(x - w, mid - kButtonH * 0.5f, x, mid + kButtonH * 0.5f), t.id, steps.size(), narrow);
+            draw_steps_button(D2D1::RectF(x - w, mid - kRowBtnH * 0.5f, x, mid + kRowBtnH * 0.5f), t.id, steps.size(), narrow);
             x -= w + 4.0f;
         }
         draw_mid(to_wide(t.start_time), l, mid, l + kTimeW, fmt_body_.Get(), done ? kTextMuted : kTextSecondary);
@@ -362,8 +362,8 @@ float AppWindow::draw_page_shelves(D2D1_RECT_F view, float y) {
 
     std::vector<const ShelfItem*> items;
     for (const auto& it : shelves_) if (it.shelf == list->id) items.push_back(&it);
-    constexpr float kTrim = (kRowH - kButtonH) * 0.5f;
-    const float body_h = items.empty() ? kEmptyTextH : static_cast<float>(items.size()) * kRowH - kTrim * 2.0f;
+    constexpr float kTrim = (kRowTwoH - kRowTwoBtnH) * 0.5f;
+    const float body_h = items.empty() ? kEmptyTextH : static_cast<float>(items.size()) * kRowTwoH - kTrim * 2.0f;
     const D2D1_RECT_F c = D2D1::RectF(view.left, y, view.right, y + pad * 2.0f + kCap18 + kGapPart + body_h);
     draw_card(c);
     const float base = draw_cap(to_wide(list->name), l, y + pad, r - 80.0f, fmt_h2_.Get(), kTextPrimary);
@@ -378,7 +378,7 @@ float AppWindow::draw_page_shelves(D2D1_RECT_F view, float y) {
     const int64_t today = logical_today(now_epoch());
     for (size_t i = 0; i < items.size(); ++i) {
         const ShelfItem& it = *items[i];
-        const float mid = y + kRowH * 0.5f;
+        const float mid = y + kRowTwoH * 0.5f;
         if (i > 0) draw_line(l, r, y);
         draw_remove(r, mid, "sd_" + it.id, [this, copy = it]() {
             delete_with_undo(L"Item removed from shelf",
@@ -387,7 +387,7 @@ float AppWindow::draw_page_shelves(D2D1_RECT_F view, float y) {
         });
         float x = r - 26.0f; // controls, right to left
         const auto place = [&](float w) {
-            const D2D1_RECT_F b = D2D1::RectF(x - w, mid - kButtonH * 0.5f, x, mid + kButtonH * 0.5f);
+            const D2D1_RECT_F b = D2D1::RectF(x - w, mid - kRowTwoBtnH * 0.5f, x, mid + kRowTwoBtnH * 0.5f);
             x -= w + 4.0f;
             return b;
         };
@@ -423,7 +423,7 @@ float AppWindow::draw_page_shelves(D2D1_RECT_F view, float y) {
             x -= w + 4.0f;
         }
         draw_two_lines(l, mid, x - kGapTight, to_wide(it.title), to_wide(due_label(it.due_day, today)), kAccentAmber, to_wide(shelf_item_details(it, /*with_progress=*/false)));
-        y += kRowH;
+        y += kRowTwoH;
     }
     return c.bottom;
 }
@@ -802,7 +802,7 @@ float AppWindow::draw_balance_card(D2D1_RECT_F c) {
 }
 
 // A titled card of one-line rows.
-float AppWindow::text_rows_h(size_t n, float w) { return card_pad(w) * 2.0f + kCap18 + kGapPart + static_cast<float>(n) * kRowLineH - (kRowLineH - kCap15); }
+float AppWindow::text_rows_h(size_t n, float w) { return card_pad(w) * 2.0f + kCap18 + kGapPart + static_cast<float>(n) * kRowH - (kRowH - kCap14); }
 
 // Shown only when real insights exist: zero clutter when empty.
 float AppWindow::draw_highlights_card(D2D1_RECT_F at) {
@@ -810,13 +810,13 @@ float AppWindow::draw_highlights_card(D2D1_RECT_F at) {
     const float w = at.right - at.left, pad = card_pad(w), l = at.left + pad, r = at.right - pad;
     const D2D1_RECT_F c = D2D1::RectF(at.left, at.top, at.right, at.top + text_rows_h(insights.size(), w));
     draw_card(c);
-    float y = draw_cap(L"Rhythm & Highlights", l, c.top + pad, r, fmt_h2_.Get(), kTextPrimary) + kGapPart - (kRowLineH - kCap15) * 0.5f;
+    float y = draw_cap(L"Rhythm & Highlights", l, c.top + pad, r, fmt_h2_.Get(), kTextPrimary) + kGapPart - (kRowH - kCap14) * 0.5f;
     for (size_t i = 0; i < insights.size(); ++i) {
-        const float mid = y + kRowLineH * 0.5f, vw = std::ceil(measure_text_w(insights[i].value, fmt_body_.Get())) + 2.0f;
+        const float mid = y + kRowH * 0.5f, vw = std::ceil(measure_text_w(insights[i].value, fmt_body_.Get())) + 2.0f;
         if (i > 0) draw_line(l, r, y);
         draw_mid(insights[i].label, l, mid, std::max(l + 120.0f, r - vw - kGapItem), fmt_body_.Get(), kTextSecondary);
         draw_mid(insights[i].value, std::max(l + 120.0f + kGapItem, r - vw), mid, r, fmt_body_right_.Get(), kTextPrimary);
-        y += kRowLineH;
+        y += kRowH;
     }
     return c.bottom;
 }
@@ -834,10 +834,10 @@ float AppWindow::draw_recent_sessions_card(D2D1_RECT_F view, float y) {
                    L"Go to Today", "pr_go_td", [this]() { switch_page(NavPage::Today); });
         return c.bottom;
     }
-    y -= (kRowLineH - kCap15) * 0.5f;
+    y -= (kRowH - kCap14) * 0.5f;
     for (size_t i = 0; i < n; ++i) {
         const auto& win = wins[i];
-        const float mid = y + kRowLineH * 0.5f;
+        const float mid = y + kRowH * 0.5f;
         if (i > 0) draw_line(l, r, y);
         draw_dot(l, mid, bucket_color(win.bucket));
         draw_mid(to_wide(bucket_label(win.bucket)), l + 20.0f, mid, l + 88.0f, fmt_body_.Get(), kTextSecondary);
@@ -850,7 +850,7 @@ float AppWindow::draw_recent_sessions_card(D2D1_RECT_F view, float y) {
             x -= sw;
         }
         draw_mid(to_wide(win.title), l + 90.0f, mid, x - kGapItem, fmt_body_.Get(), kTextPrimary);
-        y += kRowLineH;
+        y += kRowH;
     }
     return c.bottom;
 }
@@ -947,14 +947,14 @@ void AppWindow::draw_category_shares(D2D1_RECT_F c) {
     const float pad = card_pad(c.right - c.left), l = c.left + pad, r = c.right - pad;
     const auto& cats = activity_summary_.categories;
     const double total = std::max<double>(1.0, static_cast<double>(activity_summary_.active_seconds));
-    float y = draw_cap(L"Categories", l, c.top + pad, r, fmt_h2_.Get(), kTextPrimary) + kGapPart - (kRowLineH - kCap15) * 0.5f;
+    float y = draw_cap(L"Categories", l, c.top + pad, r, fmt_h2_.Get(), kTextPrimary) + kGapPart - (kRowH - kCap14) * 0.5f;
     for (size_t i = 0; i < std::min<size_t>(6, cats.size()); ++i) {
-        const float mid = y + kRowLineH * 0.5f, share = static_cast<float>(static_cast<double>(cats[i].seconds) / total);
+        const float mid = y + kRowH * 0.5f, share = static_cast<float>(static_cast<double>(cats[i].seconds) / total);
         if (i > 0) draw_line(l, r, y);
         draw_mid(shown_activity_name(cats[i].category), l, mid, l + 130.0f, fmt_body_.Get(), kTextPrimary);
         draw_bar(D2D1::RectF(l + 138.0f, mid - 3.0f, r - 126.0f, mid + 3.0f), share, category_color(cats[i].category, cats[i].bucket, false));
         draw_mid(format_duration_hm(cats[i].seconds) + L", " + std::to_wstring(static_cast<int>(std::round(share * 100.0f))) + L"%", r - 122.0f, mid, r, fmt_body_right_.Get(), kTextSecondary);
-        y += kRowLineH;
+        y += kRowH;
     }
 }
 
@@ -975,33 +975,33 @@ void AppWindow::draw_ranked_card(D2D1_RECT_F c, bool sites) {
         }
         return;
     }
-    y -= (kRowLineH - kCap15) * 0.5f;
+    y -= (kRowH - kCap14) * 0.5f;
     constexpr float kCatW = 140.0f, kTimeW = 80.0f;
     const float name_r = l + std::min(140.0f, (r - l) * 0.38f), cat_l = r - kTimeW - kCatW;
     const auto longest = static_cast<float>(std::max<int64_t>(1, items.front().seconds));
     for (size_t i = 0; i < std::min<size_t>(8, items.size()); ++i) {
         const auto& it = items[i];
-        const float mid = y + kRowLineH * 0.5f;
+        const float mid = y + kRowH * 0.5f;
         const D2D1_COLOR_F col = category_color(it.category, it.bucket, false);
         const bool bar = cat_l - name_r > 60.0f;
         if (i > 0) draw_line(l, r, y);
         draw_mid(shown_activity_name(it.label), l, mid, bar ? name_r : cat_l - kGapTight, fmt_body_.Get(), kTextPrimary);
         if (bar) draw_bar(D2D1::RectF(name_r + kGapTight, mid - 3.0f, cat_l - 14.0f, mid + 3.0f), static_cast<float>(it.seconds) / longest, col);
         const std::wstring cat = shown_activity_name(it.category) + L" ▾";
-        const float cat_w = std::min(kCatW, std::ceil(measure_text_w(cat, fmt_small_.Get())) + 24.0f);
+        const float cat_w = std::min(kCatW, std::ceil(measure_text_w(cat, fmt_fine_.Get())) + 24.0f);
         const std::string id = prefix + std::to_string(i);
         draw_button(D2D1::RectF(cat_l - 6.0f, mid - 14.0f, cat_l + cat_w, mid + 14.0f), L"", id.c_str(), kBtnQuiet, [this, lbl = it.label, sites, cat = it.category, b = it.bucket]() {
             open_quick_categorize(lbl, sites, cat, b);
         });
         draw_dot(cat_l, mid, col);
-        draw_mid(cat, cat_l + 18.0f, mid, cat_l + kCatW, fmt_small_.Get(), kTextSecondary);
+        draw_mid(cat, cat_l + 18.0f, mid, cat_l + kCatW, fmt_fine_.Get(), kTextSecondary);
         draw_mid(format_duration_hm(it.seconds), r - kTimeW, mid, r, fmt_body_right_.Get(), kTextSecondary);
-        y += kRowLineH;
+        y += kRowH;
     }
 }
 
 float AppWindow::blocked_h(float w) const {
-    return card_pad(w) * 2.0f + kCap18 + kGapPart + static_cast<float>(std::min<size_t>(8, block_records_.size())) * kRowH - (kRowH - kTwoLines);
+    return card_pad(w) * 2.0f + kCap18 + kGapPart + static_cast<float>(std::min<size_t>(8, block_records_.size())) * kRowTwoH - (kRowTwoH - kTwoLines);
 }
 
 // What the guard blocked in this range, and the reason its card gave
@@ -1011,11 +1011,11 @@ void AppWindow::draw_blocked_card(D2D1_RECT_F c) {
     const size_t n = std::min<size_t>(8, block_records_.size());
     float y = draw_cap(L"Blocked Apps & Websites", l, c.top + pad, r, fmt_h2_.Get(), kTextPrimary);
     if (block_records_.size() > n) draw_cap(L"Latest " + std::to_wstring(n), l + 230.0f, y - kCap13, r, fmt_small_right_.Get(), kTextSecondary);
-    y += kGapPart - (kRowH - kTwoLines) * 0.5f;
+    y += kGapPart - (kRowTwoH - kTwoLines) * 0.5f;
     const int64_t today = local_day_of(now_epoch());
     for (size_t i = 0; i < n; ++i) {
         const BlockRecord& b = block_records_[i];
-        const float mid = y + kRowH * 0.5f;
+        const float mid = y + kRowTwoH * 0.5f;
         if (i > 0) draw_line(l, r, y);
         const int64_t day = local_day_of(b.epoch_s);
         const std::string at = hhmm_of(static_cast<int>((b.epoch_s - local_epoch_at(day, 0)) / 60));
@@ -1025,7 +1025,7 @@ void AppWindow::draw_blocked_card(D2D1_RECT_F c) {
         const std::string what = b.target + (b.title.empty() || b.title == b.target ? "" : ", " + b.title);
         draw_two_lines(l, mid, r - ww - kGapItem, to_wide(what), {}, kTextSecondary, to_wide(b.reason));
         draw_mid(when, r - ww, mid, r, fmt_body_right_.Get(), kTextSecondary);
-        y += kRowH;
+        y += kRowTwoH;
     }
 }
 
@@ -1125,7 +1125,7 @@ float AppWindow::draw_page_settings(D2D1_RECT_F view, float y) {
     if (settings_.close_to_tray) actions.push_back({L"Hide to Tray", "st_tray", kBtn, [this]() { hide_to_tray(); }});
     y = draw_page_title(view, y, L"Settings", {}, std::move(actions));
 
-    // One row of a card: a switch, or something else that `control` draws. The row is `kRowSetH` high.
+    // One row of a card: a switch, or something else that `control` draws. 
     struct Row {
         std::wstring name;
         bool on = false;
@@ -1139,14 +1139,14 @@ float AppWindow::draw_page_settings(D2D1_RECT_F view, float y) {
             persist_settings();
         };
     };
-    const auto card_h = [&](size_t n, float w) { return card_pad(w) * 2.0f + kCap18 + kGapPart + static_cast<float>(n) * kRowSetH - (kRowSetH - 24.0f); };
-    const auto group = [&](float l, float top, float r, std::wstring_view title, const std::vector<Row>& rows) {
-        const D2D1_RECT_F c = D2D1::RectF(l, top, r, top + card_h(rows.size(), r - l));
+    const auto card_h = [&](size_t n, float w, float row_h) { return card_pad(w) * 2.0f + kCap18 + kGapPart + static_cast<float>(n) * row_h - (row_h - 24.0f); };
+    const auto group = [&](float l, float top, float r, std::wstring_view title, const std::vector<Row>& rows, float row_h = kRowH) {
+        const D2D1_RECT_F c = D2D1::RectF(l, top, r, top + card_h(rows.size(), r - l, row_h));
         const float pad = card_pad(r - l), il = l + pad, ir = r - pad;
         draw_card(c);
-        float ry = draw_cap(title, il, top + pad, ir, fmt_h2_.Get(), kTextPrimary) + kGapPart - (kRowSetH - 24.0f) * 0.5f;
+        float ry = draw_cap(title, il, top + pad, ir, fmt_h2_.Get(), kTextPrimary) + kGapPart - (row_h - 24.0f) * 0.5f;
         for (size_t i = 0; i < rows.size(); ++i) {
-            const float mid = ry + kRowSetH * 0.5f;
+            const float mid = ry + row_h * 0.5f;
             if (i > 0) draw_line(il, ir, ry);
             if (rows[i].control) {
                 rows[i].control(il, mid, ir);
@@ -1154,7 +1154,7 @@ float AppWindow::draw_page_settings(D2D1_RECT_F view, float y) {
                 draw_mid(rows[i].name, il, mid, ir - 44.0f - kGapItem, fmt_body_.Get(), kTextPrimary);
                 draw_switch(ir, mid, rows[i].on, rows[i].id, rows[i].flip);
             }
-            ry += kRowSetH;
+            ry += row_h;
         }
         return c.bottom;
     };
@@ -1164,14 +1164,14 @@ float AppWindow::draw_page_settings(D2D1_RECT_F view, float y) {
         {L"", false, "", {}, [this](float l, float mid, float r) {
             const int from = minute_of_day(text::trim_ascii(PlatformWin::to_utf8(in_hours_from_))), to = minute_of_day(text::trim_ascii(PlatformWin::to_utf8(in_hours_to_)));
             const bool bad = from < 0 || to < 0 || from == to;
-            const float field_l = r - 160.0f, top = mid - kButtonH * 0.5f;
+            const float field_l = r - 160.0f, top = mid - kRowBtnH * 0.5f;
             const wchar_t* name = L"Hours for planned tasks";
             if (bad) draw_two_lines(l, mid, field_l - kGapItem, name, L"Use two different 24-hour times", kAccentPink, {});
             else if (to < from) draw_two_lines(l, mid, field_l - kGapItem, name, {}, kTextSecondary, L"Past midnight");
             else draw_mid(name, l, mid, field_l - kGapItem, fmt_body_.Get(), kTextPrimary);
-            draw_text_input(D2D1::RectF(field_l, top, field_l + 66.0f, top + kButtonH), TextFieldId::HoursFrom, in_hours_from_, L"09:00");
-            draw_mid(L"to", field_l + 66.0f, mid, r - 66.0f, fmt_small_mid_.Get(), kTextSecondary);
-            draw_text_input(D2D1::RectF(r - 66.0f, top, r, top + kButtonH), TextFieldId::HoursTo, in_hours_to_, L"22:00");
+            draw_text_input(D2D1::RectF(field_l, top, field_l + 66.0f, top + kRowBtnH), TextFieldId::HoursFrom, in_hours_from_, L"09:00");
+            draw_mid(L"to", field_l + 66.0f, mid, r - 66.0f, fmt_fine_mid_.Get(), kTextSecondary);
+            draw_text_input(D2D1::RectF(r - 66.0f, top, r, top + kRowBtnH), TextFieldId::HoursTo, in_hours_to_, L"22:00");
         }},
         {L"Ask what is next after 45 minutes without a block", settings_.time_checks, "st_time", toggle(&AppSettings::time_checks)}};
     const std::vector<Row> window = {
@@ -1210,12 +1210,12 @@ float AppWindow::draw_page_settings(D2D1_RECT_F view, float y) {
             const float bw = button_w(L"Calibrate…");
             draw_mid(L"Mouse sensor sensitivity", l, mid, r - bw - 90.0f, fmt_body_.Get(), kTextPrimary);
             draw_mid(std::to_wstring(static_cast<int>(std::round(settings_.mouse_cpi))) + L" DPI", r - bw - 90.0f, mid, r - bw - kGapItem, fmt_body_right_.Get(), kTextSecondary);
-            draw_button(D2D1::RectF(r - bw, mid - kButtonH * 0.5f, r, mid + kButtonH * 0.5f), L"Calibrate…", "st_mcal", kBtn, [this]() { open_modal(ModalKind::CalibrateMouse); });
+            draw_button(D2D1::RectF(r - bw, mid - kRowBtnH * 0.5f, r, mid + kRowBtnH * 0.5f), L"Calibrate…", "st_mcal", kBtn, [this]() { open_modal(ModalKind::CalibrateMouse); });
         }}};
     const std::vector<Row> data = {{L"", false, "", {}, [this](float l, float mid, float r) {
         const float bw = button_w(L"Delete All Data…");
         draw_two_lines(l, mid, r - bw - kGapItem, L"Local data", {}, kTextSecondary, L"Blocks, habits, shelves, limits, activity, and statistics");
-        draw_button(D2D1::RectF(r - bw, mid - kButtonH * 0.5f, r, mid + kButtonH * 0.5f), L"Delete All Data…", "st_clr", kBtnDeleteSoft, [this]() {
+        draw_button(D2D1::RectF(r - bw, mid - kRowTwoBtnH * 0.5f, r, mid + kRowTwoBtnH * 0.5f), L"Delete All Data…", "st_clr", kBtnDeleteSoft, [this]() {
             when_unlocked([this]() { open_modal(ModalKind::ConfirmClearData); });
         });
     }}};
@@ -1225,10 +1225,10 @@ float AppWindow::draw_page_settings(D2D1_RECT_F view, float y) {
         y = group(view.left, y, view.right, L"Planning", planning) + kGapCard;
         y = group(view.left, y, view.right, L"Window and Reminders", window) + kGapCard;
         y = group(view.left, y, view.right, L"Tracking and Limits", tracking) + kGapCard;
-        return group(view.left, y, view.right, L"Data", data);
+        return group(view.left, y, view.right, L"Data", data, kRowTwoH);
     }
     const float half = std::floor((w - kGapCard) * 0.5f);
-    const float a = group(view.left, group(view.left, y, view.left + half, L"Planning", planning) + kGapCard, view.left + half, L"Data", data);
+    const float a = group(view.left, group(view.left, y, view.left + half, L"Planning", planning) + kGapCard, view.left + half, L"Data", data, kRowTwoH);
     const float b = group(view.right - half, group(view.right - half, y, view.right, L"Window and Reminders", window) + kGapCard, view.right, L"Tracking and Limits", tracking);
     return std::max(a, b);
 }

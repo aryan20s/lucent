@@ -211,16 +211,16 @@ float AppWindow::form_sound(float l, float y, float r) {
 
 // Things to choose from: each has a name, what it does, and one button.
 float AppWindow::form_options(float l, float y, float r, std::initializer_list<FormOption> options) {
-    constexpr float kTrim = (kRowH - kButtonH) * 0.5f, kBw = 104.0f;
+    constexpr float kTrim = (kRowTwoH - kRowTwoBtnH) * 0.5f, kBw = 104.0f;
     y -= kTrim;
     bool first = true;
     for (const FormOption& o : options) {
-        const float mid = y + kRowH * 0.5f;
+        const float mid = y + kRowTwoH * 0.5f;
         if (!first) draw_line(l, r, y);
         first = false;
         draw_two_lines(l, mid, r - kBw - kGapItem, o.name, {}, kTextSecondary, o.details);
-        draw_button(D2D1::RectF(r - kBw, mid - kButtonH * 0.5f, r, mid + kButtonH * 0.5f), o.button, o.id, o.style, o.on_click, o.enabled);
-        y += kRowH;
+        draw_button(D2D1::RectF(r - kBw, mid - kRowTwoBtnH * 0.5f, r, mid + kRowTwoBtnH * 0.5f), o.button, o.id, o.style, o.on_click, o.enabled);
+        y += kRowTwoH;
     }
     return y - kTrim;
 }
@@ -514,7 +514,7 @@ void AppWindow::draw_suffix_field(D2D1_RECT_F r, TextFieldId id, std::wstring_vi
         brush_->SetColor(kFocusRing);
         dc_->DrawRoundedRectangle(inset_rrect(r, kCtlRadius, 1.5f), brush_.Get(), 1.5f);
     }
-    IDWriteTextFormat* fmt = fmt_label_.Get();
+    IDWriteTextFormat* fmt = (r.bottom - r.top < kButtonH - 0.5f ? fmt_fine_bold_ : fmt_label_).Get(); // smaller in a row
     const float mid = (r.top + r.bottom) * 0.5f;
     const float wn = value.empty() ? 0.0f : measure_text_w(value, fmt), ws = measure_text_w(suffix, fmt);
     const float gx = std::floor((r.left + r.right - (wn + 4.0f + ws)) * 0.5f);
@@ -705,7 +705,7 @@ float AppWindow::draw_block_options(float l, float y, float r) {
     const uint64_t hk = hash_cstr("mc_more");
     const float base = y + kCap18;
     const D2D1_COLOR_F col = lerp_col(kTextPrimary, kAccentCyan, hover_amount(hk) * 0.5f);
-    draw_cap(comp_more_open_ ? L"▾" : L"▸", l, base - kCap15, l + 18.0f, fmt_body_.Get(), col);
+    draw_cap(comp_more_open_ ? L"▾" : L"▸", l, base - kCap14, l + 18.0f, fmt_body_.Get(), col);
     draw_cap(L"More options", l + 20.0f, y, r, fmt_h2_.Get(), col);
     if (!comp_more_open_) {
         std::string sum;
@@ -777,7 +777,7 @@ void AppWindow::draw_strictness_help() {
     const wchar_t* items[4] = {L"Topmost reminder and warm pad chime", L"1-click open and 5-minute start",
                                level == 1 && comp_bucket_ != 0 ? L"Blocks short videos and social feeds" : L"Contextual app and site guard",
                                L"No pausing or finishing early"};
-    constexpr float kPad = 20.0f, kStep = kCap15 + kGapItem, pw = 330.0f, ph = kPad * 2.0f + kCap18 + kGapPart + kStep * 4.0f - kGapItem;
+    constexpr float kPad = 20.0f, kStep = kCap14 + kGapItem, pw = 330.0f, ph = kPad * 2.0f + kCap18 + kGapPart + kStep * 4.0f - kGapItem;
     const float px = std::floor(std::clamp(anchor.right - pw, modal_rect_.left + 12.0f, modal_rect_.right - pw - 12.0f));
     const float py = std::floor(anchor.bottom + ph + 10.0f <= modal_rect_.bottom ? anchor.bottom + 8.0f : anchor.top - ph - 8.0f);
     const D2D1_RECT_F pop = D2D1::RectF(px, py, px + pw, py + ph);

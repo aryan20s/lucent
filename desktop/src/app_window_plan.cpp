@@ -350,10 +350,10 @@ void AppWindow::draw_plan(float w, float h) {
 
 float AppWindow::draw_plan_rows(float left_edge, float y, float right_edge) {
     const float pad = card_pad(right_edge - left_edge), l = left_edge + pad, r = right_edge - pad;
-    constexpr float kTrim = (kRowH - kButtonH) * 0.5f, kAskH = 48.0f;
+    constexpr float kTrim = (kRowTwoH - kRowTwoBtnH) * 0.5f, kAskH = 54.0f;
     const bool none = plan_items_.empty();
-    float body_h = none ? kEmptyTextH : static_cast<float>(plan_items_.size()) * kRowH - kTrim * 2.0f;
-    if (!plan_step_id_.empty()) body_h += kAskH;
+    float body_h = none ? kEmptyTextH : static_cast<float>(plan_items_.size()) * kRowTwoH - kTrim * 2.0f;
+    if (!plan_step_id_.empty()) body_h += plan_items_.back().id == plan_step_id_ ? kAskH - 6.0f : kAskH;
     const D2D1_RECT_F todo = D2D1::RectF(left_edge, y, right_edge, y + pad * 2.0f + kCap18 + kGapPart + body_h + kGapCard + capture_h());
     draw_card(todo);
     y = draw_cap(L"To Do", l, y + pad, r, fmt_h2_.Get(), kTextPrimary) + kGapPart;
@@ -365,8 +365,8 @@ float AppWindow::draw_plan_rows(float left_edge, float y, float right_edge) {
         const bool on = pick != plan_picks_.end();
         const size_t nth = static_cast<size_t>(pick - plan_picks_.begin());
         const bool asks = plan_step_id_ == it.id;
-        const float mid = y + kRowH * 0.5f;
-        const D2D1_RECT_F head = D2D1::RectF(l - kRowOverhang, y, r + kRowOverhang, y + kRowH);
+        const float mid = y + kRowTwoH * 0.5f;
+        const D2D1_RECT_F head = D2D1::RectF(l - kRowOverhang, y, r + kRowOverhang, y + kRowTwoH);
         const std::string rid = "pr_" + it.id;
         const uint64_t hk = hash_cstr(rid.c_str());
         if (line) draw_line(l, r, y);
@@ -382,11 +382,11 @@ float AppWindow::draw_plan_rows(float left_edge, float y, float right_edge) {
         // The marker holds the order things were chosen in
         brush_->SetColor(on ? kAccentCyan : rgba(255, 255, 255, 0.26f));
         dc_->FillEllipse(D2D1::Ellipse(D2D1::Point2F(l + 11.0f, mid), 11.0f, 11.0f), brush_.Get());
-        if (on) draw_mid(std::to_wstring(nth + 1), l, mid, l + 22.0f, fmt_small_center_.Get(), kBgBottom);
+        if (on) draw_mid(std::to_wstring(nth + 1), l, mid, l + 22.0f, fmt_fine_bold_mid_.Get(), kBgBottom);
 
         draw_remove(r, mid, "px_" + it.id, [this, it]() { drop_item(it); });
         float right = r - kGapCard;
-        const auto box = [&](float x, float bw) { return D2D1::RectF(x, mid - kButtonH * 0.5f, x + bw, mid + kButtonH * 0.5f); };
+        const auto box = [&](float x, float bw) { return D2D1::RectF(x, mid - kRowTwoBtnH * 0.5f, x + bw, mid + kRowTwoBtnH * 0.5f); };
         if (on) {
             constexpr float bw = 42.0f, cw = 72.0f, tw = 84.0f;
             float x = right - cw - bw * 4.0f;
@@ -433,9 +433,9 @@ float AppWindow::draw_plan_rows(float left_edge, float y, float right_edge) {
         }
         const float tx = l + 36.0f;
         draw_item_lines(tx, mid, right, it, asks ? L"Needs a first 5-minute step" : L"No first step yet");
-        y += kRowH;
+        y += kRowTwoH;
         if (asks) {
-            const float sy = y + 4.0f, bw = button_w(L"Set Step"), br = r - kGapCard;
+            const float sy = y + 7.0f, bw = button_w(L"Set Step"), br = r - kGapCard;
             draw_text_input(D2D1::RectF(tx, sy, br - bw - kGapTight, sy + kButtonH), TextFieldId::PlanStep, in_plan_step_, L"First 5-minute step, like “Open the document”");
             draw_button(D2D1::RectF(br - bw, sy, br, sy + kButtonH), L"Set Step", "pl_step", kBtn, [this]() { save_plan_step(); }, !blank(in_plan_step_));
             scroll_into_view(head.top, sy + kButtonH + kGapItem);
@@ -447,19 +447,19 @@ float AppWindow::draw_plan_rows(float left_edge, float y, float right_edge) {
     y = todo.bottom;
 
     if (!plan_today_.empty()) {
-        constexpr float kSpare = (kRowLineH - kCap15) * 0.5f;
+        constexpr float kSpare = (kRowH - kCap14) * 0.5f;
         y += kGapCard;
-        const D2D1_RECT_F c = D2D1::RectF(left_edge, y, right_edge, y + pad * 2.0f + kCap18 + kGapPart + static_cast<float>(plan_today_.size()) * kRowLineH - kSpare * 2.0f);
+        const D2D1_RECT_F c = D2D1::RectF(left_edge, y, right_edge, y + pad * 2.0f + kCap18 + kGapPart + static_cast<float>(plan_today_.size()) * kRowH - kSpare * 2.0f);
         draw_card(c);
         y = draw_cap(L"Already Planned", l, y + pad, r, fmt_h2_.Get(), kTextPrimary) + kGapPart - kSpare;
         for (size_t i = 0; i < plan_today_.size(); ++i) {
             const NextUp& b = plan_today_[i];
-            const float mid = y + kRowLineH * 0.5f;
+            const float mid = y + kRowH * 0.5f;
             if (i > 0) draw_line(l, r, y);
             draw_mid(to_wide(clock_of(b.start_epoch_s)), l, mid, l + 48.0f, fmt_body_.Get(), kTextSecondary);
             draw_mid(to_wide(b.item.title), l + 50.0f, mid, r - 90.0f, fmt_body_.Get(), kTextPrimary);
             draw_mid(b.missed ? std::wstring(L"Missed") : to_wide(dur_text(b.item.minutes)), r - 90.0f, mid, r, fmt_body_right_.Get(), b.missed ? kAccentAmber : kTextSecondary);
-            y += kRowLineH;
+            y += kRowH;
         }
         y = c.bottom;
     }
@@ -595,11 +595,11 @@ void AppWindow::refresh_todo() {
 
 float AppWindow::draw_todo_card(D2D1_RECT_F at) {
     const float pad = card_pad(at.right - at.left), l = at.left + pad, r = at.right - pad;
-    constexpr float kTrim = (kRowH - kButtonH) * 0.5f, kEditW = 52.0f;
+    constexpr float kTrim = (kRowTwoH - kRowTwoBtnH) * 0.5f, kEditW = 52.0f;
     const size_t shown = std::min(todo_items_.size(), kTodoRows);
     const bool more = todo_items_.size() > shown, narrow = r - l < 480.0f;
     const float steps_r = r - kEditW - kGapTight;
-    float body_h = shown > 0 ? static_cast<float>(shown) * kRowH - kTrim * 2.0f + kGapCard : 0.0f;
+    float body_h = shown > 0 ? static_cast<float>(shown) * kRowTwoH - kTrim * 2.0f + kGapCard : 0.0f;
     for (size_t i = 0; i < shown; ++i) {
         const PlanItem& it = todo_items_[i];
         if (steps_open_ == it.id && !it.step.empty()) body_h += step_lines_height(checklist::steps_of(it.step, it.more), steps_r - l) + kGapTight;
@@ -614,13 +614,13 @@ float AppWindow::draw_todo_card(D2D1_RECT_F at) {
     for (size_t i = 0; i < shown; ++i) {
         const PlanItem it = todo_items_[i];
         const auto steps = checklist::steps_of(it.step, it.more);
-        const float mid = y + kRowH * 0.5f;
+        const float mid = y + kRowTwoH * 0.5f;
         if (line) draw_line(l, r, y);
         line = true;
         draw_remove(r, mid, "tx_" + it.id, [this, it]() { drop_item(it); });
         float x = r - 26.0f; // controls, right to left
         const auto place = [&](float w) {
-            const D2D1_RECT_F b = D2D1::RectF(x - w, mid - kButtonH * 0.5f, x, mid + kButtonH * 0.5f);
+            const D2D1_RECT_F b = D2D1::RectF(x - w, mid - kRowTwoBtnH * 0.5f, x, mid + kRowTwoBtnH * 0.5f);
             x -= w + 4.0f;
             return b;
         };
@@ -630,10 +630,10 @@ float AppWindow::draw_todo_card(D2D1_RECT_F at) {
         if (steps.empty()) draw_button_dyn(stp, narrow ? L"+" : L"Steps…", "stp_" + it.id, kBtnQuiet, [this, it]() { edit_plan_item(it); });
         else draw_steps_button(stp, it.id, steps.size(), narrow);
         draw_item_lines(l, mid, x - kGapTight, it, L"No first step yet");
-        y += kRowH;
+        y += kRowTwoH;
         if (steps_open_ == it.id && !steps.empty()) {
             draw_step_lines(l, y, steps_r, steps);
-            draw_button_dyn(D2D1::RectF(r - kEditW, y - 2.0f, r, y - 2.0f + kButtonH), L"Edit…", "ty_" + it.id, kBtnQuiet, [this, it]() { edit_plan_item(it); });
+            draw_button_dyn(D2D1::RectF(r - kEditW, y - 2.0f, r, y - 2.0f + kRowTwoBtnH), L"Edit…", "ty_" + it.id, kBtnQuiet, [this, it]() { edit_plan_item(it); });
             y += step_lines_height(steps, steps_r - l) + kGapTight;
             line = false;
         }

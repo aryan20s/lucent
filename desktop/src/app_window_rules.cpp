@@ -179,7 +179,7 @@ float AppWindow::draw_rules_editor(float l, float y, float r) {
 // What the rules would have counted in the last 7 days, and what the exclusions kept out.
 float AppWindow::draw_rules_preview(float l, float y, float r) {
     if (!rules_problem_.message.empty()) return y;
-    constexpr float kSpare = (kRowLineH - kCap15) * 0.5f;
+    constexpr float kSpare = (kRowH - kCap14) * 0.5f;
     const auto section = [&](const wchar_t* title, int64_t seconds, const std::vector<MatchPreviewRow>& rows) {
         y = form_label(l, y + kGapCard, r, title, seconds > 0 ? format_duration_hm(seconds) : std::wstring());
         if (rows.empty()) {
@@ -188,11 +188,11 @@ float AppWindow::draw_rules_preview(float l, float y, float r) {
         }
         y += 8.0f - kSpare;
         for (size_t i = 0; i < rows.size(); ++i) {
-            const float mid = y + kRowLineH * 0.5f;
+            const float mid = y + kRowH * 0.5f;
             if (i > 0) draw_line(l, r, y);
             draw_mid(to_wide(rule_match::describe(rows[i].kind, rows[i].app, rows[i].text)), l, mid, r - 96.0f, fmt_body_.Get(), kTextPrimary);
             draw_mid(format_duration_hm(rows[i].seconds), r - 90.0f, mid, r, fmt_body_right_.Get(), kTextSecondary);
-            y += kRowLineH;
+            y += kRowH;
         }
         y -= kSpare;
     };
@@ -419,7 +419,7 @@ void AppWindow::draw_app_suggestions(float h) {
         else if (hv > 0.01f) fill_rrect(row, kCtlRadius, rgba(255, 255, 255, 0.08f * hv));
         if (std::find(added.begin(), added.end(), app.app) != added.end()) draw_mid(L"✓", l + 8.0f, mid, l + 26.0f, fmt_small_.Get(), kAccentCyan);
         draw_mid(to_wide(app.app), l + 28.0f, mid, r - 96.0f, fmt_body_.Get(), kTextPrimary);
-        draw_mid(format_duration_hm(app.seconds), r - 92.0f, mid, r - 8.0f, fmt_small_right_.Get(), kTextSecondary);
+        draw_mid(format_duration_hm(app.seconds), r - 92.0f, mid, r - 8.0f, fmt_fine_right_.Get(), kTextSecondary);
         buttons_.push_back(HitButton{row, hk, [this, name = app.app]() { pick_app_suggestion(name); }, true});
         y += kSuggestRowH;
     }

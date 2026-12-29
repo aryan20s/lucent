@@ -166,13 +166,13 @@ float AppWindow::draw_stats_categories(D2D1_RECT_F view, float y) {
 
 // What no rule covers: one click puts it in a bucket.
 float AppWindow::draw_uncategorized_card(D2D1_RECT_F view, float y) {
-    constexpr float kTrim = (kRowSetH - kButtonH) * 0.5f;
+    constexpr float kTrim = (kRowH - kRowBtnH) * 0.5f;
     constexpr const wchar_t* kNames[4] = {L"Work", L"Hobby", L"Fun", L"Drift"};
     const auto& loose = category_view_.uncategorized;
     const size_t n = category_loose_open_ ? loose.size() : std::min(kLooseShown, loose.size());
     const bool more = loose.size() > kLooseShown;
     const float pad = card_pad(view.right - view.left), l = view.left + pad, r = view.right - pad;
-    const D2D1_RECT_F card = D2D1::RectF(view.left, y, view.right, y + pad * 2.0f + kCap18 + kGapPart + static_cast<float>(n) * kRowSetH - kTrim * 2.0f + (more ? kGapCard + kButtonH : 0.0f));
+    const D2D1_RECT_F card = D2D1::RectF(view.left, y, view.right, y + pad * 2.0f + kCap18 + kGapPart + static_cast<float>(n) * kRowH - kTrim * 2.0f + (more ? kGapCard + kButtonH : 0.0f));
     draw_card(card);
     y = draw_cap(L"Not Categorized Yet", l, y + pad, r, fmt_h2_.Get(), kTextPrimary);
     draw_cap(format_duration_hm(category_view_.uncategorized_seconds) + L" in the last 7 days", l + 190.0f, y - kCap13, r, fmt_small_right_.Get(), kTextSecondary);
@@ -180,18 +180,18 @@ float AppWindow::draw_uncategorized_card(D2D1_RECT_F view, float y) {
     float widths[4]{}, all = 0.0f;
     for (int b = 0; b < 4; ++b) all += widths[b] = button_w(kNames[b]);
     for (size_t i = 0; i < n; ++i) {
-        const float mid = y + kRowSetH * 0.5f;
+        const float mid = y + kRowH * 0.5f;
         if (i > 0) draw_line(l, r, y);
         float x = r - all;
-        fill_rrect(D2D1::RectF(x, mid - kButtonH * 0.5f, r, mid + kButtonH * 0.5f), kCtlRadius, kSegTrack);
+        fill_rrect(D2D1::RectF(x, mid - kRowBtnH * 0.5f, r, mid + kRowBtnH * 0.5f), kCtlRadius, kSegTrack);
         for (int b = 0; b < 4; ++b) {
-            draw_button_dyn(D2D1::RectF(x, mid - kButtonH * 0.5f, x + widths[b], mid + kButtonH * 0.5f), kNames[b], "ct_q" + std::to_string(b) + loose[i].label, kBtnQuiet,
+            draw_button_dyn(D2D1::RectF(x, mid - kRowBtnH * 0.5f, x + widths[b], mid + kRowBtnH * 0.5f), kNames[b], "ct_q" + std::to_string(b) + loose[i].label, kBtnQuiet,
                             [this, item = loose[i], b]() { categorize_activity(item, b); });
             x += widths[b];
         }
         draw_mid(format_duration_hm(loose[i].seconds), r - all - 96.0f, mid, r - all - 16.0f, fmt_body_right_.Get(), kTextSecondary);
         draw_mid(W(loose[i].label), l, mid, r - all - 100.0f, fmt_body_.Get(), kTextPrimary);
-        y += kRowSetH;
+        y += kRowH;
     }
     if (more) {
         const std::wstring label = category_loose_open_ ? L"Show Fewer" : L"Show All " + std::to_wstring(loose.size());
@@ -201,9 +201,9 @@ float AppWindow::draw_uncategorized_card(D2D1_RECT_F view, float y) {
 }
 
 float AppWindow::draw_rules_table(D2D1_RECT_F view, float y) {
-    constexpr float kHeadH = 48.0f, kRuleH = 60.0f, kEditW = 62.0f;
+    constexpr float kHeadH = 48.0f, kEditW = 62.0f;
     const float w = view.right - view.left, pad = card_pad(w), l = view.left + pad, r = view.right - pad;
-    const D2D1_RECT_F card = D2D1::RectF(view.left, y, view.right, y + kHeadH + kRuleH * static_cast<float>(category_rows_.size()));
+    const D2D1_RECT_F card = D2D1::RectF(view.left, y, view.right, y + kHeadH + kRowTwoH * static_cast<float>(category_rows_.size()));
     draw_card(card);
     // Right to left: Edit, the week's time, today's limit, the category; the rule takes the rest
     const bool wide = w >= 900.0f;
@@ -218,7 +218,7 @@ float AppWindow::draw_rules_table(D2D1_RECT_F view, float y) {
     for (size_t i = 0; i < category_rows_.size() && i < category_view_.rows.size(); ++i) {
         const CategoryRowText& t = category_rows_[i];
         const CategoryRule& rule = category_view_.rows[i].rule;
-        const float mid = y + kRuleH * 0.5f;
+        const float mid = y + kRowTwoH * 0.5f;
         draw_line(card.left, card.right, y);
         draw_two_lines(l, mid, cat_l - kGapItem, t.name, {}, kTextSecondary, t.matches);
         draw_dot(cat_l, mid, category_color(rule.category, rule.bucket, false));
@@ -234,8 +234,8 @@ float AppWindow::draw_rules_table(D2D1_RECT_F view, float y) {
             draw_mid(L"No limit", limit_l, mid, limit_l + 112.0f, fmt_body_.Get(), kTextMuted);
         }
         draw_mid(t.time, time_r - 90.0f, mid, time_r, fmt_body_right_.Get(), kTextPrimary);
-        draw_button_dyn(D2D1::RectF(r - kEditW, mid - kButtonH * 0.5f, r, mid + kButtonH * 0.5f), L"Edit…", "ct_e" + rule.id, kBtn, [this, copy = rule]() { open_edit_category_rule(copy); });
-        y += kRuleH;
+        draw_button_dyn(D2D1::RectF(r - kEditW, mid - kRowTwoBtnH * 0.5f, r, mid + kRowTwoBtnH * 0.5f), L"Edit…", "ct_e" + rule.id, kBtn, [this, copy = rule]() { open_edit_category_rule(copy); });
+        y += kRowTwoH;
     }
     return card.bottom;
 }

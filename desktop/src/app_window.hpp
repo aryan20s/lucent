@@ -717,7 +717,7 @@ private:
     float message_h(std::wstring_view msg, float w);
     float draw_empty(float l, float y, float r, std::wstring_view title, std::wstring_view desc,
                      std::wstring_view action = {}, const char* id = "", std::function<void()> on_action = {});
-    static constexpr float kEmptyTextH = 32.0f, kEmptyH = kEmptyTextH + 28.0f + 32.0f; // without and with its button
+    static constexpr float kEmptyTextH = 31.0f, kEmptyH = kEmptyTextH + 28.0f + 32.0f; // without and with its button
     float button_w(std::wstring_view label);
     void draw_button(D2D1_RECT_F r, std::wstring_view label, const char* id, int style, std::function<void()> on_click, bool enabled = true);
     void draw_button_dyn(D2D1_RECT_F r, std::wstring_view label, const std::string& id, int style, std::function<void()> on_click, bool enabled = true);
@@ -858,7 +858,9 @@ private:
     // By role; sizes are set in create_d2d_resources
     Microsoft::WRL::ComPtr<IDWriteTextFormat> fmt_timer_, fmt_page_, fmt_h1_, fmt_h2_, fmt_h2_center_;
     Microsoft::WRL::ComPtr<IDWriteTextFormat> fmt_body_, fmt_body_bold_, fmt_body_right_, fmt_body_mid_, fmt_body_bold_mid_;
+    Microsoft::WRL::ComPtr<IDWriteTextFormat> fmt_nav_, fmt_nav_bold_;                        // sidebar and calendar headings
     Microsoft::WRL::ComPtr<IDWriteTextFormat> fmt_small_, fmt_small_right_, fmt_small_mid_;
+    Microsoft::WRL::ComPtr<IDWriteTextFormat> fmt_fine_, fmt_fine_right_, fmt_fine_mid_, fmt_fine_bold_, fmt_fine_bold_mid_; // details and buttons in rows
     Microsoft::WRL::ComPtr<IDWriteTextFormat> fmt_label_, fmt_small_center_; // 13 semibold: labels and buttons
     Microsoft::WRL::ComPtr<IDWriteTextFormat> fmt_wrap_small_, fmt_wrap_body_, fmt_wrap_h2_, fmt_wrap_h1_;
     TextRunCache text_cache_;

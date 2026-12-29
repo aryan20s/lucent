@@ -31,18 +31,23 @@ bool AppWindow::create_d2d_resources() {
         return true;
     };
 
-    // Four sizes: 28 page, 24 block or dialog title and big numbers, 18 card title, 15 rows, 13 details and buttons
+    // 28 page, 24 block or dialog title and big numbers, 18 card title, 15 headings of the sidebar and calendar,
+    // 14 rows, fields and messages, 13 labels and buttons, 12 details and buttons in rows
     constexpr auto kRegular = DWRITE_FONT_WEIGHT_NORMAL, kSemi = DWRITE_FONT_WEIGHT_SEMI_BOLD;
     constexpr auto kCenter = DWRITE_TEXT_ALIGNMENT_CENTER, kRight = DWRITE_TEXT_ALIGNMENT_TRAILING;
     if (!make_fmt(fmt_timer_, kPrimaryFont, kSemi, 54.0f) || !make_fmt(fmt_page_, kPrimaryFont, kSemi, 28.0f) ||
         !make_fmt(fmt_h1_, kPrimaryFont, kSemi, 24.0f) || !make_fmt(fmt_h2_, kPrimaryFont, kSemi, 18.0f) ||
         !make_fmt(fmt_h2_center_, kPrimaryFont, kSemi, 18.0f, kCenter) ||
-        !make_fmt(fmt_body_, kPrimaryFont, kRegular, 15.0f) || !make_fmt(fmt_body_bold_, kPrimaryFont, kSemi, 15.0f) ||
-        !make_fmt(fmt_body_right_, kPrimaryFont, kRegular, 15.0f, kRight) || !make_fmt(fmt_body_mid_, kPrimaryFont, kRegular, 15.0f, kCenter) ||
+        !make_fmt(fmt_nav_, kPrimaryFont, kRegular, 15.0f) || !make_fmt(fmt_nav_bold_, kPrimaryFont, kSemi, 15.0f) ||
+        !make_fmt(fmt_body_, kPrimaryFont, kRegular, 14.0f) || !make_fmt(fmt_body_bold_, kPrimaryFont, kSemi, 14.0f) ||
+        !make_fmt(fmt_body_right_, kPrimaryFont, kRegular, 14.0f, kRight) || !make_fmt(fmt_body_mid_, kPrimaryFont, kRegular, 15.0f, kCenter) ||
         !make_fmt(fmt_body_bold_mid_, kPrimaryFont, kSemi, 15.0f, kCenter) ||
         !make_fmt(fmt_small_, kPrimaryFont, kRegular, 13.0f) || !make_fmt(fmt_label_, kPrimaryFont, kSemi, 13.0f) ||
         !make_fmt(fmt_small_center_, kPrimaryFont, kSemi, 13.0f, kCenter) || !make_fmt(fmt_small_mid_, kPrimaryFont, kRegular, 13.0f, kCenter) ||
-        !make_fmt(fmt_small_right_, kPrimaryFont, kRegular, 13.0f, kRight)) return false;
+        !make_fmt(fmt_small_right_, kPrimaryFont, kRegular, 13.0f, kRight) ||
+        !make_fmt(fmt_fine_, kPrimaryFont, kRegular, 12.0f) || !make_fmt(fmt_fine_right_, kPrimaryFont, kRegular, 12.0f, kRight) ||
+        !make_fmt(fmt_fine_mid_, kPrimaryFont, kRegular, 12.0f, kCenter) || !make_fmt(fmt_fine_bold_, kPrimaryFont, kSemi, 12.0f) ||
+        !make_fmt(fmt_fine_bold_mid_, kPrimaryFont, kSemi, 12.0f, kCenter)) return false;
     // Wrapping text: top-aligned, measured with a text layout
     auto make_wrap = [&](ComPtr<IDWriteTextFormat>& out, DWRITE_FONT_WEIGHT w, float sz) -> bool {
         if (FAILED(dwrite_->CreateTextFormat(kPrimaryFont, nullptr, w, DWRITE_FONT_STYLE_NORMAL,
@@ -51,7 +56,7 @@ bool AppWindow::create_d2d_resources() {
         out->SetWordWrapping(DWRITE_WORD_WRAPPING_EMERGENCY_BREAK);
         return true;
     };
-    return make_wrap(fmt_wrap_small_, kRegular, 13.0f) && make_wrap(fmt_wrap_body_, kRegular, 15.0f) &&
+    return make_wrap(fmt_wrap_small_, kRegular, 13.0f) && make_wrap(fmt_wrap_body_, kRegular, 14.0f) &&
            make_wrap(fmt_wrap_h2_, kSemi, 18.0f) && make_wrap(fmt_wrap_h1_, kSemi, 24.0f);
 }
 bool AppWindow::ensure_gpu_resources() {

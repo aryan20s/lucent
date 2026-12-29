@@ -13,7 +13,7 @@ namespace {
 constexpr int kFirstStepField = static_cast<int>(TextFieldId::Step0);
 constexpr float kStepRow = 36.0f;    // editor
 constexpr float kCheckRow = 34.0f;   // checklist of the running block
-constexpr float kLineRow = 28.0f;    // steps that are only read
+constexpr float kLineRow = 24.0f;    // steps that are only read
 constexpr size_t kPreviewLines = 6;
 
 bool blank(const std::wstring& s) { return text::trim_ascii(PlatformWin::to_utf8(s)).empty(); }
@@ -119,7 +119,7 @@ float AppWindow::draw_steps_editor(float l, float y, float r, bool required, boo
     for (size_t i = 0; i < in_steps_.size(); ++i) {
         const float mid = y + kStepRow * 0.5f;
         if (i > 0) draw_line(l, r, y);
-        draw_mid(std::to_wstring(i + 1), l, mid, l + kNumW - 5.0f, fmt_small_right_.Get(), kTextSecondary);
+        draw_mid(std::to_wstring(i + 1), l, mid, l + kNumW - 5.0f, fmt_fine_right_.Get(), kTextSecondary);
         if (i > 0 && !blank(in_steps_[i])) {
             const std::string n = std::to_string(i);
             draw_remove(r - 12.0f, mid, "stx_" + n, [this, i]() {
@@ -134,7 +134,7 @@ float AppWindow::draw_steps_editor(float l, float y, float r, bool required, boo
                 if (is_step_field(focused_field_)) focus_step(i - 1);
             });
         } else if (i == 0) {
-            draw_mid(L"First 5 min", r - 90.0f, mid, r - 12.0f, fmt_small_right_.Get(), kAccentCyan);
+            draw_mid(L"First 5 min", r - 90.0f, mid, r - 12.0f, fmt_fine_right_.Get(), kAccentCyan);
         }
         field_bare_ = true; // the list is one box
         draw_text_input(D2D1::RectF(l + kNumW, y + 2.0f, r - trailing(i), y + heights[i] - 2.0f), field_id(i), in_steps_[i], i == 0 ? L"Something that takes 5 minutes" : L"Add a step");
@@ -154,7 +154,7 @@ bool AppWindow::shows_checklist() const noexcept {
 }
 
 float AppWindow::check_row_height(const ChecklistItem& item, float w) {
-    return std::max(kCheckRow, wrapped_cap_h(to_wide(item.text), w - 30.0f, fmt_wrap_body_.Get()) + kCheckRow - kCap15);
+    return std::max(kCheckRow, wrapped_cap_h(to_wide(item.text), w - 30.0f, fmt_wrap_body_.Get()) + kCheckRow - kCap14);
 }
 
 float AppWindow::hero_field_h(float w) { return wrapped_field_height(TextFieldId::HeroStep, in_hero_step_, w, kButtonH, 12.0f); }
@@ -186,7 +186,7 @@ void AppWindow::draw_checklist_card(D2D1_RECT_F c) {
         const float hv = hover_amount(hk);
         if (is_next) fill_rrect(row, kCtlRadius, kRowOn);
         if (hv > 0.01f) fill_rrect(row, kCtlRadius, rgba(255, 255, 255, 0.04f * hv));
-        const float text_y = y + (kCheckRow - kCap15) * 0.5f, by = y + (kCheckRow - 18.0f) * 0.5f; // the box is level with the first line
+        const float text_y = y + (kCheckRow - kCap14) * 0.5f, by = y + (kCheckRow - 18.0f) * 0.5f; // the box is level with the first line
         const D2D1_RECT_F box = D2D1::RectF(l, by, l + 18.0f, by + 18.0f);
         fill_rrect(box, 3.0f, on ? kAccentCyan : is_next ? rgba(92, 212, 255, 0.50f) : rgba(255, 255, 255, 0.26f));
         if (on) {
@@ -199,7 +199,7 @@ void AppWindow::draw_checklist_card(D2D1_RECT_F c) {
         if (on && SUCCEEDED(dwrite_->CreateTextLayout(t.data(), static_cast<UINT32>(t.size()), fmt_wrap_body_.Get(), r - tx, 4000.0f, struck.GetAddressOf()))) {
             struck->SetStrikethrough(TRUE, DWRITE_TEXT_RANGE{0, static_cast<UINT32>(t.size())});
             brush_->SetColor(kTextMuted);
-            dc_->DrawTextLayout(D2D1::Point2F(tx, text_y + kCap15 - 15.0f * kAscent), struck.Get(), brush_.Get());
+            dc_->DrawTextLayout(D2D1::Point2F(tx, text_y + kCap14 - 14.0f * kAscent), struck.Get(), brush_.Get());
         } else {
             draw_wrapped_cap(t, tx, text_y, r, fmt_wrap_body_.Get(), on ? kTextMuted : kTextPrimary);
         }
@@ -227,7 +227,7 @@ void AppWindow::add_hero_steps(const std::string& typed) {
 // ----------------------------------------------------------------------------
 
 float AppWindow::step_line_height(const std::string& step, float w) {
-    return std::max(kLineRow, wrapped_cap_h(to_wide(step), w - 20.0f, fmt_wrap_body_.Get()) + kLineRow - kCap15);
+    return std::max(kLineRow, wrapped_cap_h(to_wide(step), w - 20.0f, fmt_wrap_body_.Get()) + kLineRow - kCap14);
 }
 
 float AppWindow::step_lines_height(const std::vector<std::string>& steps, float w) {
@@ -240,12 +240,12 @@ float AppWindow::step_lines_height(const std::vector<std::string>& steps, float 
 void AppWindow::draw_step_lines(float l, float y, float r, const std::vector<std::string>& steps) {
     const size_t shown = std::min(steps.size(), kPreviewLines);
     for (size_t i = 0; i < shown; ++i) {
-        const float base = y + (kLineRow + kCap15) * 0.5f;
-        draw_cap(std::to_wstring(i + 1), l, base - kCap13, l + 18.0f, fmt_small_.Get(), kTextSecondary);
-        draw_wrapped_cap(to_wide(steps[i]), l + 20.0f, base - kCap15, r, fmt_wrap_body_.Get(), kTextPrimary);
+        const float base = y + (kLineRow + kCap14) * 0.5f;
+        draw_cap(std::to_wstring(i + 1), l, base - kCap12, l + 18.0f, fmt_fine_.Get(), kTextSecondary);
+        draw_wrapped_cap(to_wide(steps[i]), l + 20.0f, base - kCap14, r, fmt_wrap_body_.Get(), kTextPrimary);
         y += step_line_height(steps[i], r - l);
     }
-    if (steps.size() > shown) draw_mid(std::to_wstring(steps.size() - shown) + L" more", l + 20.0f, y + kLineRow * 0.5f, r, fmt_small_.Get(), kTextSecondary);
+    if (steps.size() > shown) draw_mid(std::to_wstring(steps.size() - shown) + L" more", l + 20.0f, y + kLineRow * 0.5f, r, fmt_fine_.Get(), kTextSecondary);
 }
 
 // "4 steps ▾", which opens the list below its row; only the number where there is little room.

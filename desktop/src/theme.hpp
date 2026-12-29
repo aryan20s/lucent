@@ -71,9 +71,12 @@ constexpr float kCtlRadius              = 4.0f;   // buttons, fields, rows
 
 constexpr float kButtonH                = 32.0f;  // every button, field and choice
 constexpr float kPillH                  = 24.0f;
-constexpr float kRowH                   = 56.0f;  // rows with buttons or two lines
-constexpr float kRowSetH                = 52.0f;  // settings
-constexpr float kRowLineH               = 42.0f;  // rows of plain text
+// Every list has rows of one of two kinds. Their text is 14, their details and buttons 12.
+constexpr float kRowH                   = 52.0f;  // one line
+constexpr float kRowBtnH                = 30.0f;
+constexpr float kRowTwoH                = 46.0f;  // a name over its details
+constexpr float kRowTwoBtnH             = 28.0f;
+constexpr float kRowTwoGap              = 9.0f;   // between those two lines
 constexpr float kRowOverhang            = 10.0f;  // the active row reaches out this far, so its text stays in line
 constexpr float kPageHeaderH            = 32.0f;
 constexpr float kPageTop                = 24.0f;
@@ -84,10 +87,12 @@ constexpr float kCap28                  = 20.0f;
 constexpr float kCap24                  = 17.0f;
 constexpr float kCap18                  = 13.0f;
 constexpr float kCap15                  = 11.0f;
+constexpr float kCap14                  = 10.0f;
 constexpr float kCap13                  = 9.0f;
+constexpr float kCap12                  = 8.0f;
 constexpr float kAscent                 = 1.079f; // Segoe UI: baseline below the line box's top, and the line box, per unit of size
 constexpr float kLineBox                = 1.330f;
-constexpr float kTwoLines              = kCap15 + kGapItem + kCap13; // a row's name over its details
+constexpr float kTwoLines               = kCap14 + kRowTwoGap + kCap12; // a row's name over its details
 
 // Sidebar and page columns
 constexpr float sidebar_width(float window_w) noexcept { return window_w < 860.0f ? 160.0f : 184.0f; }

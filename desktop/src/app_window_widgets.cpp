@@ -47,10 +47,10 @@ void AppWindow::draw_bar(D2D1_RECT_F r, float ratio, D2D1_COLOR_F col) {
 // A small label for a state, like Partial or Due Today. Its colour is the text's, at 17% behind it.
 void AppWindow::draw_pill(D2D1_RECT_F r, std::wstring_view txt, D2D1_COLOR_F col) {
     fill_rrect(r, kCtlRadius, D2D1_COLOR_F{col.r, col.g, col.b, 0.17f});
-    draw_text(txt, r, fmt_small_center_.Get(), col);
+    draw_text(txt, r, fmt_fine_bold_mid_.Get(), col);
 }
 
-float AppWindow::pill_w(std::wstring_view txt) { return std::ceil(measure_text_w(txt, fmt_small_center_.Get())) + 20.0f; }
+float AppWindow::pill_w(std::wstring_view txt) { return std::ceil(measure_text_w(txt, fmt_fine_bold_mid_.Get())) + 20.0f; }
 
 void AppWindow::draw_text(std::wstring_view s, D2D1_RECT_F r, IDWriteTextFormat* fmt, D2D1_COLOR_F col) {
     if (s.empty()) return;
@@ -87,16 +87,15 @@ float AppWindow::wrapped_cap_h(std::wstring_view s, float w, IDWriteTextFormat* 
     return std::round(size * 0.7f) - size * kAscent + measure_text_wrapped(s, w, fmt) - size * (kLineBox - kAscent);
 }
 
-// A row's name over its details, 32 high in all and centered on `mid`. Details may begin with an amber or pink part.
+// A row's name over its details, centered on `mid`. Details may begin with an amber or pink part.
 void AppWindow::draw_two_lines(float l, float mid, float r, std::wstring_view name, std::wstring_view lead, D2D1_COLOR_F lead_col, std::wstring_view details) {
-    const float y = mid - kTwoLines * 0.5f;
+    const float y = mid - kTwoLines * 0.5f, dy = y + kCap14 + kRowTwoGap;
     draw_cap(name, l, y, r, fmt_body_.Get(), kTextPrimary);
-    const float dy = y + kCap15 + kGapItem;
     if (!lead.empty()) {
-        draw_cap(lead, l, dy, r, fmt_small_.Get(), lead_col);
-        l += std::ceil(measure_text_w(lead, fmt_small_.Get())) + 10.0f;
+        draw_cap(lead, l, dy, r, fmt_fine_.Get(), lead_col);
+        l += std::ceil(measure_text_w(lead, fmt_fine_.Get())) + 10.0f;
     }
-    if (l < r - 8.0f) draw_cap(details, l, dy, r, fmt_small_.Get(), kTextSecondary);
+    if (l < r - 8.0f) draw_cap(details, l, dy, r, fmt_fine_.Get(), kTextSecondary);
 }
 
 namespace {
@@ -121,7 +120,7 @@ float AppWindow::message_h(std::wstring_view msg, float w) { return std::round(w
 float AppWindow::draw_empty(float l, float y, float r, std::wstring_view title, std::wstring_view desc,
                             std::wstring_view action, const char* id, std::function<void()> on_action) {
     draw_cap(title, l, y, r, fmt_body_.Get(), kTextPrimary);
-    y += kCap15 + kGapItem;
+    y += kCap14 + kGapItem;
     draw_cap(desc, l, y, r, fmt_small_.Get(), kTextSecondary);
     y += kCap13;
     if (action.empty()) return y;
@@ -268,7 +267,8 @@ void AppWindow::draw_button(D2D1_RECT_F r, std::wstring_view label, const char* 
         dc_->DrawLine(D2D1::Point2F(cx, mid - 5.0f), D2D1::Point2F(cx, mid + 5.0f), brush_.Get(), 1.5f);
         draw_text(label, D2D1::RectF(r.left + 34.0f, r.top, r.right - 8.0f, r.bottom), fmt_label_.Get(), fg);
     } else {
-        draw_text(label, r, bold ? fmt_small_center_.Get() : fmt_small_mid_.Get(), fg);
+        const bool in_row = r.bottom - r.top < kButtonH - 0.5f; // lower than on its own, with smaller text
+        draw_text(label, r, (in_row ? (bold ? fmt_fine_bold_mid_ : fmt_fine_mid_) : (bold ? fmt_small_center_ : fmt_small_mid_)).Get(), fg);
     }
     if (enabled && focused_btn_hash_ != 0 && focused_btn_hash_ == hk) { // keyboard focus, 2 px outside
         brush_->SetColor(kFocusRing);
@@ -686,7 +686,7 @@ void AppWindow::draw_sidebar(float sb_w, float h) {
         const bool is_cur = (page_ == navs[i].p);
         if (hv > 0.01f) fill_rrect(r, kCtlRadius, rgba(190, 220, 255, 0.10f * hv));
         draw_nav_icon(navs[i].p, r.left + 20.0f, mid, is_cur ? kAccentCyan : kTextSecondary);
-        draw_mid(navs[i].name, r.left + 40.0f, mid, r.right - 8.0f, is_cur ? fmt_body_bold_.Get() : fmt_body_.Get(),
+        draw_mid(navs[i].name, r.left + 40.0f, mid, r.right - 8.0f, is_cur ? fmt_nav_bold_.Get() : fmt_nav_.Get(),
                  is_cur ? kTextPrimary : lerp_col(kTextSecondary, kTextPrimary, hv));
         buttons_.push_back(HitButton{r, hk, [this, p = navs[i].p]() { switch_page(p); }, true});
     }
@@ -715,7 +715,7 @@ void AppWindow::draw_tune(float l, float y, float r, PadConfig& cfg) {
     const float half = (r - l - kGapPart) * 0.5f;
     draw_mid(L"Warm pad tuning", l, y + kButtonH * 0.5f, r, fmt_label_.Get(), kTextPrimary);
     button_row(l + 130.0f, y, r, {}, {
-        {L"Randomize", "t_rand", kBtn, [this, &cfg]() { cfg.seed = PadSynth::random_seed(); play_pad_preview(cfg); }},
+        {L"New Melody", "t_rand", kBtn, [this, &cfg]() { cfg.seed = PadSynth::random_seed(); play_pad_preview(cfg); }},
         {L"Reset", "t_rst", kBtn, [this, &cfg]() {
             std::string keep = cfg.seed;
             cfg = PadConfig{};
