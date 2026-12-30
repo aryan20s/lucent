@@ -15,6 +15,7 @@
 #include "lucent/sqlite_store.hpp"
 #include "platform_win.hpp"
 #include "reopen_win.hpp"
+#include "startup_win.hpp"
 #include "reminder_overlay_win.hpp"
 #include "sightline_pill_win.hpp"
 #include "telemetry_win.hpp"
@@ -228,7 +229,7 @@ private:
     void answer_checkin(const std::string& service_id, int mark);
     void process_browser_actions();
     void refresh_gemini_key_status();
-    bool promote_desktop_app_to_task_whitelist(const std::string& task_id, const std::string& app_exe);
+    void reload_allowed(const std::string& task_id); // the task's whitelist changed in the store
     void open_guard_appeal_modal(const GuardShieldEvent& ev);
     void submit_guard_appeal();
     struct PendingAppealResult;
@@ -347,6 +348,11 @@ private:
     void prompt_what_next();
     void prompt_start_something(bool after_break);
     void take_missed(MissedRemindersResult missed);
+    void load_waiting();   // what nobody had answered when Lucent was closed
+    void save_waiting();   // the same, and breaks, Utility Access and "In 30 Minutes"; writes only what changed
+    void start_waiting();  // the next block that waited for the last one to end
+    bool start_reminder(const ReminderEvent& ev, bool tiny, bool over_strict);
+    void woke_up(int64_t now_s, int64_t since_s);
     void prompt_missed();
     void prompt_due(const std::vector<PlanItem>& due);
     void start_due(const PlanItem& item, bool tiny);
@@ -354,7 +360,7 @@ private:
     void plan_minutes_edited();
     void load_task_hours();
     void task_hours_edited();
-    void offer_prompts(int64_t now_s, uint32_t idle_s);
+    void offer_prompts(int64_t now_s, uint32_t idle_s, int passed_s = 1, bool asleep = false);
     std::wstring* active_field_buffer();
     void cycle_modal_field(bool reverse = false);
     // Returns the first problem in the open dialog; `field`, if given, receives the field to fix.
@@ -411,7 +417,7 @@ private:
         bool done = false;     // completed on the logical day it starts
         int lane = 0;
         int lanes = 1;
-        std::wstring title_w;  // preformatted wide title (with " ✓" if done)
+        std::wstring title_w;  // preformatted wide title
         std::wstring span_w;   // preformatted wide "HH:MM – HH:MM"
         std::wstring start_w;  // preformatted wide "HH:MM"
     };
@@ -473,6 +479,8 @@ private:
     std::wstring cal_range_label() const;
     float draw_cal_toolbar(D2D1_RECT_F view, float y, bool docked);
     void draw_cal_grid(D2D1_RECT_F card, int64_t first, int n, int64_t today, int64_t now_s);
+    // A line through text drawn by draw_cap() with the same arguments: something finished
+    void draw_strike(std::wstring_view s, float l, float y, float r, IDWriteTextFormat* fmt, D2D1_COLOR_F col);
     void draw_cal_event(D2D1_RECT_F r, const CalItem& it, int64_t today, int64_t now_s, bool selected,
                         bool dragging, const std::wstring& drag_label);
     void draw_cal_month(D2D1_RECT_F card, int64_t first, int64_t today, int64_t now_s);
@@ -779,8 +787,8 @@ private:
     void show_toast(const std::wstring& msg, bool with_undo = false);
     // Renders one frame and saves it from the render target (not the screen, so it works on a
     // locked or remote session).
-    bool save_window_bmp(const std::wstring& path);
-    bool readback_target_bmp(const std::wstring& path);
+    bool save_window_png(const std::wstring& path);
+    bool readback_target_png(const std::wstring& path);
     D2D1_RECT_F clip_hit_rect(D2D1_RECT_F r) const noexcept;
 
     static uint64_t hash_id(const char* s, size_t len) noexcept;
@@ -920,7 +928,13 @@ private:
     ReminderOverlayWindow reminder_win_;
     GuardOverlayWindow guard_overlay_;
     std::deque<ReminderEvent> pending_reminders_;
-    uint64_t suspend_tick_ms_ = 0;
+    std::vector<ReminderEvent> after_this_; // chosen to start by themselves, one after another
+    std::string saved_waiting_, saved_after_this_, saved_prompts_;
+    uint64_t tick_ms_ = 0;       // up to when the seconds have been counted; includes sleep
+    int64_t ticked_s_ = 0;       // the clock then
+    int64_t last_seen_s_ = 0;    // as saved: reminders are looked for from here after a restart
+    HPOWERNOTIFY power_note_ = nullptr;
+    bool starts_with_windows_ = false;
 
     AppSettings settings_{};
     SqliteStore::PersistedTelemetry telemetry_{};
@@ -1021,7 +1035,7 @@ private:
     float live_fps_ = 0.0f;
 
     // Interactive view state
-    int suggestion_idx_ = 0;
+    uint32_t suggestion_idx_ = SchedulerEngine::random_pick();
     bool suggestion_hidden_ = false;
     bool shutdown_show_sugg_ = false;
     std::string adjust_task_id_;      // Adjust Block is about this delayed block, not the running one
@@ -1155,10 +1169,11 @@ private:
     bool today_cache_sess_active_ = false;
     std::string today_cache_bucket_;
     std::wstring today_date_w_;
-    std::vector<size_t> today_task_indices_;
+    struct TodayRow { size_t task; int64_t start_epoch_s; }; // when it runs today, which may not be its usual time
+    std::vector<TodayRow> today_rows_;                       // by that time
     uint64_t today_sugg_gen_ = ~0ull;
     bool today_sugg_off_duty_ = false;
-    int today_sugg_idx_ = -1;
+    uint32_t today_sugg_idx_ = 0;
     std::optional<ShelfItem> today_sugg_;
 
     // Plan Today, To Do and prompts
@@ -1178,7 +1193,7 @@ private:
     std::wstring in_plan_time_;
     std::string plan_minutes_id_;       // the chosen thing whose length is being typed
     std::wstring in_plan_minutes_;
-    std::vector<ReminderEvent> missed_; // of today, from while Lucent was closed
+    std::vector<ReminderEvent> missed_; // more than an hour ago, until answered
     int64_t due_checked_min_ = -1;
     std::wstring in_hours_from_;
     std::wstring in_hours_to_;
@@ -1200,6 +1215,7 @@ private:
     bool time_check_due_ = false;
     int64_t break_until_s_ = 0;
     bool ask_next_ = false;             // a block just ended
+    int64_t ask_next_at_ = 0;           // when: after a restart it is asked only shortly afterwards
     int pause_minutes_ = 10;
     std::wstring in_pause_note_;
     std::vector<std::function<void()>> prompt_actions_;

@@ -351,6 +351,7 @@ TaskBlock AppWindow::composer_preview() const {
     const int st = composer_start_min();
     t.start_time = hhmm_of(std::max(0, st));
     t.duration_minutes = std::max(1, composer_duration());
+    t.exceptions = comp_exceptions_;
     return t;
 }
 
@@ -442,14 +443,7 @@ void AppWindow::refresh_composer_hints() {
             comp_hint_rule_error_ = true;
         } else {
             comp_hint_summary_ = to_wide(repeat_rule_label(r, comp_date_, today) + ".");
-            std::string next;
-            int64_t d = std::max(comp_date_, today);
-            for (int k = 0; k < 3; ++k) {
-                d = next_series_day(preview, d);
-                if (d == kNoDay) break;
-                next += (k ? ", " : "") + short_date(d, today);
-                ++d;
-            }
+            const std::string next = next_days_text(preview, now_s);
             comp_hint_next_ = to_wide(next.empty() ? std::string("This repeat has ended.") : "Next: " + next);
         }
     }
@@ -465,7 +459,7 @@ void AppWindow::refresh_composer_hints() {
         while (days.size() < 40) {
             d = next_series_day(preview, d);
             if (d == kNoDay || d > from + 120) break;
-            days.push_back(d);
+            if (!find_exception(preview, d)) days.push_back(d); // a day changed on its own does not run at this time
             ++d;
         }
     }
@@ -582,8 +576,7 @@ float AppWindow::draw_block_form(float l, float y, float r) {
                     index_of(kStrictLevels, comp_strict_), "ms_", [this](int i) { comp_strict_ = kStrictLevels[i]; });
     y = form_note(l, y, r, comp_strict_ == Strictness::L1_Gentle ? L"Topmost reminder, warm pad chime, and 1-click open. No blocking."
                            : comp_strict_ == Strictness::L3_Lockdown ? L"App and site guard with no pausing. Only Emergency Exit ends it early."
-                           : comp_bucket_ != 0 ? L"Topmost reminder. Blocks Mindless Drift: short videos and social feeds."
-                                               : L"Topmost reminder and contextual app and site guard during the block.");
+                           : L"Topmost reminder and contextual app and site guard during the block.");
 
     y = draw_steps_editor(l, y + kGapGroup, r, /*required=*/true, /*heading=*/true);
     if (dialog_err_ == L"Write the first 5-minute step.") y = form_error(l, y, r, dialog_err_);
@@ -702,8 +695,9 @@ float AppWindow::draw_block_time(float l, float y, float r) {
     if (st < 0) return form_error(l, y, r, L"Use 24-hour time for the start, for example 19:00.");
     if (du < 0) return form_error(l, y, r, L"Set a duration from 5 to 480 min.");
     const int en = st + du;
-    y = form_note(dl, y, r, L"Ends " + to_wide(hhmm_of(en % (24 * 60))) + (en >= 24 * 60 ? L" the next day" : L""));
     const int64_t now_s = now_epoch(), today = local_day_of(now_s);
+    const std::string moved = moved_today_text(composer_preview(), today); // what is edited here does not change that day
+    y = form_note(dl, y, r, L"Ends " + to_wide(hhmm_of(en % (24 * 60))) + (en >= 24 * 60 ? L" the next day" : L"") + (moved.empty() ? L"" : L". Today it starts at " + to_wide(moved) + L" instead."));
     std::wstring warn = comp_hint_overlap_;
     if (warn.empty() && comp_rep_kind_ == 0 && comp_date_ == today && st < static_cast<int>((now_s - local_epoch_at(today, 0)) / 60)) {
         warn = to_wide(hhmm_of(st)) + L" has already passed today.";
@@ -784,10 +778,8 @@ void AppWindow::draw_strictness_help() {
     if (anchor.right <= anchor.left) return;
     const int level = std::max(0, index_of(kStrictLevels, comp_strict_));
     // Each level adds one capability on top of the previous: level i enables the first i + 2 items.
-    // Focused judges everything in Work blocks only.
     const wchar_t* items[4] = {L"Topmost reminder and warm pad chime", L"1-click open and 5-minute start",
-                               level == 1 && comp_bucket_ != 0 ? L"Blocks short videos and social feeds" : L"Contextual app and site guard",
-                               L"No pausing or finishing early"};
+                               L"Contextual app and site guard", L"No pausing or finishing early"};
     constexpr float kPad = 20.0f, kStep = kCap14 + kGapItem, pw = 330.0f, ph = kPad * 2.0f + kCap18 + kGapPart + kStep * 4.0f - kGapItem;
     const float px = std::floor(std::clamp(anchor.right - pw, modal_rect_.left + 12.0f, modal_rect_.right - pw - 12.0f));
     const float py = std::floor(anchor.bottom + ph + 10.0f <= modal_rect_.bottom ? anchor.bottom + 8.0f : anchor.top - ph - 8.0f);
@@ -872,7 +864,7 @@ AppWindow::DialogSpec AppWindow::dialog_pause() {
         y = form_field(l, y, r, L"Next step, to pick this up again", TextFieldId::PauseNote, in_pause_note_, L"Solve problem 4");
         y = form_error(l, y, r, dialog_err_);
         y = form_choice(l, y + kGapCard, r, L"For", {L"5 min", L"10 min", L"15 min"}, index_of(kPauses, pause_minutes_), "pb_m", [this](int i) { pause_minutes_ = kPauses[i]; });
-        const int more = pause_state(sched_.session(), now_epoch()).left - 1;
+        const int more = pause_state(sched_.session()).left - 1;
         return form_note(l, y, r, more <= 0 ? std::wstring(L"The last pause of this block.")
                                             : std::to_wstring(more) + (more == 1 ? L" more pause" : L" more pauses") + L" after this one, once you have worked for as long as you paused.");
     };
@@ -904,13 +896,13 @@ AppWindow::DialogSpec AppWindow::dialog_adjust() {
         return d;
     }
     const auto shrink_to = [this](int secs) {
-        sched_.shorten_to(secs, now_epoch());
+        sched_.shorten_to(secs);
         close_modal();
         refresh_sightline();
     };
     d.body = [this, shrink_to](float l, float y, float r) {
         y = form_text(l, y, r, L"Time already spent still counts.");
-        const std::string why = pause_problem(sched_.session(), now_epoch());
+        const std::string why = pause_problem(sched_.session());
         return form_options(l, y + kGapCard, r, {
             {L"10-minute step", L"Shrink what is left to 10 minutes", L"Shrink", "bt1", kBtnPrimary, [shrink_to]() { shrink_to(600); }},
             {L"20-minute sprint", L"Set what is left to 20 minutes", L"Switch", "bt3", kBtn, [shrink_to]() { shrink_to(1200); }},
@@ -925,7 +917,7 @@ AppWindow::DialogSpec AppWindow::dialog_adjust() {
 AppWindow::DialogSpec AppWindow::dialog_shutdown() {
     if (shutdown_show_sugg_) {
         const auto close = [this]() { shutdown_show_sugg_ = false; close_modal(); };
-        const auto pick = sched_.pick_free_time_suggestion(true, 60, suggestion_idx_);
+        const auto pick = sched_.pick_free_time_suggestion(suggestion_idx_);
         DialogSpec d{L"Optional Activity", "sde_x", /*brief=*/true};
         d.on_close = close;
         d.right = {{L"Close", "sde_ch", kBtn, close}};
@@ -967,7 +959,8 @@ AppWindow::DialogSpec AppWindow::dialog_shutdown() {
             take_day_off();
             return;
         }
-        sched_.stop_active(now_s, /*log_partial=*/true);
+        after_this_.clear();
+        sched_.stop_all(now_s, /*log_partial=*/true);
         sched_.park_work(now_s);
         if (!settings_.off_duty) {
             db_.add_milestone_event(MilestoneEvent{0, sched_.day_bucket(now_s), now_s, "off_duty", "Off-Duty Mode", ""});
@@ -977,7 +970,7 @@ AppWindow::DialogSpec AppWindow::dialog_shutdown() {
         persist_settings();
         reload_cache();
         play_pad_preview(settings_.default_pad);
-        if (!sched_.pick_free_time_suggestion(true, 60, suggestion_idx_).has_value()) { close_modal(); return; }
+        if (!sched_.pick_free_time_suggestion(suggestion_idx_ = SchedulerEngine::random_pick()).has_value()) { close_modal(); return; }
         shutdown_show_sugg_ = true;
         modal_content_h_ = 0.0f; // another body: measure it
     }, !costs || left > 0}, cancel_button("sd_cn")};
@@ -1001,7 +994,7 @@ AppWindow::DialogSpec AppWindow::dialog_emergency_exit() {
             return std::max(y, end);
         }
         // Opened by something the running block does not allow: say what has to end first
-        const std::wstring first = (after_exit_ && sched_.session().active) ? L"End “" + to_wide(sched_.session().title) + L"” first. " : L"";
+        const std::wstring first = (after_exit_ && sched_.guarded().active) ? L"End “" + to_wide(sched_.guarded().title) + L"” first. " : L"";
         y = form_field(l, y, r, first + L"Reason (saved to Coach Digest)", TextFieldId::ExitReason, in_exit_reason_, L"Brief note on why the session ended early");
         y = form_error(l, y, r, dialog_err_);
         if (!exits_.empty()) {

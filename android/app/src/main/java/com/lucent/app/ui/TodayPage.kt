@@ -31,6 +31,7 @@ class TodayPage(host: MainActivity) : Page(host) {
     private var shownRunning: Boolean? = null
     private var shownActive: Boolean? = null
     private var shownCancel = false
+    private var shownTitle = ""
 
     override fun build(): View {
         val ctx = host
@@ -39,6 +40,7 @@ class TodayPage(host: MainActivity) : Page(host) {
         shownRunning = s.running
         shownActive = s.active
         shownCancel = s.canCancel
+        shownTitle = s.title
         val (waiting, next) = LucentCore.todo()
         guardNotice()?.let { content.addView(it) }
         content.addView(hero(s, next))
@@ -50,7 +52,7 @@ class TodayPage(host: MainActivity) : Page(host) {
 
     override fun tick(s: SessionState) {
         // A state change (paused elsewhere, block ended) redraws; otherwise only the clock moves
-        if (s.active != shownActive || (s.active && (s.running != shownRunning || s.canCancel != shownCancel))) {
+        if (s.active != shownActive || (s.active && (s.running != shownRunning || s.canCancel != shownCancel || s.title != shownTitle))) {
             host.refresh()
             return
         }
@@ -92,7 +94,8 @@ class TodayPage(host: MainActivity) : Page(host) {
             val top = Ui.hbox(ctx).apply { gravity = Gravity.TOP }
             val left = Ui.vbox(ctx)
             var meta = LucentCore.bucketLabel(s.bucket)
-            if (s.tinyMode) meta += " (5 min)" else if (!s.running) meta += " (Paused)"
+            if (s.tinyMode) meta += " (5 min)" else if (s.softEnded) meta += " (Time\u2019s up)" else if (!s.running) meta += " (Paused)"
+            if (s.heldTitle.isNotEmpty()) meta += " \u00B7 then \u201C${s.heldTitle}\u201D"
             left.addView(Ui.line(ctx, "${LucentCore.strictLabel(s.strict)}    $meta", TextType.Small, R.color.text_muted))
             left.addView(Ui.text(ctx, s.title, TextType.H1).apply { setPadding(0, ctx.px(6), 0, 0) })
             val sub = when {
@@ -120,7 +123,7 @@ class TodayPage(host: MainActivity) : Page(host) {
             }
 
             // Lockdown is neither paused nor shortened; Emergency Exit is its one way out
-            if (!s.isLocked) card.addView(Ui.buttonRow(ctx, listOf(
+            if (!s.ownLocked) card.addView(Ui.buttonRow(ctx, listOf(
                 Ui.button(ctx, if (s.running) s.pauseLabel else "Resume") {
                     if (LucentCore.session().running) Dialogs.pause(host) else { LucentCore.nResume(); host.changed() }
                 }.also {
@@ -136,7 +139,7 @@ class TodayPage(host: MainActivity) : Page(host) {
                 if (kept > 0) host.toast("Block cancelled. Its $kept min still count.")
                 else if (kept == 0) host.toast("Block cancelled")
             })
-            if (s.isLocked) actions.add(Ui.button(ctx, "Emergency Exit…", Btn.Neutral, ButtonSize.Regular) { Dialogs.emergencyExit(host) })
+            if (s.ownLocked) actions.add(Ui.button(ctx, "Emergency Exit…", Btn.Neutral, ButtonSize.Regular) { Dialogs.emergencyExit(host) })
             else actions.add(Ui.button(ctx, "Complete Block", if (s.launchTarget.isEmpty() || s.allTicked) Btn.Primary else Btn.Neutral, ButtonSize.Regular) {
                 completeBlock(host)
             })
@@ -221,7 +224,7 @@ class TodayPage(host: MainActivity) : Page(host) {
     private fun todaysBlocks(s: SessionState): View {
         val ctx = host
         val todays = LucentCore.tasks().filter { it.active || it.today != null }
-            .sortedBy { it.today?.start ?: -1 }
+            .sortedBy { it.today?.epoch ?: 0L } // 00:30 is still tonight, so it comes last
         val card = Ui.card(ctx, "Today’s Blocks",
             actions = if (todays.isEmpty()) emptyList() else listOf(Ui.button(ctx, "New Block…") { BlockComposer.open(host, null) }))
         if (todays.isEmpty()) {
@@ -231,7 +234,7 @@ class TodayPage(host: MainActivity) : Page(host) {
             return card
         }
         for (t in todays) {
-            val active = s.active && s.taskId == t.id
+            val active = s.isFor(t.id)
             val done = t.doneToday && !active
             val start = t.today?.start ?: Ui.parseHhmm(t.startTime)
             val dur = t.today?.dur ?: t.dur
@@ -295,7 +298,7 @@ class TodayPage(host: MainActivity) : Page(host) {
     companion object {
         private const val TODO_ROWS = 4
         private var stepsOpen = "" // the task whose steps are open
-        var suggestionIndex = 0
+        var suggestionIndex = if (LucentCore.qaMode) 0 else (0..9999).random()
         var suggestionHidden = false
 
         fun mmss(secs: Int): String {

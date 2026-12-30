@@ -15,7 +15,8 @@ namespace lucent {
 namespace {
 
 constexpr size_t kMaxMatchText = 80;    // bytes of matched text kept for a span or a preview row
-constexpr size_t kRegexCacheCap = 256;  // the dialog compiles a pattern per keystroke
+// More than all rules have together, or every scan compiles them again. Bounded, as the dialog adds one per keystroke.
+constexpr size_t kRegexCacheCap = 4096;
 
 bool is_set(std::string_view field) noexcept {
     return std::any_of(field.begin(), field.end(), [](char c) { return !std::isspace(static_cast<unsigned char>(c)); });
@@ -376,7 +377,7 @@ std::vector<std::string> plain_pattern(MatchKind kind, const std::string& patter
             replace_all(p, std::string(scheme) + "[^/?#]*", "");
             replace_all(p, scheme, "^");
         }
-        for (const char* end : {"([/:?#]|$)", "([/?#]|$)", "(/|$)", "(/|\\?|$)"}) replace_all(p, end, "$");
+        for (const char* end : {"([/:?#]|$)", "([/?#]|$)", "(/|$)", "(/|\\?|$)", "(#|$)"}) replace_all(p, end, "$");
     }
     std::vector<std::string> out;
     if (const auto texts = PlainReader(p).read()) {
@@ -626,6 +627,26 @@ void add_app(MatchRules& r, const std::string& app) {
     } else {
         r.package = text::trim_ascii(r.package) + (is_set(r.package) ? "|" : "") + "^" + regex_escape(name) + "$";
     }
+}
+
+bool allow_target(MatchRules& r, const GuardTarget& target) {
+    GuardTarget t = target;
+    if (t.package.empty()) t.package = activity_target(t.app_exe, "", "").package;
+    if (match_allowed(r, t)) return true;
+    MatchRules after = r;
+    const auto add = [](std::string& field, const std::string& pattern) { field = text::trim_ascii(field) + (is_set(field) ? "|" : "") + pattern; };
+    if (!t.url.empty()) {
+        add(after.url, "^" + regex_escape(t.url.substr(0, t.url.find('#'))) + "(#|$)");
+    } else if (is_browser(t)) {
+        const std::string title = ActivityTracker::clean_browser_title(t.window_title);
+        if (title.empty()) return false;
+        add(after.title, "^" + regex_escape(title) + "$");
+    } else {
+        add_app(after, t.package.empty() ? t.app_exe : t.package);
+    }
+    if (!match_allowed(after, t)) return false;
+    r = std::move(after);
+    return true;
 }
 
 std::string site_pattern(const std::string& domain) {

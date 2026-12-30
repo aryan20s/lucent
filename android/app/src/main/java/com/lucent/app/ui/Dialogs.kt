@@ -242,7 +242,7 @@ object Dialogs {
         val body = Ui.vbox(host)
         val session = LucentCore.session()
         var tab = if (then == null) 0 else 1
-        val first = if (then != null && session.active) "End “${session.title}” first. " else ""
+        val first = if (then != null && session.active) "End “${session.heldTitle.ifEmpty { session.title }}” first. " else ""
         val reason = LabeledField(host, first + "Reason (saved to Coach Digest)", "Brief note on why the session ended early")
         fun fill() {
             body.removeAllViews()
@@ -378,7 +378,7 @@ object Dialogs {
                         } else {
                             dlg.dismiss()
                             host.toast(when {
-                                r.optBoolean("whitelisted") -> "Always allowed: $label was added to the task’s allowed apps"
+                                r.optBoolean("whitelisted") -> "Always allowed: ${if (r.optBoolean("page")) "this page" else label} was added to the block’s allowed apps and sites"
                                 r.optBoolean("always") -> "Always allowed"
                                 else -> "Allowed $until"
                             })
@@ -766,7 +766,7 @@ object Dialogs {
         val t = LucentCore.task(a.taskId) ?: return
         val today = Days.today()
         val s = LucentCore.session()
-        val active = s.active && s.taskId == t.id && a.day == today
+        val active = s.isFor(t.id) && a.day == today
         val dlg = LucentDialog(host, t.title)
         if (active) dlg.add(gap(Ui.pill(host, "Active", host.col(R.color.accent_cyan)).apply {
             layoutParams = Ui.lp(ViewGroup.LayoutParams.WRAP_CONTENT)

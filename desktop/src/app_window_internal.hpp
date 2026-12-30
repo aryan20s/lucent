@@ -93,6 +93,11 @@ inline std::string dur_text(int m) {
     return std::to_string(m / 60) + " h " + std::to_string(m % 60) + " min";
 }
 
+// The local time of an instant: "19:30"
+inline std::string clock_of(int64_t epoch_s) {
+    return hhmm_of(static_cast<int>((epoch_s - local_epoch_at(local_day_of(epoch_s), 0)) / 60));
+}
+
 // "14:00 – 14:45"; a block that runs to midnight ends at 00:00
 inline std::string span_text(int start_min, int dur_min) {
     return hhmm_of(start_min) + " – " + hhmm_of(std::min(start_min + dur_min, 24 * 60));

@@ -17,6 +17,8 @@ namespace lucent {
 
 // Embedded SQLite3 (WAL mode) persistence layer shared across Windows & Android. The database holds what the
 // user makes and small records; activity and limit usage are in files of their own beside it (ActivityFiles).
+struct GuardTarget;
+
 class SqliteStore {
 public:
     SqliteStore() = default;
@@ -46,7 +48,8 @@ public:
     std::unordered_set<std::string> list_task_completions(const std::string& from_bucket,
                                                           const std::string& to_bucket) const;
     // Adds an exe or Android package to a block's whitelist by its exact name (rule_match::add_app).
-    bool add_task_allowed_app(const std::string& id, const std::string& app);
+    // Adds an app or page to the block's whitelist (rule_match::allow_target). False: it could not be added.
+    bool allow_for_task(const std::string& id, const GuardTarget& target);
     bool set_task_status(const std::string& id, const std::string& status);
     // Counts a delayed reminder. The count is of `day_bucket` only, and starting the block clears it.
     bool increment_task_snooze(const std::string& id, const std::string& day_bucket);
@@ -55,6 +58,9 @@ public:
     // The running session as SchedulerEngine wrote it, so a restart continues it (empty: none).
     bool save_session_state(const std::string& state);
     std::string load_session_state() const;
+    // Anything else that must survive a restart, by name (empty: none).
+    bool save_app_state(const std::string& key, const std::string& value);
+    std::string load_app_state(const std::string& key) const;
 
     // Apps the guard has muted, so a copy that was killed meanwhile does not leave them silent
     bool save_muted_apps(const std::vector<std::string>& exes);
@@ -126,9 +132,11 @@ public:
 
     // Real Completed & Partial Focus Sessions (for Productivity & Progress statistics)
     bool add_session_log(const SessionLog& log);
-    // Counting starts on the first day this is asked. A day off is no working day, whatever is done on it.
+    // Counting starts on the first day this is asked. A day off is no working day, whatever is done on it. A working
+    // day needs a completed Work block; one stopped early counted too until the 'work_done_since' of app_state.
     DaysOff days_off(const std::string& today_bucket);
     bool set_day_off(const std::string& day_bucket, bool off);
+    bool is_day_off(const std::string& day_bucket) const;
     std::vector<SessionLog> list_session_logs(const std::vector<std::string>& day_buckets) const;
     std::vector<SessionLog> list_recent_session_logs(size_t limit = 16) const;
 

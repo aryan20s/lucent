@@ -298,21 +298,19 @@ void AppWindow::submit_active_modal() {
         db_.upsert_task(t);
         const std::string cluster = (!t.context_cluster.empty() && t.context_cluster != "general") ? t.context_cluster : t.title;
         if (t.description != before.description) guard_cache_.forget_context(cluster, &db_);
-        const bool running_now = sched_.session().active && sched_.session().task_id == t.id;
-        if (running_now && session_is_locked(sched_.session())) {
+        if (ActiveSession& s = sched_.guarded(); sched_.is_session_task(t.id) && session_is_locked(s)) {
             show_toast(L"Saved. The running Lockdown block keeps its settings until it ends.");
-        } else if (running_now) {
-            sched_.session().title = sched_.session().tiny_mode ? (t.title + " (5 min)") : t.title;
-            sched_.session().context_cluster = cluster;
-            sched_.session().description = t.description;
+        } else if (sched_.is_session_task(t.id)) {
+            s.title = s.tiny_mode ? (t.title + " (5 min)") : t.title;
+            s.context_cluster = cluster;
+            s.description = t.description;
             sched_.refresh_steps(t);
-            sched_.session().launch_target = t.launch_target;
-            sched_.session().allowed = t.allowed;
-            sched_.session().strictness = t.strictness;
-            sched_.session().bucket = t.bucket;
-            sched_.session().pad = t.pad;
-        }
-        in_block_title_.clear(); in_block_tiny_.clear(); in_block_launch_.clear();
+            s.launch_target = t.launch_target;
+            s.allowed = t.allowed;
+            s.strictness = t.strictness;
+            s.bucket = t.bucket;
+            s.pad = t.pad;
+        }        in_block_title_.clear(); in_block_tiny_.clear(); in_block_launch_.clear();
         comp_pad_.seed = PadSynth::random_seed();
         reload_cache();
         close_modal();
@@ -421,7 +419,10 @@ void AppWindow::submit_active_modal() {
         db_.add_default_category_rules();
         in_category_search_.clear();
         guard_cache_.clear();
-        sched_.stop_active(now_epoch(), /*log_partial=*/false);
+        sched_.stop_all(now_epoch(), /*log_partial=*/false);
+        pending_reminders_.clear();
+        after_this_.clear();
+        missed_.clear();
         telemetry_ = SqliteStore::PersistedTelemetry{};
         telemetry_.day_bucket = sched_.day_bucket(now_epoch());
         telemetry_dirty_ = false;
@@ -441,9 +442,9 @@ void AppWindow::submit_emergency_exit() {
     const std::string reason = text::trim_ascii(PlatformWin::to_utf8(in_exit_reason_));
     const std::vector<EmergencyExitRecord> prior = exits_;
     const bool is_repeat = !prior.empty();
-    const std::string task_title = sched_.session().active ? sched_.session().title : "General";
+    const std::string task_title = sched_.guarded().active ? sched_.guarded().title : "General";
     const int64_t row_id = db_.add_emergency_exit_returning_id({now_timestamp_short(), task_title, reason, is_repeat});
-    sched_.stop_active(now_epoch(), /*log_partial=*/true);
+    sched_.stop_all(now_epoch(), /*log_partial=*/true);
     reload_cache();
     const std::function<void()> next = std::move(after_exit_);
     close_modal();
@@ -555,10 +556,7 @@ std::string AppWindow::build_real_coach_digest() const {
     }
 
     oss << "\n## Scheduled Blocks (" << tasks_.size() << ")\n";
-    for (const auto& t : tasks_) {
-        oss << "- " << t.start_time << " [" << (t.completed ? "x" : (t.active ? "*" : " ")) << "] "
-            << t.title << " (" << bucket_label(t.bucket) << ", " << strictness_label(t.strictness) << ")\n";
-    }
+    oss << sched_.blocks_digest(now_epoch());
     oss << "\n## Emergency Exits (" << exits_.size() << ")\n";
     if (exits_.empty()) oss << "- None recorded.\n";
     else {

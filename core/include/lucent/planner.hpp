@@ -103,17 +103,32 @@ private:
     TaskHours hours_{};
 };
 
-// Notices time passing while no block runs. After 45 minutes at the computer it is due, at the next
-// switch to another app or 10 minutes later. Answered with free time it waits an hour.
+// Notices time passing while no block runs. After 45 minutes in use it is due, at the next switch to
+// another app or 10 minutes later. Answered with free time it waits an hour.
 class TimeCheck {
 public:
+    enum class Doing {
+        Using,
+        Away, // nobody there, or asleep: the count waits, and half an hour of it starts it over
+        Held, // a block that has only just begun, or a card that is asking: the count waits
+        Rest, // a block that has run for 3 minutes, Off-Duty, or time checks turned off: it starts over
+    };
+    static constexpr int kBlockSec = 3 * 60;
+    // `off`: Off-Duty or turned off. `block`: the running one, SchedulerEngine::guarded().
+    static Doing doing(bool off, const ActiveSession& block, bool away, bool asking) noexcept {
+        if (off || (block.active && block.elapsed_seconds >= kBlockSec)) return Doing::Rest;
+        return away ? Doing::Away : block.active || asking ? Doing::Held : Doing::Using;
+    }
+
     static constexpr int kDueSec = 45 * 60;
     static constexpr int kPatienceSec = 10 * 60;
     static constexpr int kLongAwaySec = 30 * 60;
     static constexpr int kFreeSec = 60 * 60;
 
-    // Call once a second. `place` is the app or site in front. Returns whether the check is due now.
-    bool on_second(int64_t now_s, bool in_block, bool away, const std::string& place);
+    // Call about once a second with the seconds since the last call. `place` is the app or site in front.
+    // Returns whether the check is due now.
+    bool on_time(int64_t now_s, int secs, Doing doing, const std::string& place);
+    bool long_away() const noexcept { return away_sec_ >= kLongAwaySec; } // what waited to be said is over
     void wait_until(int64_t when_s) noexcept { quiet_until_s_ = when_s; } // free time or a break
     void reset() noexcept { *this = TimeCheck{}; }
 

@@ -274,17 +274,26 @@ data class SessionState(
     val canCancel: Boolean = false, // Gentle at any time, a strict block in its first minute
     val pauseLabel: String = "",   // "Pause (2 left)"
     val pauseProblem: String = "", // why it cannot be paused now
-    val pausesLeft: Int = 0
+    val pausesLeft: Int = 0,
+    val heldTitle: String = "", // the block on hold while this habit runs
+    val heldTask: String = "",
+    val guardStrict: Int = 0    // how strict the block is whose blocking is on, this one or the one on hold
 ) {
     data class Check(val text: String, val done: Boolean)
 
     val allTicked: Boolean get() = checklist.isNotEmpty() && checklist.all { it.done }
 
     /** A Focused or Lockdown block whose time is not up: nothing else may take its place. */
-    val isStrict: Boolean get() = active && !softEnded && (strict == 2 || strict == 3)
+    val isStrict: Boolean get() = guardStrict != 0
 
     /** A Lockdown block whose time is not up: only Emergency Exit ends it early. */
-    val isLocked: Boolean get() = isStrict && strict == 3
+    val isLocked: Boolean get() = guardStrict == 3
+
+    /** Whether [id] is the block that runs, or waits behind a habit. */
+    fun isFor(id: String?): Boolean = active && !id.isNullOrEmpty() && (taskId == id || heldTask == id)
+
+    /** This very session is the Lockdown block, not a habit in front of it. */
+    val ownLocked: Boolean get() = isLocked && heldTitle.isEmpty()
 
     companion object {
         fun from(o: JSONObject) = SessionState(
@@ -294,7 +303,7 @@ data class SessionState(
             o.optInt("remaining"), o.optInt("total"), o.optInt("elapsed"), PadTuning.from(o.optJSONObject("pad")),
             (o.optJSONArray("checklist") ?: JSONArray()).let { a -> (0 until a.length()).map { i -> a.getJSONObject(i).let { Check(it.optString("text"), it.optBoolean("done")) } } },
             o.optInt("next", -1), o.optBoolean("can_cancel"),
-            o.optString("pause_label"), o.optString("pause_problem"), o.optInt("pauses_left")
+            o.optString("pause_label"), o.optString("pause_problem"), o.optInt("pauses_left"), o.optString("held_title"), o.optString("held_task"), o.optInt("guard_strict")
         )
     }
 }
@@ -313,7 +322,8 @@ data class ReminderData(
     val durationMinutes: Int,
     val reason: String,
     val fireEpochSec: Long,
-    val pad: PadTuning
+    val pad: PadTuning,
+    val anchor: String // what it was for; reason also tells how late it is
 ) {
     companion object {
         fun parse(raw: String?): ReminderData? {
@@ -324,7 +334,7 @@ data class ReminderData(
         fun from(o: JSONObject) = ReminderData(
             o.toString(), o.optString("id"), o.optString("source_id"), o.optBoolean("habit"), o.optString("title"),
             o.optString("tiny"), o.optString("launch"), o.optInt("strict", 1), o.optInt("bucket"),
-            o.optInt("dur", 25), o.optString("reason"), o.optLong("fire"), PadTuning.from(o.optJSONObject("pad"))
+            o.optInt("dur", 25), o.optString("reason"), o.optLong("fire"), PadTuning.from(o.optJSONObject("pad")), o.optString("anchor")
         )
 
         fun list(raw: String?): List<ReminderData> {
@@ -454,7 +464,12 @@ object LucentCore {
 
     // Reminders
     @JvmStatic external fun nNextAlarm(): String
-    @JvmStatic external fun nFireAnchor(trigger: Int, ignoreCooldown: Boolean): String
+    @JvmStatic external fun nFireAnchor(trigger: Int): String
+    @JvmStatic external fun nAnswered(sourceId: String, habit: Boolean)
+    @JvmStatic external fun nHabitBack(sourceId: String, at: Long, minutes: Int, anchor: String): Boolean
+    @JvmStatic external fun nBusy(): String
+    @JvmStatic external fun nAfterThis(sourceId: String, habit: Boolean)
+    @JvmStatic external fun nStartTaskNow(id: String): Boolean
     @JvmStatic external fun nCollectDue(): String
     @JvmStatic external fun nTakeDue(): String
     @JvmStatic external fun nSnoozeTask(id: String): Int
@@ -660,9 +675,17 @@ object LucentCore {
         } else {
             startAdHoc(
                 r.title, r.tinyAction, r.launchTarget, r.bucket, r.durationMinutes, tiny, r.strict,
-                if (r.isHabit) "habit" else "ad_hoc", if (r.isHabit) r.reason else "", r.pad
+                if (r.isHabit) "habit" else "ad_hoc", if (r.isHabit) r.anchor else "", r.pad
             )
         }
+
+    /** Start Now over a running block: a habit puts it on hold, another block ends it, also in Lockdown. */
+    fun startNow(r: ReminderData): Boolean = (if (r.isHabit) startReminder(r, false) else nStartTaskNow(r.sourceId)).also { loadSettings() }
+
+    /** What a reminder has to wait for or end: a strict block's name and minutes left; [over] waits to be told whether it was finished. */
+    data class Busy(val title: String, val minutes: Int, val over: Boolean)
+
+    fun busy(): Busy? = nBusy().takeIf { it.isNotEmpty() }?.let { JSONObject(it) }?.let { Busy(it.optString("title"), it.optInt("min"), it.optBoolean("over")) }
 
     /** A pasted list as steps, without bullets and numbers. */
     fun splitList(text: String): List<String> = strings(JSONArray(nSplitList(text)))

@@ -22,6 +22,8 @@ std::string day_key(int64_t day); // "YYYY-MM-DD"
 bool parse_day_key(const std::string& key, int64_t& day) noexcept;
 // The local calendar day an instant falls on, and the instant of a local wall-clock time.
 int64_t local_day_of(int64_t epoch_s) noexcept;
+// The day it belongs to when days begin at `reset_hour` on the clock, also when the clocks change that night.
+int64_t logical_day_of(int64_t epoch_s, int reset_hour) noexcept;
 int64_t local_epoch_at(int64_t day, int minute_of_day) noexcept;
 int minute_of_day(const std::string& hhmm) noexcept; // -1 when not a valid HH:MM
 std::string hhmm_of(int minute_of_day);
@@ -77,5 +79,9 @@ std::vector<Occurrence> occurrences_on(const TaskBlock& t, int64_t day, int64_t 
 std::vector<Occurrence> occurrences_starting(const TaskBlock& t, int64_t from_s, int64_t to_s, int64_t now_epoch_s);
 // The first occurrence starting after after_s; start_epoch_s is 0 when there is none.
 Occurrence next_occurrence_after(const TaskBlock& t, int64_t after_s, int64_t now_epoch_s);
+// The next days a repeating block runs, as changed on their own, from its first day or now on: "Thu 31 Dec, Fri 1 Jan".
+std::string next_days_text(const TaskBlock& t, int64_t now_epoch_s, int count = 3);
+// When it runs today instead of its usual time ("19:30"), or empty.
+std::string moved_today_text(const TaskBlock& t, int64_t today);
 
 } // namespace lucent

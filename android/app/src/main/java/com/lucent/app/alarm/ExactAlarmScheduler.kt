@@ -164,7 +164,7 @@ object ExactAlarmScheduler {
                 continue
             }
             habitSnoozeShown(ctx, r)
-            if (now - at <= 60L * 60L * 1000L) due.add(r)
+            if (LucentCore.nHabitBack(r.sourceId, at / 1000L, r.durationMinutes, r.anchor)) due.add(r) // else it joins what was missed
         }
         return due
     }

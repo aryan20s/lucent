@@ -440,6 +440,11 @@ bool SqliteStore::init_schema_locked() {
             state TEXT NOT NULL
         );
 
+        CREATE TABLE IF NOT EXISTS app_state (
+            key TEXT PRIMARY KEY,
+            value TEXT NOT NULL
+        );
+
         CREATE TABLE IF NOT EXISTS delayed_habits (
             habit_id TEXT PRIMARY KEY,
             at_epoch_s INTEGER NOT NULL
@@ -468,6 +473,7 @@ bool SqliteStore::init_schema_locked() {
 
         INSERT OR IGNORE INTO app_settings (id) VALUES (1);
         INSERT OR IGNORE INTO telemetry_state (id) VALUES (1);
+        INSERT OR IGNORE INTO app_state (key, value) VALUES ('work_done_since', strftime('%s', 'now'));
     )SQL";
 
     if (!exec_sql_locked(kSchemaSql)) return false;
@@ -1169,8 +1175,8 @@ bool SqliteStore::mark_task_completed_for_day(const std::string& id, const std::
     return ok;
 }
 
-bool SqliteStore::add_task_allowed_app(const std::string& id, const std::string& app) {
-    if (id.empty() || app.empty()) return false;
+bool SqliteStore::allow_for_task(const std::string& id, const GuardTarget& target) {
+    if (id.empty()) return false;
     std::lock_guard<std::mutex> lock(mu_);
     if (!db_) return false;
 
@@ -1183,12 +1189,14 @@ bool SqliteStore::add_task_allowed_app(const std::string& id, const std::string&
     if (!found) return false;
 
     MatchRules after = before;
-    rule_match::add_app(after, app);
+    if (!rule_match::allow_target(after, target)) return false;
     if (after == before) return true; // already allowed
-    if (sqlite3_prepare_v2(db_, "UPDATE tasks SET match_exe=?, match_package=? WHERE id=?;", -1, &st, nullptr) != SQLITE_OK) return false;
+    if (sqlite3_prepare_v2(db_, "UPDATE tasks SET match_exe=?, match_package=?, match_url=?, match_title=? WHERE id=?;", -1, &st, nullptr) != SQLITE_OK) return false;
     bind_text(st, 1, after.exe);
     bind_text(st, 2, after.package);
-    bind_text(st, 3, id);
+    bind_text(st, 3, after.url);
+    bind_text(st, 4, after.title);
+    bind_text(st, 5, id);
     const bool ok = sqlite3_step(st) == SQLITE_DONE;
     sqlite3_finalize(st);
     return ok;
@@ -1256,6 +1264,33 @@ std::string SqliteStore::load_session_state() const {
     return out;
 }
 
+bool SqliteStore::save_app_state(const std::string& key, const std::string& value) {
+    std::lock_guard<std::mutex> lock(mu_);
+    sqlite3_stmt* st = nullptr;
+    const char* sql = value.empty() ? "DELETE FROM app_state WHERE key=?1;" : "INSERT OR REPLACE INTO app_state (key, value) VALUES (?1, ?2);";
+    if (!db_ || sqlite3_prepare_v2(db_, sql, -1, &st, nullptr) != SQLITE_OK) return false;
+    bind_text(st, 1, key);
+    if (!value.empty()) bind_text(st, 2, value);
+    const bool ok = sqlite3_step(st) == SQLITE_DONE;
+    sqlite3_finalize(st);
+    return ok;
+}
+
+std::string SqliteStore::load_app_state(const std::string& key) const {
+    std::lock_guard<std::mutex> lock(mu_);
+    std::string out;
+    sqlite3_stmt* st = nullptr;
+    if (!db_ || sqlite3_prepare_v2(db_, "SELECT value FROM app_state WHERE key=?;", -1, &st, nullptr) != SQLITE_OK) return out;
+    bind_text(st, 1, key);
+    if (sqlite3_step(st) == SQLITE_ROW) out = col_text(st, 0);
+    sqlite3_finalize(st);
+    return out;
+}
+
+// A session log that makes its day a working day
+#define LUCENT_WORKED "bucket=0 AND source_kind!='habit' AND (completed=1 OR ended_epoch_s < " \
+                      "COALESCE((SELECT CAST(value AS INTEGER) FROM app_state WHERE key='work_done_since'), 0))"
+
 DaysOff SqliteStore::days_off(const std::string& today_bucket) {
     std::lock_guard<std::mutex> lock(mu_);
     DaysOff d{};
@@ -1268,7 +1303,7 @@ DaysOff SqliteStore::days_off(const std::string& today_bucket) {
         sqlite3_finalize(st);
     }
     const char* sql =
-        "WITH worked AS (SELECT DISTINCT day_bucket AS day FROM session_logs WHERE bucket=0 AND source_kind!='habit') "
+        "WITH worked AS (SELECT DISTINCT day_bucket AS day FROM session_logs WHERE " LUCENT_WORKED ") "
         "SELECT (SELECT COUNT(*) FROM worked WHERE day >= (SELECT day FROM off_days WHERE kind='start') "
         "        AND day NOT IN (SELECT day FROM off_days WHERE kind='off')), "
         "       (SELECT COUNT(DISTINCT day) FROM off_days WHERE kind!='start'), "
@@ -1294,14 +1329,24 @@ bool SqliteStore::set_day_off(const std::string& day_bucket, bool off) {
     if (!db_ || day_bucket.empty()) return false;
     sqlite3_stmt* st = nullptr;
     // Work done before taking the rest of the day off still makes it a working day
-    const char* sql = off ? "INSERT INTO off_days (day, kind) SELECT ?1, CASE WHEN EXISTS (SELECT 1 FROM session_logs WHERE day_bucket=?1 AND bucket=0 "
-                            "AND source_kind!='habit') THEN 'late' ELSE 'off' END WHERE NOT EXISTS (SELECT 1 FROM off_days WHERE day=?1 AND kind!='start');"
+    const char* sql = off ? "INSERT INTO off_days (day, kind) SELECT ?1, CASE WHEN EXISTS (SELECT 1 FROM session_logs WHERE day_bucket=?1 AND "
+                            LUCENT_WORKED ") THEN 'late' ELSE 'off' END WHERE NOT EXISTS (SELECT 1 FROM off_days WHERE day=?1 AND kind!='start');"
                           : "DELETE FROM off_days WHERE day=?1 AND kind!='start';";
     if (sqlite3_prepare_v2(db_, sql, -1, &st, nullptr) != SQLITE_OK) return false;
     bind_text(st, 1, day_bucket);
     const bool ok = sqlite3_step(st) == SQLITE_DONE;
     sqlite3_finalize(st);
     return ok;
+}
+
+bool SqliteStore::is_day_off(const std::string& day_bucket) const {
+    std::lock_guard<std::mutex> lock(mu_);
+    sqlite3_stmt* st = nullptr;
+    if (!db_ || sqlite3_prepare_v2(db_, "SELECT 1 FROM off_days WHERE day=? AND kind!='start';", -1, &st, nullptr) != SQLITE_OK) return false;
+    bind_text(st, 1, day_bucket);
+    const bool off = sqlite3_step(st) == SQLITE_ROW;
+    sqlite3_finalize(st);
+    return off;
 }
 
 bool SqliteStore::save_muted_apps(const std::vector<std::string>& exes) {
@@ -2327,7 +2372,7 @@ bool SqliteStore::clear_all_user_data() {
         "DELETE FROM tasks; DELETE FROM task_exceptions; DELETE FROM task_completions; "
         "DELETE FROM habit_triggers; DELETE FROM shelf_items; DELETE FROM shelves; "
         "DELETE FROM decision_cache; DELETE FROM category_rules; DELETE FROM rule_changes; DELETE FROM count_idle; DELETE FROM session_logs; "
-        "DELETE FROM milestone_events; DELETE FROM emergency_exits; DELETE FROM fired_reminders; DELETE FROM session_state; DELETE FROM block_records; DELETE FROM muted_apps; DELETE FROM delayed_habits; DELETE FROM off_days; "
+        "DELETE FROM milestone_events; DELETE FROM emergency_exits; DELETE FROM fired_reminders; DELETE FROM session_state; DELETE FROM block_records; DELETE FROM muted_apps; DELETE FROM delayed_habits; DELETE FROM off_days; DELETE FROM app_state WHERE key!='work_done_since'; "
         "UPDATE telemetry_state SET mouse_meters_today=0, mouse_meters_total=0, keystrokes_today=0, "
         "keystrokes_total=0, clicks_today=0, clicks_total=0, shipped_blocks_total=0, focus_seconds_today=0, "
         "key_heat_csv='', mouse_grid_csv='', move_grid_blob=NULL, click_grid_blob=NULL WHERE id=1; "
@@ -2523,21 +2568,15 @@ bool SqliteStore::clear_fired_reminders() {
 }
 
 std::string SqliteStore::compute_day_bucket(int64_t epoch_s, int reset_hour_local) {
-    const int64_t shifted = epoch_s - static_cast<int64_t>(reset_hour_local) * 3600;
-    const std::tm tm_val = local_tm(shifted);
-    char buf[32]{};
-    std::snprintf(buf, sizeof(buf), "%04d-%02d-%02d",
-                  tm_val.tm_year + 1900, tm_val.tm_mon + 1, tm_val.tm_mday);
-    return std::string(buf);
+    return day_key(logical_day_of(epoch_s, reset_hour_local));
 }
 
 std::vector<std::string> SqliteStore::compute_recent_day_buckets(int64_t epoch_s, int days, int reset_hour_local) {
     const int n = std::clamp(days, 1, 365);
     std::vector<std::string> out;
     out.reserve(static_cast<size_t>(n));
-    for (int i = 0; i < n; ++i) {
-        out.push_back(compute_day_bucket(epoch_s - static_cast<int64_t>(i) * 86400, reset_hour_local));
-    }
+    const int64_t today = logical_day_of(epoch_s, reset_hour_local);
+    for (int i = 0; i < n; ++i) out.push_back(day_key(today - i));
     return out;
 }
 

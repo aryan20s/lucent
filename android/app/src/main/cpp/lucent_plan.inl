@@ -8,6 +8,7 @@ constexpr int kPromptRepeat = 60;
 constexpr int kMaxLater = 2;
 constexpr int kLaterSec = 30 * 60;
 constexpr size_t kMaxPicks = 3;
+constexpr int kBreakLateSec = 30 * 60; // a break over for longer was slept through
 
 Planner& planner_locked() {
     ensure_sched_locked();
@@ -94,6 +95,10 @@ std::string card_json(const Card& c) {
 Card card_block_end() {
     const auto& s = g_sched->session();
     Card c{"end", "Time\u2019s Up", minutes_text(std::max(1, s.total_seconds / 60)), s.title, {}, {}, kPromptEndRepeat, {}};
+    if (const int64_t now = now_epoch(); s.ended_epoch_s > 0 && now - s.ended_epoch_s >= 120) { // it waited for an answer
+        c.meta += " \u00B7 ended " + (local_day_of(s.ended_epoch_s) == local_day_of(now) ? "at " + clock_of(s.ended_epoch_s) : missed_when(s.ended_epoch_s, now, /*inside=*/true));
+    }
+    if (g_sched->held()) c.line = "\u201C" + g_sched->held()->title + "\u201D goes on after this.";
     if (s.task_id.empty()) c.buttons = {{"Done", act("done")}, {"Extend 15 min", act("extend")}};
     else if (s.tiny_mode) c.buttons = {{"Keep Going 15 min", act("extend")}, {"Enough for Now", act("enough")}, {"All Finished", act("done")}};
     else c.buttons = {{"Done", act("done")}, {"Extend 15 min", act("extend")}, {"Not Finished", act("not_finished")}};
@@ -109,19 +114,9 @@ Card card_paused() {
     return c;
 }
 
-std::optional<ShelfItem> free_time_pick(int index) {
-    std::vector<ShelfItem> pref, fall; // Work items are in the To Do list
-    for (auto& s : g_db.list_shelf_items()) {
-        if (!s.completed && s.bucket != LifeBucket::Work) (s.est_minutes <= 60 ? pref : fall).push_back(std::move(s));
-    }
-    const auto& pool = !pref.empty() ? pref : fall;
-    if (pool.empty()) return std::nullopt;
-    return pool[static_cast<size_t>(std::max(0, index)) % pool.size()];
-}
-
 Card card_what_next(int64_t now) {
     const auto next = planner_locked().next(now);
-    const auto idea = free_time_pick(0);
+    const auto idea = g_sched->pick_free_time_suggestion(SchedulerEngine::random_pick());
     Card c{"next", "Block Over", {}, "Take a Break?", {}, {}, 0, {}};
     if (next) c.line = "Next: " + next->item.title + (next->start_epoch_s > 0 && !next->missed ? " at " + clock_of(next->start_epoch_s) : "");
     if (idea) c.line2 = "From the shelf: " + idea->title + (idea->progress_cursor.empty() ? "" : ", " + idea->progress_cursor);
@@ -153,25 +148,23 @@ Card card_start_something(int64_t now, bool after_break) {
 
 std::optional<Card> card_missed(int64_t now) {
     const std::string today = day_b(now);
-    std::vector<ReminderEvent> list = std::exchange(g_missed, {});
-    std::erase_if(list, [&](const ReminderEvent& e) { // done, deleted or from another day
+    std::erase_if(g_missed, [&](const ReminderEvent& e) { // done or deleted since
         const auto t = e.is_habit ? std::nullopt : g_db.get_task(e.source_id);
-        return day_b(e.fire_epoch_s) != today || (!e.is_habit && (!t || task_completed_for_day(*t, today)));
+        return !e.is_habit && (!t || task_completed_for_day(*t, today));
     });
-    if (list.empty()) return std::nullopt;
+    if (g_missed.empty()) return std::nullopt; // they stay there until a button is pressed
     std::vector<std::string> titles;
-    for (const auto& e : list) titles.push_back(e.title);
-    const ReminderEvent& first = list.front();
-    Card c{"missed", "Missed Today", first.trigger_reason, first.title, also_line(titles), {}, 0, {}};
+    for (const auto& e : g_missed) titles.push_back(e.title);
+    const ReminderEvent& first = g_missed.front();
+    Card c{"missed", "Missed", missed_when(first.fire_epoch_s, now), first.title, also_line(titles), {}, 0, {}};
     if (const std::string step = first_step(first.tiny_action); !step.empty()) c.line2 = "First 5 min: " + step;
     JW w;
     w.o().ks("act", "reminder").k("reminder");
     write_reminder(w, first);
     w.c();
-    c.buttons = {{"Start", w.str()}, {"Plan Today\u2026", act("plan")}, {"Not Now", act("none")}};
+    c.buttons = {{"Start", w.str()}, {"Plan Today\u2026", act("missed_plan")}, {"Not Now", act("missed_ok")}};
     return c;
 }
-
 Card card_due(const std::vector<PlanItem>& due, int64_t now) {
     std::vector<std::string> titles;
     for (const auto& i : due) titles.push_back(i.title);
@@ -192,27 +185,48 @@ bool card_still_asks(const std::string& kind) {
     return !s.active;
 }
 
-// Time passing without a block, second by second since the last call as things were then.
-void advance_time_check_locked(int64_t now, const std::string& place, bool away, bool quiet, bool asking) {
-    if (g_time_last > 0 && now > g_time_last && !asking) {
+// Time passing without a block since the last call, as things were then.
+void advance_time_check_locked(int64_t now, const std::string& place, bool away, bool off, bool asking) {
+    if (g_time_last > 0 && now > g_time_last) {
         const int64_t gap = std::min<int64_t>(now - g_time_last, TimeCheck::kLongAwaySec + 60);
         // A long gap is one in which nothing ran: the phone was asleep
-        const bool gone = g_time_away || now - g_time_last > 120;
+        const auto doing = TimeCheck::doing(off, g_sched->guarded(), g_time_away || now - g_time_last > 120, asking);
         for (int64_t i = gap - 1; i >= 0; --i) {
-            if (g_time.on_second(now - i, quiet, gone, g_time_place)) g_time_due = true;
+            if (g_time.on_time(now - i, 1, doing, g_time_place)) g_time_due = true;
         }
-        if (quiet) g_time_due = false;
+        if (doing == TimeCheck::Doing::Rest || g_time.long_away()) g_time_due = false;
     }
     g_time_last = now;
     g_time_place = place;
     g_time_away = away;
 }
 
+// The next of those chosen to start after the block that is over. One left from another day is missed instead.
+std::string start_after_locked(int64_t now) {
+    const ReminderEvent ev = g_after.front();
+    g_after.erase(g_after.begin());
+    if (day_b(ev.fire_epoch_s) != day_b(now)) {
+        add_missed(ev);
+        return {};
+    }
+    const auto t = ev.is_habit ? std::nullopt : g_db.get_task(ev.source_id);
+    if (!ev.is_habit && (!t || task_completed_for_day(*t, day_b(now)))) return {};
+    const bool ok = ev.is_habit ? g_sched->start_ad_hoc(ev.title, ev.tiny_action, ev.launch_target, ev.bucket, ev.strictness, ev.duration_minutes, ev.pad,
+                                                        /*tiny_5min=*/false, now, "habit", ev.trigger_reason)
+                                : g_sched->start_task(ev.source_id, /*tiny_5min=*/false, now);
+    if (!ok) return {};
+    g_ask_next = false;
+    JW w;
+    w.o().ks("launch", ev.launch_target).k("pad");
+    write_pad(w, ev.pad);
+    w.c();
+    return w.str();
+}
 struct Started { bool ok = false; std::string launch, plan_pick; };
 
 Started start_item_locked(const PlanItem& item, bool timed, bool tiny, int64_t now) {
     Started r{};
-    if (session_is_strict(g_sched->session())) return r;
+    if (session_is_strict(g_sched->guarded())) return r;
     std::string id = item.id;
     if (!timed) {
         if (item.step.empty()) { // it gets its first step in the plan
@@ -247,14 +261,19 @@ void plan_done_locked(int64_t now) {
     auto s = settings_locked(now);
     s.plan_day = day_b(now);
     g_db.save_settings(s);
-    std::erase_if(g_missed, [](const ReminderEvent& e) { return !e.is_habit; }); // the plan showed these already
+    // The plan showed these already: today's blocks, and unfinished ones of earlier days
+    std::erase_if(g_missed, [&](const ReminderEvent& e) {
+        const auto t = e.is_habit ? std::nullopt : g_db.get_task(e.source_id);
+        return !e.is_habit && (!t || !task_is_repeating(*t) || day_b(e.fire_epoch_s) == s.plan_day);
+    });
     auto& p = planner_locked();
     p.mark_due(p.due_now(now), now);
 }
 
 bool take_day_off_locked(int64_t now) {
     if (g_db.days_off(day_b(now)).left <= 0) return false;
-    g_sched->stop_active(now, /*log_partial=*/true);
+    g_after.clear();
+    g_sched->stop_all(now, /*log_partial=*/true);
     g_db.set_day_off(day_b(now), true);
     auto s = settings_locked(now);
     s.off_duty = true;
@@ -313,13 +332,16 @@ Java_com_lucent_app_LucentCore_nOffer(JNIEnv* env, jclass, jstring jjson) {
     const auto set = settings_locked(now);
     const std::string showing = jstr(j, "showing");
     const bool present = jbool(j, "present", false);
-    const bool drop = !showing.empty() && !card_still_asks(showing);
-    const bool asking = jbool(j, "asking", false) || (!showing.empty() && !drop);
+    bool drop = !showing.empty() && !card_still_asks(showing);
     const auto& s = g_sched->session();
 
-    advance_time_check_locked(now, jstr(j, "place"), jbool(j, "away", false), set.off_duty || !set.time_checks || s.active, asking);
+    advance_time_check_locked(now, jstr(j, "place"), jbool(j, "away", false), set.off_duty || !set.time_checks,
+                              jbool(j, "asking", false) || (!showing.empty() && !drop));
+    drop = drop || (showing == "time" && g_time.long_away()); // it is about the time before the break
+    const bool asking = jbool(j, "asking", false) || (!showing.empty() && !drop);
 
     std::optional<Card> card;
+    std::string started;
     bool plan = false;
     if (s.active) g_break_until = 0;
     const std::string today = day_b(now);
@@ -329,6 +351,9 @@ Java_com_lucent_app_LucentCore_nOffer(JNIEnv* env, jclass, jstring jjson) {
     }
     if (asking || g_closed_until > now) {
         // one thing at a time
+    } else if (!s.active && !g_after.empty()) {
+        started = start_after_locked(now);
+        save_state_locked();
     } else if (s.active) {
         if (s.soft_ended) card = card_block_end();
         else if (!s.running && !session_on_pause(s)) card = card_paused();
@@ -352,8 +377,8 @@ Java_com_lucent_app_LucentCore_nOffer(JNIEnv* env, jclass, jstring jjson) {
             g_break_until = 0;
         } else if (g_break_until > 0) {
             if (now >= g_break_until) {
+                if (now - g_break_until < kBreakLateSec) card = card_start_something(now, /*after_break=*/true);
                 g_break_until = 0;
-                card = card_start_something(now, /*after_break=*/true);
             }
         } else if (std::exchange(g_ask_next, false)) {
             card = card_what_next(now);
@@ -365,6 +390,9 @@ Java_com_lucent_app_LucentCore_nOffer(JNIEnv* env, jclass, jstring jjson) {
     JW w;
     w.o().kb("drop", drop).kb("plan", plan).k("card");
     if (card) w.raw(card_json(*card));
+    else w.null();
+    w.k("started");
+    if (!started.empty()) w.raw(started);
     else w.null();
     w.c();
     return to_j(env, w.str());
@@ -389,7 +417,7 @@ Java_com_lucent_app_LucentCore_nAct(JNIEnv* env, jclass, jstring jjson) {
     } else if (a == "extend") {
         if (s.active) g_sched->extend_minutes(15);
     } else if (a == "resume") {
-        g_sched->resume(now);
+        g_sched->resume();
     } else if (a == "not_finished") {
         if (s.active && (s.soft_ended || !s.running) && !session_is_locked(s)) finish_block_locked(false, now);
     } else if (a == "break") {
@@ -399,6 +427,9 @@ Java_com_lucent_app_LucentCore_nAct(JNIEnv* env, jclass, jstring jjson) {
         g_time.wait_until(now + TimeCheck::kFreeSec);
     } else if (a == "plan") {
         open = "plan";
+    } else if (a == "missed_plan" || a == "missed_ok") { // all of them were seen
+        g_missed.clear();
+        if (a == "missed_plan") open = "plan";
     } else if (a == "start") {
         const std::string id = jstr(j, "id");
         PlanItem item{};
@@ -415,14 +446,14 @@ Java_com_lucent_app_LucentCore_nAct(JNIEnv* env, jclass, jstring jjson) {
         ok = r.ok;
         launch = r.launch;
         if (!r.plan_pick.empty()) { open = "plan"; pick = r.plan_pick; ok = true; }
-        else if (found && session_is_strict(s) && !r.ok) open = "exit";
+        else if (found && session_is_strict(g_sched->guarded()) && !r.ok) open = "exit";
     } else if (a == "shelf") {
         open = "block"; // the block dialog, filled in from the item
         pick = jstr(j, "id");
     }
     save_state_locked();
     JW w;
-    w.o().kb("ok", ok).ks("launch", launch).ks("open", open).ks("pick", pick).k("reminders").raw(reminders_json(after)).c();
+    w.o().kb("ok", ok).ks("launch", launch).ks("open", open).ks("pick", pick).k("reminders").raw(hand_out_locked(after)).c();
     return to_j(env, w.str());
 }
 
@@ -436,7 +467,7 @@ Java_com_lucent_app_LucentCore_nNextWake(JNIEnv*, jclass) {
     const auto& s = g_sched->session();
     int64_t at = 0;
     const auto put = [&](int64_t t) { if (t > now && (at == 0 || t < at)) at = t; };
-    if (session_on_pause(s)) put(s.pause_until);
+    if (session_on_pause(s)) put(now + s.pause_left_sec);
     if (!s.active) put(g_break_until);
     const auto set = g_db.load_settings();
     // When the task hours begin (the plan, what is due) and 3 hours before they end (what is still due)
@@ -454,7 +485,7 @@ Java_com_lucent_app_LucentCore_nPauseFor(JNIEnv* env, jclass, jint minutes, jstr
     const int64_t now = now_epoch();
     wall_tick_locked(now);
     g_sched->note_next_step(first_step(from_j(env, jnote)));
-    const bool ok = g_sched->pause_for(minutes, now);
+    const bool ok = g_sched->pause_for(minutes);
     save_state_locked();
     return ok ? JNI_TRUE : JNI_FALSE;
 }
@@ -552,7 +583,7 @@ Java_com_lucent_app_LucentCore_nPlanCommit(JNIEnv* env, jclass, jstring jpicks, 
     std::erase_if(picks, [&](const Pick& x) { return std::none_of(items.begin(), items.end(), [&](const PlanItem& i) { return i.id == x.id; }); });
     std::string launch, message;
     bool ok = true;
-    if (start == JNI_TRUE && session_is_strict(g_sched->session())) {
+    if (start == JNI_TRUE && session_is_strict(g_sched->guarded())) {
         ok = false;
         message = "End the running block first.";
     } else if (picks.empty()) {
@@ -626,11 +657,11 @@ Java_com_lucent_app_LucentCore_nDaysOff(JNIEnv* env, jclass) {
     const int64_t now = now_epoch();
     const DaysOff d = g_db.days_off(day_b(now));
     const auto set = settings_locked(now);
-    const auto& s = g_sched->session();
-    const bool working = s.active && s.bucket == LifeBucket::Work && s.source_kind != "habit" && s.elapsed_seconds >= 180;
+    const auto& s = g_sched->guarded(); // a habit never counts
+    const bool working = d.work_sec_today > 0 || (s.active && s.bucket == LifeBucket::Work && s.source_kind != "habit" && s.elapsed_seconds >= 180);
     JW w;
     w.o().kb("off_today", set.off_duty && d.today).kn("left", d.left).ks("next", next_day_off_text(d))
-        .kb("park_costs", !d.worked_today && !working && !set.off_duty)
+        .kb("park_costs", !working && !set.off_duty)
         .ks("park_allows", categories::off_duty_names(g_db.list_category_rules()))
         .kn("hours_left", hour_quits_left(set, day_b(now))).kn("hours_max", kHourQuitsPerDay)
         .ks("hour_at", clock_of(now + 3600))
@@ -645,7 +676,7 @@ Java_com_lucent_app_LucentCore_nClose(JNIEnv*, jclass, jboolean until_tomorrow) 
     ensure_sched_locked();
     const int64_t now = now_epoch();
     wall_tick_locked(now);
-    if (session_is_strict(g_sched->session())) return JNI_FALSE;
+    if (session_is_strict(g_sched->guarded())) return JNI_FALSE;
     const std::string today = day_b(now);
     auto set = settings_locked(now);
     if (until_tomorrow == JNI_TRUE) {
@@ -655,7 +686,8 @@ Java_com_lucent_app_LucentCore_nClose(JNIEnv*, jclass, jboolean until_tomorrow) 
         if (hour_quits_left(set, today) <= 0) return JNI_FALSE;
         count_hour_quit(set, today);
         g_db.save_settings(set);
-        g_sched->stop_active(now, /*log_partial=*/true);
+        g_after.clear();
+        g_sched->stop_all(now, /*log_partial=*/true);
         g_closed_until = now + 3600;
     }
     g_ask_next = false;

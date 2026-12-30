@@ -46,12 +46,13 @@ struct ActiveSession {
     int remaining_seconds = 0;
     int elapsed_seconds = 0;
     int64_t started_epoch_s = 0;
+    int64_t ended_epoch_s = 0;         // when its time ran out, once soft_ended: it may be answered much later
     std::string used_start;            // the scheduled start this block used up early; cancelling gives it back
-    // Pausing, see PauseState. All 0 while a block runs its first stretch.
+    // Pausing, see PauseState. Seconds that tick() moves, so changing the computer's clock changes nothing.
     int pauses_used = 0;
-    int64_t paused_at = 0;             // when the pause it is in began
-    int64_t pause_until = 0;           // when that pause's time is over: from then on it only waits to be resumed
-    int64_t pause_again_at = 0;        // when it may be paused again
+    int paused_sec = 0;                // how long the pause it is in has lasted
+    int pause_left_sec = 0;            // what that pause still has: from 0 on it only waits to be resumed
+    int pause_wait_sec = 0;            // until it may be paused again
 };
 
 // A Focused or Lockdown block whose time is not up yet: nothing else may take its place.
@@ -78,33 +79,27 @@ struct PauseState {
     int left = 0;         // pauses it still has
     int64_t wait_sec = 0; // until the next one opens
 };
-inline PauseState pause_state(const ActiveSession& s, int64_t now_epoch_s) noexcept {
+inline PauseState pause_state(const ActiveSession& s) noexcept {
     PauseState p{};
     if (!s.active || s.soft_ended || session_is_locked(s)) return p;
     // What has run and what is left: shortening a block never takes back the time already spent on it
     p.left = std::max(0, std::max(1, (s.elapsed_seconds + s.remaining_seconds) / kPauseEverySec) - s.pauses_used);
-    p.wait_sec = std::max<int64_t>(0, s.pause_again_at - now_epoch_s);
+    p.wait_sec = s.pause_wait_sec;
     p.can = s.running && p.left > 0 && p.wait_sec == 0;
     return p;
 }
 // "Pause (2 left)", "Pause in 8 min" or "No Pauses Left": the button of a running block.
 std::string pause_label(const PauseState& p);
 // Why it cannot be paused now, or empty.
-std::string pause_problem(const ActiveSession& s, int64_t now_epoch_s);
+std::string pause_problem(const ActiveSession& s);
 
 // The time a pause was given. After it the block still waits, but what it blocks is blocked again.
 inline bool session_on_pause(const ActiveSession& s) noexcept {
-    return s.active && !s.running && !s.soft_ended && s.pause_until > 0;
+    return s.active && !s.running && !s.soft_ended && s.pause_left_sec > 0;
 }
-// Whether the guard judges apps and sites for `s`: Lockdown always, a Focused Work block except in a pause.
+// Whether the guard judges apps and sites for `s`, in any life bucket: Lockdown always, Focused except in a pause.
 inline bool session_guards(const ActiveSession& s) noexcept {
-    return session_is_locked(s) || (session_is_strict(s) && !session_on_pause(s) && s.bucket == LifeBucket::Work);
-}
-
-// A Focused Hobby or Fun block keeps Mindless Drift out and judges nothing else: its title seldom says what
-// belongs to it.
-inline bool session_guards_drift(const ActiveSession& s) noexcept {
-    return !session_guards(s) && session_is_strict(s) && !session_on_pause(s);
+    return session_is_locked(s) || (session_is_strict(s) && !session_on_pause(s));
 }
 
 // Quitting for an hour works twice a day, and once when a daily limit is reached.
@@ -131,19 +126,26 @@ inline bool end_off_duty_if_over(AppSettings& s, const std::string& today_bucket
 struct SchedulerTickResult {
     bool soft_block_ended = false;
     std::vector<ReminderEvent> fired_reminders;
+    std::vector<ReminderEvent> missed; // habits put off to a time more than an hour ago
 };
 
 struct MissedRemindersResult {
-    std::vector<ReminderEvent> fire_now;             // Missed within recent_window_sec (e.g. 60m) -> show overlay now
-    std::vector<std::string> stale_carryover_titles; // Missed >60m ago or yesterday -> calm carryover, no popup spam
-    std::vector<ReminderEvent> stale;                // the same blocks of today, and habits missed as long ago, by time
+    std::vector<ReminderEvent> fire_now; // missed within recent_window_sec: its own reminder now
+    std::vector<ReminderEvent> stale;    // longer ago, by time and each block or habit once: for one card about them all
 };
 
-struct PowerResumeResult {
-    bool paused_short_sleep = false;
-    bool closed_stale_session = false;
-    MissedRemindersResult missed{};
-};
+// "Today at 14:00", "Yesterday at 22:00", "Mon 28 Dec at 09:00": when a reminder was missed. `inside` a sentence: "yesterday at 22:00".
+std::string missed_when(int64_t at_epoch_s, int64_t now_epoch_s, bool inside = false);
+// Why a reminder shows: its time or trigger, and how late it is by now.
+std::string reminder_when(const ReminderEvent& ev, int64_t now_epoch_s);
+// The same block or habit, whatever time it reminds of.
+inline bool same_source(const ReminderEvent& a, const ReminderEvent& b) noexcept {
+    return !a.source_id.empty() && a.is_habit == b.is_habit && a.source_id == b.source_id;
+}
+// Adds `ev`, taking the place of an older reminder of the same block or habit.
+void add_once(std::vector<ReminderEvent>& list, ReminderEvent ev);
+// Reminders nobody has answered yet, as text for SqliteStore::save_app_state. SchedulerEngine::reminders_from_text reads them.
+std::string reminders_to_text(const std::vector<ReminderEvent>& list);
 
 // Cross-platform Phase 1 Scheduler, Active Timer, Event-Anchored Habit Triggers,
 // Ambient Sightline Cue Builder, and Free-Time Suggestion Picker.
@@ -161,10 +163,11 @@ public:
     // the time already run themselves (Android's state file); everyone else uses restore_session().
     void sync_from_store(int64_t now_epoch_s);
 
-    // Startup: continues the saved session with the time it had left. Time while Lucent was closed is
-    // not counted; as after sleep, 15 minutes of it or a daily reset ends the block, crediting the time
-    // it ran. A block marked active without a saved session is ended: how long it ran is unknown.
+    // Startup: continues the saved session. Its end time did not wait for Lucent, so the time it was closed is
+    // taken off what was left, without counting as time spent on it. A block whose end has passed is at 00:00 and
+    // asks whether it was finished. One marked active without a saved session is ended: how long it ran is unknown.
     bool restore_session(int64_t now_epoch_s);
+    void put_session(ActiveSession session, std::optional<ActiveSession> held) { session_ = std::move(session); held_ = std::move(held); }
     // Saves the session for restore_session(). Without `force` it writes only when something other
     // than the running clock changed, so it can be called every second.
     void save_session(int64_t now_epoch_s, bool force = false);
@@ -175,9 +178,16 @@ public:
     // Starting the block that is already the current session keeps its timer (returns true).
     // Both starts return false and change nothing while a strict block runs (session_is_strict): it
     // has to be ended first. Any other session they replace is logged with the time it ran.
-    bool start_task(const std::string& task_id, bool tiny_5min, int64_t now_epoch_s);
-    // True while `task_id` is the block of the current session (running, paused or at 00:00).
+    // `over_strict`: Start Now on a reminder, which ends whatever runs, also in Lockdown.
+    // A habit never ends a block: the block is put on hold and goes on when the habit is over (held()).
+    bool start_task(const std::string& task_id, bool tiny_5min, int64_t now_epoch_s, bool over_strict = false);
+    // True while `task_id` is the block of the current session (running, paused or at 00:00), or on hold.
     bool is_session_task(const std::string& task_id) const noexcept;
+    // The block waiting for the habit in session() to end, or null.
+    const ActiveSession* held() const noexcept { return held_ ? &*held_ : nullptr; }
+    // Whose rules apply: the block on hold, whose blocking stays on, or the current session.
+    const ActiveSession& guarded() const noexcept { return held_ ? *held_ : session_; }
+    ActiveSession& guarded() noexcept { return held_ ? *held_ : session_; }
     bool start_ad_hoc(const std::string& title, const std::string& tiny_action,
                       const std::string& launch_target, LifeBucket bucket,
                       Strictness strictness, int duration_minutes,
@@ -189,21 +199,20 @@ public:
     void toggle_step(size_t index);
     void add_step(const std::string& text);
     void refresh_steps(const TaskBlock& t); // the task was edited: ticks stay with their step
-    // Stops the clock without using up a pause (the computer slept). False: a Lockdown block does not pause.
-    bool pause() noexcept;
     // A pause the user asked for, of up to kMaxPauseMinutes. False: pause_state() says no.
-    bool pause_for(int minutes, int64_t now_epoch_s) noexcept;
-    void resume(int64_t now_epoch_s = 0) noexcept;
+    bool pause_for(int minutes) noexcept;
+    void resume() noexcept;
     void extend_minutes(int minutes) noexcept;
     // Adjust Block: `secs` are left from now on, and the block runs. Time already spent still counts.
-    void shorten_to(int secs, int64_t now_epoch_s) noexcept;
+    void shorten_to(int secs) noexcept;
     // Where to pick the running block up again. A one-off block keeps it as its first step.
     void note_next_step(const std::string& step);
     bool complete_active(int64_t now_epoch_s = 0); // false: a Lockdown block is not completed early
     // complete_active(), then the After Block habits. Every completed block sets them off, however soon
     // after the last one; completing a habit does not.
     std::vector<ReminderEvent> complete_block(int64_t now_epoch_s);
-    void stop_active(int64_t now_epoch_s = 0, bool log_partial = true);
+    void stop_active(int64_t now_epoch_s = 0, bool log_partial = true); // a block on hold goes on
+    void stop_all(int64_t now_epoch_s = 0, bool log_partial = true);    // and that one ends too
     // Ends a block that was not meant to run: not completed, and a start still to come today reminds again.
     // Time from 3 minutes on is logged, as for any stopped block. False: session_can_cancel() says no.
     bool cancel_active(int64_t now_epoch_s);
@@ -216,18 +225,20 @@ public:
     // Testing Mode fast-forward helpers
     SchedulerTickResult fast_forward_seconds(int seconds, int64_t now_epoch_s);
 
-    // Call once per second (with monotonic dt_sec = 1) and current wall-clock epoch.
-    SchedulerTickResult tick(int dt_sec, int64_t now_epoch_s);
+    // Call about once a second with the real time since the last call, sleep included: a running block's end does
+    // not wait for the computer. `awake_sec` of them count as time spent on the block; below 0, all of them.
+    SchedulerTickResult tick(int dt_sec, int64_t now_epoch_s, int awake_sec = -1);
 
-    // Startup & wake catch-up: finds un-fired reminders scheduled earlier today.
-    // Recent misses (<= recent_window_sec, default 60m) fire immediately; older misses go to calm carryover.
-    MissedRemindersResult collect_missed_reminders(int64_t now_epoch_s, int recent_window_sec = 3600);
+    // After startup, sleep or any other gap: what was due and has not reminded. It looks back to the start of the
+    // logical day, or to `since_epoch_s` (the last time the clock was watched) when that is earlier, a week at most.
+    // Days off are left out.
+    static constexpr int64_t kMissedDaysBack = 7;
+    MissedRemindersResult collect_missed_reminders(int64_t now_epoch_s, int64_t since_epoch_s = 0, int recent_window_sec = 3600);
+    // Reads reminders_to_text(). Blocks and habits that are gone, done or turned off since are left out.
+    std::vector<ReminderEvent> reminders_from_text(const std::string& text) const;
 
-    // Called when OS resumes from Sleep/Hibernation (PBT_APMRESUMEAUTOMATIC / Android wake).
-    PowerResumeResult handle_power_resume(int64_t real_sleep_sec, int64_t now_epoch_s);
-
-    // Event-Anchored Habit Triggers (PC unlock, Idle >15m return, After Block, Home Wi-Fi, Morning Unlock)
-    std::vector<ReminderEvent> fire_anchor_event(TriggerType trigger, int64_t now_epoch_s, bool ignore_cooldown = false);
+    // Event-Anchored Habit Triggers (PC unlock, Idle >15m return, After Block), every time they happen.
+    std::vector<ReminderEvent> fire_anchor_event(TriggerType trigger, int64_t now_epoch_s);
 
     // Computes the next upcoming clock-based reminder (for OS alarm scheduling like Android AlarmManager.setAlarmClock)
     std::optional<ReminderEvent> next_scheduled_reminder(int64_t now_epoch_s) const;
@@ -241,8 +252,10 @@ public:
     // Builds the 1-line Ambient Sightline cue
     std::string build_sightline_cue(int64_t now_epoch_s, bool off_duty) const;
 
-    // Picks an optional Free-Time Suggestion from Shelves (prefer_fun=true for Off-Duty / end-of-day shutdown)
-    std::optional<ShelfItem> pick_free_time_suggestion(bool prefer_fun, int max_minutes, int offset_index = 0) const;
+    // A Hobby or Fun item from the shelves, of any length; never Work, which is in the To Do list. A random `pick`
+    // makes it a random one.
+    std::optional<ShelfItem> pick_free_time_suggestion(uint32_t pick) const;
+    static uint32_t random_pick();
 
     // Converts "HH:MM" local time today (or tomorrow / next matching weekday) into epoch seconds
     static int64_t next_epoch_for_hhmm(const std::string& hhmm, int64_t now_epoch_s);
@@ -262,17 +275,27 @@ public:
     // earlier today (a legacy one-off block's only start), or none.
     std::optional<Occurrence> occurrence_for_day(const TaskBlock& t, int64_t now_epoch_s) const;
 
+    // "Delay 15 min" on a reminder: the start that reminded comes again `minutes` from now. Of a repeating block
+    // only that one day moves. Returns the block as saved, or none when it is gone.
+    std::optional<TaskBlock> delay_task(const std::string& task_id, int minutes, int64_t now_epoch_s);
+
+    // The blocks for the coach digest, one a line: today's with the time they run today, by time, then the others.
+    std::string blocks_digest(int64_t now_epoch_s) const;
+
 private:
     bool occurrence_consumed(const TaskBlock& t, const Occurrence& o) const;
     // Today's starts of a Work block that is not done today, passed or still to come.
     std::vector<Occurrence> unfinished_today(const TaskBlock& t, int64_t now_epoch_s) const;
     SessionLog log_active_session(int64_t ended_s, int64_t dur_s, bool completed);
-    void end_session() noexcept;
-    void end_pause(int64_t now_epoch_s) noexcept; // the next pause opens after as long again
+    void end_session() noexcept; // and goes on with the block on hold
+    void end_pause() noexcept;   // the next pause opens after as long again
+    bool advance_session(int dt_sec, int64_t now_epoch_s, int awake_sec) noexcept; // true when its time ran out
+    std::string session_key() const; // the session as text, without its clocks
 
     SqliteStore& store_;
     int reset_hour_ = 4;
     ActiveSession session_{};
+    std::optional<ActiveSession> held_; // see held()
     std::string saved_session_key_; // what save_session() last wrote, without its clock
     std::unordered_set<std::string> fired_clock_keys_;
 };

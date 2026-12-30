@@ -222,6 +222,11 @@ int64_t local_day_of(int64_t epoch_s) noexcept {
     return days_from_civil(tm.tm_year + 1900, tm.tm_mon + 1, tm.tm_mday);
 }
 
+int64_t logical_day_of(int64_t epoch_s, int reset_hour) noexcept {
+    const std::tm tm = to_local(epoch_s);
+    return days_from_civil(tm.tm_year + 1900, tm.tm_mon + 1, tm.tm_mday) - (tm.tm_hour < reset_hour ? 1 : 0);
+}
+
 int64_t local_epoch_at(int64_t day, int minute) noexcept {
     int y = 0, m = 0, d = 0;
     civil_from_days(day, y, m, d);
@@ -592,6 +597,30 @@ Occurrence next_occurrence_after(const TaskBlock& t, int64_t after_s, int64_t no
         }
     }
     return best;
+}
+
+std::string next_days_text(const TaskBlock& t, int64_t now_epoch_s, int count) {
+    const int64_t today = local_day_of(now_epoch_s), first = task_first_day(t);
+    int64_t after = first == kNoDay ? now_epoch_s : std::max(now_epoch_s, local_epoch_at(first, 0) - 1);
+    int64_t last = kNoDay;
+    std::string out;
+    for (int n = 0; n < count;) {
+        const Occurrence o = next_occurrence_after(t, after, now_epoch_s);
+        if (o.start_epoch_s <= 0) break;
+        after = o.start_epoch_s;
+        if (o.day == last) continue; // two on one day are one day
+        last = o.day;
+        out += (n++ ? ", " : "") + short_date(o.day, today);
+    }
+    return out;
+}
+
+std::string moved_today_text(const TaskBlock& t, int64_t today) {
+    if (!task_is_repeating(t)) return {};
+    for (const auto& o : occurrences_on(t, today, local_epoch_at(today, 0))) {
+        if (o.moved && o.start_min != std::max(0, minute_of_day(t.start_time))) return hhmm_of(o.start_min);
+    }
+    return {};
 }
 
 } // namespace lucent

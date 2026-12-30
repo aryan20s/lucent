@@ -21,7 +21,9 @@ namespace lucent::win {
 enum class ReminderAction : int {
     StartAndLaunch = 0,
     Just5Min = 1,
-    Reschedule15m = 2
+    Reschedule15m = 2,
+    AfterThis = 3, // start by itself once the running block is over
+    StartNow = 4,  // the running block ends, or waits for a habit
 };
 
 // What the card shows. A reminder is one of these; the other prompts (time up, pause over, what is next)
@@ -50,15 +52,17 @@ public:
     bool create(HINSTANCE hInstance, ID2D1Factory* d2d, IDWriteFactory* dwrite, AudioPlayer* audio, ActionCallback on_action);
     void destroy();
 
-    // Presents the undismissable reminder on the active monitor.
-    void show_reminder(const ReminderEvent& ev, bool fullscreen_breakthrough, bool immediate_anim = false);
+    // Presents the undismissable reminder on the active monitor. `when` says why it shows and how late it is.
+    // `running` is set while a strict block runs: what Start Now does to it, beside waiting for its end.
+    void show_reminder(const ReminderEvent& ev, bool fullscreen_breakthrough, bool immediate_anim = false,
+                       const std::wstring& when = {}, const std::wstring& running = {});
     // The same card for another prompt; `on_prompt` gets the button pressed.
     void on_prompt(PromptCallback cb) { on_prompt_ = std::move(cb); }
     void show_prompt(PromptCard card, bool fullscreen_breakthrough, bool immediate_anim = false);
     const PromptCard& card() const noexcept { return card_; }
     void press(int button); // as if clicked
     void hide_reminder(bool immediate = false);
-    bool is_visible() const noexcept { return visible_; }
+    bool is_visible() const noexcept { return visible_ || pending_fs_breakthrough_; } // or about to come over a full-screen game
     const ReminderEvent& current() const noexcept { return current_; } // the one shown last
     // Puts the reminder back above another topmost window.
     void bring_to_front();
@@ -94,7 +98,9 @@ private:
 
     ReminderEvent current_{};
     PromptCard card_{};
+    std::vector<ReminderAction> actions_; // of a reminder's buttons
     std::atomic<bool> visible_{false}; // also read by the watchdog thread
+    std::atomic<bool> stalled_{false}; // the watchdog hid it; it comes back when the app answers again
     bool window_shown_ = false;
     bool pending_fs_breakthrough_ = false;
     bool over_fullscreen_ = false; // a full-screen game may be minimized for it

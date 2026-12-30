@@ -101,7 +101,7 @@ class SchedulePage(host: MainActivity) : Page(host) {
         }
         val s = LucentCore.session()
         for (a in items.sortedBy { it.start }) {
-            val active = s.active && s.taskId == a.taskId && a.day == today
+            val active = s.isFor(a.taskId) && a.day == today
             val bar = View(ctx).apply {
                 background = Ui.round(ctx, Ui.BUCKET_COLORS[a.bucket.coerceIn(0, 2)], 0, 2f)
                 layoutParams = LinearLayout.LayoutParams(ctx.px(4), ctx.px(34))

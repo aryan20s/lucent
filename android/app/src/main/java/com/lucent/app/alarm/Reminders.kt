@@ -35,10 +35,11 @@ object Reminders {
         showNext(ctx)
     }
 
-    /** The reminder screen for [id] was answered: show what waits behind it. */
+    /** The reminder screen for [r] was answered: show what waits behind it. */
     @Synchronized
-    fun answered(ctx: Context, id: String) {
-        val newer = current?.takeIf { it.id != id }
+    fun answered(ctx: Context, r: ReminderData) {
+        LucentCore.nAnswered(r.sourceId, r.isHabit)
+        val newer = current?.takeIf { it.id != r.id }
         if (newer != null) {
             // An older screen was answered; the newer reminder still needs its notification
             shownAt = System.currentTimeMillis()
@@ -64,6 +65,7 @@ object Reminders {
     fun dropStarted(ctx: Context) {
         val r = current ?: return
         if (!started(r)) return
+        LucentCore.nAnswered(r.sourceId, r.isHabit)
         current = null
         (ctx.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager).cancel(ExactAlarmScheduler.NOTIF_ID_ALARM)
         showNext(ctx)
@@ -78,7 +80,10 @@ object Reminders {
     private fun showNext(ctx: Context) {
         while (true) {
             val r = waiting.removeFirstOrNull() ?: return
-            if (started(r)) continue
+            if (started(r)) {
+                LucentCore.nAnswered(r.sourceId, r.isHabit)
+                continue
+            }
             current = r
             shownAt = System.currentTimeMillis()
             ExactAlarmScheduler.showReminder(ctx.applicationContext, r)

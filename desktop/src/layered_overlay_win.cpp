@@ -276,9 +276,9 @@ void LayeredOverlay::present(POINT pos, int w_px, int h_px, float opacity,
     ReleaseDC(nullptr, hdc_screen);
 }
 
-bool LayeredOverlay::save_last_frame_bmp(const std::wstring& path, RECT crop_px) const {
+bool LayeredOverlay::save_last_frame_png(const std::wstring& path, RECT crop_px) const {
     if (last_frame_.empty()) return false;
-    return write_bmp24(path, last_frame_.data(), last_w_, last_h_, last_w_ * 4, crop_px);
+    return write_png24(path, last_frame_.data(), last_w_, last_h_, last_w_ * 4, crop_px);
 }
 
 void LayeredOverlay::start_anim_timer() {

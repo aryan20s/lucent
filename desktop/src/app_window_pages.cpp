@@ -53,22 +53,18 @@ void AppWindow::refresh_today() {
         today_cache_bucket_ = sched_.day_bucket(now_s);
         const int64_t today = logical_today(now_s);
         today_date_w_ = to_wide(short_date(today, today));
-        today_task_indices_.clear();
+        today_rows_.clear();
         for (size_t ti = 0; ti < tasks_.size(); ++ti) {
-            if (tasks_[ti].active || sched_.occurrence_for_day(tasks_[ti], now_s).has_value()) today_task_indices_.push_back(ti);
+            if (const auto occ = sched_.occurrence_for_day(tasks_[ti], now_s)) today_rows_.push_back({ti, occ->start_epoch_s});
+            else if (tasks_[ti].active) today_rows_.push_back({ti, sched_.session().started_epoch_s});
         }
+        std::stable_sort(today_rows_.begin(), today_rows_.end(), [](const TodayRow& a, const TodayRow& b) { return a.start_epoch_s < b.start_epoch_s; });
     }
     if (today_sugg_gen_ != data_gen_ || today_sugg_off_duty_ != settings_.off_duty || today_sugg_idx_ != suggestion_idx_) {
         today_sugg_gen_ = data_gen_;
         today_sugg_off_duty_ = settings_.off_duty;
         today_sugg_idx_ = suggestion_idx_;
-        std::vector<const ShelfItem*> pref, fall; // Work items are in the To Do card
-        for (const auto& s : shelves_) {
-            if (!s.completed && s.bucket != LifeBucket::Work) (s.est_minutes <= 60 ? pref : fall).push_back(&s);
-        }
-        const auto& pool = !pref.empty() ? pref : fall;
-        if (pool.empty()) today_sugg_.reset();
-        else today_sugg_ = *pool[static_cast<size_t>(std::max(0, suggestion_idx_)) % pool.size()];
+        today_sugg_ = sched_.pick_free_time_suggestion(suggestion_idx_);
     }
 }
 
@@ -146,7 +142,7 @@ void AppWindow::now_buttons(std::vector<RowButton>& left, std::vector<RowButton>
     } else {
         if (session_can_cancel(sess)) left.push_back({L"Cancel", "t_cancel", kBtn, [this]() { cancel_block(); }});
         right.push_back({L"Adjust…", "t_stuck", kBtn, [this]() { open_modal(ModalKind::BarrierTriage); }});
-        const PauseState pause = pause_state(sess, now_epoch());
+        const PauseState pause = pause_state(sess);
         right.push_back({sess.running ? to_wide(pause_label(pause)) : std::wstring(L"Resume"), "t_pr", kBtn, [this]() { toggle_pause(); }, !sess.running || pause.can});
         right.push_back({L"Complete Block", "t_done", !opens || finished ? kBtnPrimary : kBtn, [this]() { finish_block(true); }});
     }
@@ -187,8 +183,7 @@ void AppWindow::draw_now_card(D2D1_RECT_F c) {
         const NextUp& n = *todo_next_;
         std::string when = n.item.note;
         if (n.start_epoch_s > 0) {
-            const int64_t day = local_day_of(n.start_epoch_s);
-            when = (n.missed ? "missed at " : "at ") + hhmm_of(static_cast<int>((n.start_epoch_s - local_epoch_at(day, 0)) / 60));
+            when = (n.missed ? "missed at " : "at ") + clock_of(n.start_epoch_s);
         } else if (!when.empty()) {
             when[0] = static_cast<char>(std::tolower(static_cast<unsigned char>(when[0])));
         }
@@ -200,7 +195,9 @@ void AppWindow::draw_now_card(D2D1_RECT_F c) {
     const bool all_ticked = shows_checklist() && std::all_of(sess.checklist.begin(), sess.checklist.end(), [](const ChecklistItem& i) { return i.done; });
     std::wstring above = strict_word(sess.strictness) + std::wstring(L" · ") + to_wide(bucket_label(sess.bucket));
     if (sess.tiny_mode) above += L" · 5 min";
-    if (!sess.running) above += L" · Paused";
+    if (sess.soft_ended) above += L" · Time’s up";
+    else if (!sess.running) above += L" · Paused";
+    if (const ActiveSession* held = sched_.held()) above += L" · “" + to_wide(held->title) + L"” goes on after this";
     draw_headline(l, c.top + pad, r, above, to_wide(sess.title),
                   to_wide(sess.tiny_action.empty() ? (sess.launch_target.empty() ? "Focus session in progress" : sess.launch_target)
                           : all_ticked ? std::string("All steps are done") : "Next step: " + sess.tiny_action));
@@ -253,17 +250,17 @@ std::vector<std::string> AppWindow::block_steps(const TaskBlock& t) { return t.a
 float AppWindow::blocks_card_h(float w) {
     const float pad = card_pad(w), in = w - pad * 2.0f;
     float list_h = 0.0f;
-    for (const size_t ti : today_task_indices_) {
+    for (const auto& [ti, at] : today_rows_) {
         list_h += kRowH;
         if (tasks_[ti].id == steps_open_) if (const auto s = block_steps(tasks_[ti]); s.size() > 1) list_h += step_lines_height(s, in - kBlockTimeW) + kGapTight;
     }
-    return pad * 2.0f + kCap18 + kGapPart + (today_task_indices_.empty() ? kEmptyTextH : list_h - (kRowH - kRowBtnH)) + kGapCard + kButtonH;
+    return pad * 2.0f + kCap18 + kGapPart + (today_rows_.empty() ? kEmptyTextH : list_h - (kRowH - kRowBtnH)) + kGapCard + kButtonH;
 }
 
 void AppWindow::draw_blocks_card(D2D1_RECT_F c) {
     const float pad = card_pad(c.right - c.left), l = c.left + pad, r = c.right - pad;
     constexpr float kTimeW = kBlockTimeW;
-    const bool narrow = r - l < 480.0f, none = today_task_indices_.empty();
+    const bool narrow = r - l < 480.0f, none = today_rows_.empty();
     draw_card(c);
     float y = draw_cap(L"Today’s Blocks", l, c.top + pad, r, fmt_h2_.Get(), kTextPrimary) + kGapPart;
     const float add_b = list_end(c, blocks_card_h(c.right - c.left)) - pad, add_w = std::ceil(measure_text_w(L"New Block…", fmt_label_.Get())) + 34.0f + 14.0f;
@@ -274,7 +271,8 @@ void AppWindow::draw_blocks_card(D2D1_RECT_F c) {
     }
     y -= (kRowH - kRowBtnH) * 0.5f;
     bool line = false; // none above the first row, nor beside the active one or open steps
-    for (const size_t ti : today_task_indices_) {
+    for (const auto& row : today_rows_) {
+        const size_t ti = row.task;
         const TaskBlock& t = tasks_[ti];
         const bool done = task_completed_for_day(t, today_cache_bucket_);
         const float mid = y + kRowH * 0.5f;
@@ -308,7 +306,7 @@ void AppWindow::draw_blocks_card(D2D1_RECT_F c) {
             draw_steps_button(D2D1::RectF(x - w, mid - kRowBtnH * 0.5f, x, mid + kRowBtnH * 0.5f), t.id, steps.size(), narrow);
             x -= w + 4.0f;
         }
-        draw_mid(to_wide(t.start_time), l, mid, l + kTimeW, fmt_body_.Get(), done ? kTextMuted : kTextSecondary);
+        draw_mid(to_wide(clock_of(row.start_epoch_s)), l, mid, l + kTimeW, fmt_body_.Get(), done ? kTextMuted : kTextSecondary);
         draw_mid(to_wide(t.title), l + kTimeW, mid, x - kGapTight, t.active ? fmt_body_bold_.Get() : fmt_body_.Get(), done ? kTextMuted : kTextPrimary);
         y += kRowH;
         if (steps.size() > 1 && t.id == steps_open_) {
@@ -1199,6 +1197,14 @@ float AppWindow::draw_page_settings(D2D1_RECT_F view, float y) {
         }};
     };
     const std::vector<Row> window = {
+        {L"Start with Windows", starts_with_windows_, "st_boot", [this]() {
+            after_block(starts_with_windows_ && session_is_strict(sched_.guarded()), [this]() {
+                const bool on = !starts_with_windows_;
+                if (qa_mode_ || memory_db_ || startup::set(on)) starts_with_windows_ = on;
+                else show_toast(L"Windows did not allow the change");
+                request_redraw();
+            });
+        }},
         {L"Show corner sightline pill", settings_.sightline_enabled, "st_sg", toggle(&AppSettings::sightline_enabled)},
         {L"Break through fullscreen apps", settings_.fullscreen_breakthrough, "st_fs", toggle(&AppSettings::fullscreen_breakthrough)},
         {L"Keep running in system tray when closed", settings_.close_to_tray, "st_ctray", [this]() {
@@ -1209,7 +1215,7 @@ float AppWindow::draw_page_settings(D2D1_RECT_F view, float y) {
         }},
         waits(L"Reopen Lucent after it is closed", settings_.reopen_when_closed, "st_reopen", &AppSettings::reopen_off_at, [this]() {
             const bool turn_on = !settings_.reopen_when_closed;
-            after_block(!turn_on && session_is_strict(sched_.session()), [this, turn_on]() {
+            after_block(!turn_on && session_is_strict(sched_.guarded()), [this, turn_on]() {
                 settings_.reopen_when_closed = turn_on;
                 if (!turn_on) watcher_.stop();
                 else if (!qa_mode_) watcher_.start(0);
@@ -1227,7 +1233,7 @@ float AppWindow::draw_page_settings(D2D1_RECT_F view, float y) {
         }},
         waits(L"Enforce limits and focus blocking", settings_.guard_enforcement_enabled, "st_grd", &AppSettings::guard_off_at, [this]() {
             const bool turn_on = !settings_.guard_enforcement_enabled;
-            after_block(!turn_on && session_is_locked(sched_.session()), [this, turn_on]() {
+            after_block(!turn_on && session_is_locked(sched_.guarded()), [this, turn_on]() {
                 settings_.guard_enforcement_enabled = turn_on;
                 if (!turn_on) {
                     guard_overlay_.dismiss();

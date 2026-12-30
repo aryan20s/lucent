@@ -309,6 +309,21 @@ std::string GuardEngine::appeal_target(const GuardTarget& target, const std::str
     return is_web_target(target) || app.empty() ? cache_target : app;
 }
 
+bool GuardEngine::list_approval(SqliteStore& db, DecisionCache& cache, const ActiveSession& session, const GuardTarget& target) {
+    if (!session.active || session.task_id.empty()) return false;
+    const GuardTarget t = enrich_target(target);
+    const std::string ctx = session_context_cluster(session), key = build_cache_target(t);
+    const std::string wide = t.url.empty() ? appeal_target(t, key) : DecisionCache::page_of(key);
+    const auto e = cache.lookup(ctx, wide);
+    if (!e || !e->pinned || e->verdict != GuardVerdict::Allow || !e->once.empty() || (e->source != "helium" && e->source != "hydrogen") ||
+        !db.allow_for_task(session.task_id, t)) return false;
+    const std::string page = DecisionCache::normalize_key(ctx, wide);
+    for (const GuardEntry& x : cache.list_entries(cache.size())) { // with every title the page was approved under
+        if (x.pinned && DecisionCache::normalize_key(x.context_cluster, DecisionCache::page_of(x.target)) == page) cache.remove(x.context_cluster, x.target, &db);
+    }
+    return true;
+}
+
 GuardTarget GuardEngine::enrich_target(const GuardTarget& target) {
     GuardTarget enriched = target;
     // Browser windows and extension tabs share one page identity: title without "— Zen Browser" etc.
@@ -344,7 +359,6 @@ GuardEntry GuardEngine::resolve_tier3_entry(GuardEntry entry) {
 //   the daily limit
 //   outside a guarding block: allowed
 //   what the block opens itself, and sign-in and local pages
-//   in a Focused Hobby or Fun block: drift, and nothing else
 //   the saved verdict, drift, the block's own kind of app or site
 //   Gemini, allowed while it is asked and blocked while it cannot be
 GuardDecision GuardEngine::evaluate(const GuardTarget& target,
@@ -370,9 +384,8 @@ GuardDecision GuardEngine::evaluate(const GuardTarget& target,
     if (utility_unlocked && is_utility_target(t)) return decide(kAllow, "utility-unlock", "Allowed during Utility Access window");
 
     const bool guarding = session_guards(session);
-    const bool drift_only = session_guards_drift(session);
     // What the whitelist excludes is not blocked by that alone: it is judged below like anything else
-    if (session.active && (session.running || guarding || drift_only) && rule_match::match_allowed(session.allowed, t)) {
+    if (session.active && (session.running || guarding) && rule_match::match_allowed(session.allowed, t)) {
         return decide(kAllow, "task-whitelist", "Allowed by task whitelist");
     }
 
@@ -410,17 +423,17 @@ GuardDecision GuardEngine::evaluate(const GuardTarget& target,
         const std::string ratio = format_min_ratio(out.quota_used_sec, svc.daily_limit_sec);
         if (svc.daily_limit_sec <= 0) return decide(kBlock, "quota", svc.name + " is blocked (0 min limit)");
         if (out.quota_used_sec >= svc.daily_limit_sec) return decide(kBlock, "quota", svc.name + " daily limit reached (" + ratio + ")");
-        if (!guarding && !drift_only) return decide(kAllow, "quota", "Matched " + svc.name + " (" + ratio + " used)");
+        if (!guarding) return decide(kAllow, "quota", "Matched " + svc.name + " (" + ratio + " used)");
     }
 
     // The app as activity records it: the package on Android, where a browser's app_exe is "browser"
     const ClassifiedActivity cls = ActivityTracker::classify(t.package.empty() ? t.app_exe : t.package, t.window_title, t.domain, t.url, false, rules);
-    if (!guarding && !drift_only) return decide(kAllow, "local-allow", "Allowed (" + cls.category + ", no matching limit or strict block)");
+    if (!guarding) return decide(kAllow, "local-allow", "Allowed (" + cls.category + ", no matching limit or strict block)");
 
     if (is_launch_target(session.launch_target, t)) return decide(kAllow, "local-allow", "Allowed (opened by this block)");
     if (is_infrastructure_page(t.url)) return decide(kAllow, "local-allow", "Allowed (sign-in or local page)");
 
-    if (cached && guarding) {
+    if (cached) {
         const std::string source = cached->source.empty() ? "cache" : cached->source;
         return decide(cached->verdict, source,
                       (cached->verdict == kAllow ? "Allowed by " + source
@@ -433,8 +446,6 @@ GuardDecision GuardEngine::evaluate(const GuardTarget& target,
         return r.category == categories::kDrift && rule_match::match(r.rules, t);
     }));
     if (drift) return decide(kBlock, "tier0-drift", "Mindless Drift blocked during " + session.title + " (" + strictness_label(session.strictness) + ")");
-
-    if (drift_only) return decide(kAllow, service ? "quota" : "local-allow", "Allowed (not Mindless Drift)");
 
     // A rule of the block's own kind allows what it names, whole sites included, unless it has a limit
     const bool own_kind = session.bucket == LifeBucket::Work ? cls.category == "Work" : (cls.category != "Uncategorized" && cls.bucket == session.bucket);
@@ -453,11 +464,12 @@ std::optional<UsageSpan> GuardEngine::tick_usage_span(int64_t now_epoch_s,
                                                       const std::optional<MatchedService>& matched,
                                                       const std::string& app,
                                                       bool is_afk,
-                                                      bool contextual_exempt) {
+                                                      bool contextual_exempt,
+                                                      int64_t idle_sec) {
     if (now_epoch_s <= 0) return std::nullopt;
 
     if (!matched.has_value() || is_afk) {
-        return finalize_open_span(now_epoch_s);
+        return finalize_open_span(now_epoch_s, is_afk ? idle_sec : 0);
     }
 
     const std::string kind(match_kind_key(matched->match.kind));
@@ -497,11 +509,13 @@ std::optional<UsageSpan> GuardEngine::tick_usage_span(int64_t now_epoch_s,
     return finished;
 }
 
-std::optional<UsageSpan> GuardEngine::finalize_open_span(int64_t now_epoch_s) {
+std::optional<UsageSpan> GuardEngine::finalize_open_span(int64_t now_epoch_s, int64_t idle_sec) {
     if (!has_open_span_) return std::nullopt;
     if (now_epoch_s > open_span_.end_epoch_s && (now_epoch_s - open_span_.end_epoch_s) <= 10) {
         open_span_.end_epoch_s = now_epoch_s;
     }
+    // Part of it may be stored already, so a second stays to put in its place
+    if (idle_sec > 0) open_span_.end_epoch_s = std::clamp(now_epoch_s - idle_sec, open_span_.start_epoch_s + 1, std::max(open_span_.start_epoch_s + 1, open_span_.end_epoch_s));
     UsageSpan finished = open_span_;
     has_open_span_ = false;
     span_dirty_ = false;

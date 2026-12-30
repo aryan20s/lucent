@@ -401,18 +401,18 @@ class BlockComposer private constructor(
             buildString {
                 append("Ends ${Ui.hhmm(end)}")
                 if (end >= 1440) append(" (the next day)")
+                hints.optString("moved_today").let { if (it.isNotEmpty()) append(". Today it starts at $it instead.") }
                 if (passed) append(". ${Ui.hhmm(startMin)} has already passed today.")
                 if (once && firstDay < today) append(". That date has passed, so no reminder will ring.")
             }
         } else ""
-        val driftOnly = strict == 2 && bucket != 0 // Focused judges everything in Work blocks only
-        strictSummary.text = if (driftOnly) "Topmost reminder. Blocks Mindless Drift: short videos & social feeds." else STRICT_SUMMARY[(strict - 1).coerceIn(0, 2)]
+        strictSummary.text = STRICT_SUMMARY[(strict - 1).coerceIn(0, 2)]
         featureBox.removeAllViews()
         STRICT_FEATURES.forEachIndexed { i, f ->
             val on = i < strict + 1
             val row = Ui.hbox(ctx).apply { setPadding(0, 0, 0, ctx.px(6)) }
             row.addView(Ui.text(ctx, if (on) "✓" else "–", TextType.BodyBold, if (on) R.color.accent_mint else R.color.text_muted), Ui.lp(ctx.px(22)))
-            row.addView(Ui.text(ctx, if (i == 2 && driftOnly) "Blocks short videos & social feeds" else f, TextType.Small, if (on) R.color.text_primary else R.color.text_muted), Ui.lp(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+            row.addView(Ui.text(ctx, f, TextType.Small, if (on) R.color.text_primary else R.color.text_muted), Ui.lp(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
             featureBox.addView(row)
         }
         allowedHolder.visibility = if (strict != 1) View.VISIBLE else View.GONE
@@ -464,7 +464,7 @@ class BlockComposer private constructor(
         LucentCore.nSaveTask(o.toString())
         dlg.dismiss()
         host.changed()
-        if (s.isLocked && s.taskId == task?.id) host.toast("Saved. The running Lockdown block keeps its settings until it ends.")
+        if (s.isLocked && s.isFor(task?.id)) host.toast("Saved. The running Lockdown block keeps its settings until it ends.")
     }
 
     private fun show() {

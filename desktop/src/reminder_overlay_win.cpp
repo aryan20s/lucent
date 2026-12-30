@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <utility>
 
 namespace lucent::win {
 
@@ -93,17 +94,24 @@ void ReminderOverlayWindow::start_watchdog() {
     watchdog_run_.store(true);
     last_heartbeat_ms_.store(GetTickCount64());
     watchdog_thread_ = std::thread([this]() {
+        uint64_t looked = GetTickCount64();
         while (watchdog_run_.load()) {
             std::this_thread::sleep_for(std::chrono::seconds(2));
             if (!watchdog_run_.load()) break;
+            const uint64_t before = std::exchange(looked, GetTickCount64());
+            if (looked - before > 5000ULL) { // the computer slept, and the card's own timer with it
+                last_heartbeat_ms_.store(looked);
+                continue;
+            }
             if (visible_ && hwnd_) {
-                const uint64_t now = GetTickCount64();
+                const uint64_t now = looked;
                 const uint64_t hb = last_heartbeat_ms_.load();
                 if (now > hb && (now - hb) > 10000ULL) {
-                    // Dead-man safety switch: release topmost if UI thread stalled >10s
-                    SetWindowPos(hwnd_, HWND_NOTOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
-                    ShowWindowAsync(hwnd_, SW_HIDE);
-                    visible_ = false;
+                    // Dead-man safety switch: out of the way while the UI thread is stalled for >10s
+                    if (!stalled_.exchange(true)) {
+                        SetWindowPos(hwnd_, HWND_NOTOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS);
+                        ShowWindowAsync(hwnd_, SW_HIDE);
+                    }
                 }
             }
         }
@@ -117,16 +125,24 @@ void ReminderOverlayWindow::stop_watchdog() {
     }
 }
 
-void ReminderOverlayWindow::show_reminder(const ReminderEvent& ev, bool fullscreen_breakthrough, bool immediate_anim) {
+void ReminderOverlayWindow::show_reminder(const ReminderEvent& ev, bool fullscreen_breakthrough, bool immediate_anim,
+                                          const std::wstring& when, const std::wstring& running) {
     if (!hwnd_) return;
     current_ = ev;
     card_ = PromptCard{};
     card_.badge = strictness_badge_text(ev.strictness);
-    card_.meta = PlatformWin::to_wide(ev.trigger_reason);
+    card_.meta = when.empty() ? PlatformWin::to_wide(ev.trigger_reason) : when;
     card_.title = PlatformWin::to_wide(ev.title);
     if (!ev.tiny_action.empty()) card_.line = L"First 5 min: " + PlatformWin::to_wide(ev.tiny_action);
     if (!ev.launch_target.empty()) card_.line2 = L"Opens " + PlatformWin::to_wide(ev.launch_target);
-    card_.buttons = {ev.launch_target.empty() ? L"Start Block" : L"Start & Open", L"Start 5 min", L"Delay 15 min"};
+    if (running.empty()) {
+        card_.buttons = {ev.launch_target.empty() ? L"Start Block" : L"Start & Open", L"Start 5 min", L"Delay 15 min"};
+        actions_ = {ReminderAction::StartAndLaunch, ReminderAction::Just5Min, ReminderAction::Reschedule15m};
+    } else {
+        card_.line2 = running;
+        card_.buttons = {L"After This Block", L"Start Now", L"Delay 15 min"};
+        actions_ = {ReminderAction::AfterThis, ReminderAction::StartNow, ReminderAction::Reschedule15m};
+    }
     card_.pad = ev.pad;
     card_.repeat_sec = 8;
     show_card(fullscreen_breakthrough, immediate_anim);
@@ -245,7 +261,7 @@ void ReminderOverlayWindow::press(int button) {
     if (!kind.empty()) {
         if (on_prompt_) on_prompt_(kind, button);
     } else if (on_action_) {
-        on_action_(ev, static_cast<ReminderAction>(button));
+        on_action_(ev, actions_[static_cast<size_t>(button)]);
     }
 }
 
@@ -271,6 +287,7 @@ LRESULT ReminderOverlayWindow::handle_message(UINT msg, WPARAM wp, LPARAM lp) {
             present_now(false);
         } else if (wp == kTimerTopmostId && visible_) {
             last_heartbeat_ms_.store(GetTickCount64());
+            if (stalled_.exchange(false)) ShowWindow(hwnd_, SW_SHOWNOACTIVATE);
             raise();
             // A full-screen game started over the unanswered card
             if (over_fullscreen_ && !pending_fs_breakthrough_ && PlatformWin::is_exclusive_fullscreen()) {

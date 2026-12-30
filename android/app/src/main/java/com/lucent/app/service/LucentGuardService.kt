@@ -475,8 +475,8 @@ class LucentGuardService : AccessibilityService() {
     private fun unlocked() {
         val now = System.currentTimeMillis() / 1000
         val due = mutableListOf<ReminderData>()
-        due += ReminderData.list(LucentCore.nFireAnchor(1, false))
-        if (screenOffAt > 0 && now - screenOffAt >= IDLE_HABIT_SEC) due += ReminderData.list(LucentCore.nFireAnchor(2, false))
+        due += ReminderData.list(LucentCore.nFireAnchor(1))
+        if (screenOffAt > 0 && now - screenOffAt >= IDLE_HABIT_SEC) due += ReminderData.list(LucentCore.nFireAnchor(2))
         screenOffAt = 0
         Reminders.dispatch(this, due)
     }

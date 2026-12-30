@@ -14,6 +14,7 @@ if(WIN32)
         desktop/src/audio_mute_win.cpp
         desktop/src/platform_win.cpp
         desktop/src/reopen_win.cpp
+        desktop/src/startup_win.cpp
         desktop/src/telemetry_win.cpp
         desktop/src/activity_watcher_win.cpp
         desktop/src/gemini_winhttp.cpp
@@ -61,6 +62,7 @@ if(WIN32)
         dxgi
         d2d1
         dwrite
+        windowscodecs
         winmm
         shcore
         shell32
@@ -70,6 +72,8 @@ if(WIN32)
         iphlpapi
         winhttp
         ole32
+        oleaut32
+        taskschd
     )
 
     if(MSVC)

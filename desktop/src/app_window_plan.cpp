@@ -15,15 +15,12 @@ constexpr int kPlanMinutes[4] = {15, 25, 45, 60};
 constexpr int kLaterMinutes = 30;
 constexpr int kMaxLater = 2;
 constexpr uint32_t kPresentSec = 60;       // input this recent: somebody is there
-constexpr uint32_t kAtComputerSec = 1200;  // a video needs no input, so time counts for longer
+constexpr int64_t kBreakLateSec = 30 * 60;   // a break over for longer was slept through
+constexpr int64_t kAskNextSec = 10 * 60;     // after a restart, how long a finished block still asks what is next
 constexpr size_t kTodoRows = 4;
 
 bool blank(const std::wstring& s) { return text::trim_ascii(PlatformWin::to_utf8(s)).empty(); }
 std::string typed(const std::wstring& s) { return text::trim_ascii(PlatformWin::to_utf8(s)); }
-
-std::string clock_of(int64_t epoch_s) {
-    return hhmm_of(static_cast<int>((epoch_s - local_epoch_at(local_day_of(epoch_s), 0)) / 60));
-}
 
 // The time, with its day when that is not today's date: "09:00", "Tue 09:00".
 std::string slot_text(int64_t epoch_s, int64_t now_s) {
@@ -232,8 +229,11 @@ void AppWindow::plan_done() {
     const int64_t now_s = now_epoch();
     settings_.plan_day = sched_.day_bucket(now_s);
     persist_settings();
-    // The plan showed these already
-    std::erase_if(missed_, [](const ReminderEvent& e) { return !e.is_habit; });
+    // The plan showed these already: today's blocks, and unfinished ones of earlier days
+    std::erase_if(missed_, [&](const ReminderEvent& e) {
+        const auto t = e.is_habit ? std::nullopt : db_.get_task(e.source_id);
+        return !e.is_habit && (!t || !task_is_repeating(*t) || sched_.day_bucket(e.fire_epoch_s) == settings_.plan_day);
+    });
     planner_.mark_due(planner_.due_now(now_s), now_s);
     close_plan();
     show_next_queued_reminder();
@@ -277,7 +277,8 @@ void AppWindow::take_day_off() {
     if (days_off_.left <= 0 && !days_off_.today) return;
     const int64_t now_s = now_epoch();
     if (!days_off_.today) settings_.day_off_at = now_s;
-    sched_.stop_active(now_s, /*log_partial=*/true);
+    after_this_.clear();
+    sched_.stop_all(now_s, /*log_partial=*/true);
     db_.set_day_off(sched_.day_bucket(now_s), true);
     settings_.off_duty = true;
     settings_.off_duty_day = sched_.day_bucket(now_s);
@@ -286,7 +287,7 @@ void AppWindow::take_day_off() {
 }
 
 bool AppWindow::parking_costs_a_day() const noexcept {
-    const ActiveSession& s = sched_.session();
+    const ActiveSession& s = sched_.guarded(); // a habit never counts
     const int64_t running = s.active && s.bucket == LifeBucket::Work && s.source_kind != "habit" ? s.elapsed_seconds : 0;
     return days_off_.work_sec_today + running < kParkWorkSec && !days_off_.today && !settings_.off_duty;
 }
@@ -701,7 +702,10 @@ void AppWindow::start_next(const NextUp& n, bool tiny) {
 void AppWindow::finish_block(bool done) {
     const int64_t now_s = now_epoch();
     if (!sched_.session().active) return;
-    ask_next_ = ask_next_ || sched_.session().source_kind != "habit";
+    if (sched_.session().source_kind != "habit") {
+        ask_next_ = true;
+        ask_next_at_ = now_s;
+    }
     std::vector<ReminderEvent> after;
     if (done) {
         after = sched_.complete_block(now_s);
@@ -723,9 +727,8 @@ void AppWindow::cancel_block() {
 }
 
 void AppWindow::pause_for(int minutes) {
-    const int64_t now_s = now_epoch();
-    if (!sched_.pause_for(minutes, now_s)) {
-        if (const std::string why = pause_problem(sched_.session(), now_s); !why.empty()) show_toast(to_wide(why));
+    if (!sched_.pause_for(minutes)) {
+        if (const std::string why = pause_problem(sched_.session()); !why.empty()) show_toast(to_wide(why));
         return;
     }
     refresh_sightline();
@@ -733,7 +736,7 @@ void AppWindow::pause_for(int minutes) {
 }
 
 void AppWindow::open_pause() {
-    if (const std::string why = pause_problem(sched_.session(), now_epoch()); !why.empty()) {
+    if (const std::string why = pause_problem(sched_.session()); !why.empty()) {
         show_toast(to_wide(why));
         return;
     }
@@ -777,7 +780,11 @@ void AppWindow::prompt_block_end() {
     c.kind = "end";
     c.badge = L"Time’s Up";
     c.meta = to_wide(dur_text(std::max(1, s.total_seconds / 60)));
+    if (const int64_t now_s = now_epoch(); s.ended_epoch_s > 0 && now_s - s.ended_epoch_s >= 120) { // it waited for an answer, or the computer slept
+        c.meta += L" · ended " + to_wide(local_day_of(s.ended_epoch_s) == local_day_of(now_s) ? "at " + clock_of(s.ended_epoch_s) : missed_when(s.ended_epoch_s, now_s, /*inside=*/true));
+    }
     c.title = to_wide(s.title);
+    if (const ActiveSession* held = sched_.held()) c.line = L"“" + to_wide(held->title) + L"” goes on after this.";
     c.repeat_sec = 30;
     const auto extend = [this]() { sched_.extend_minutes(15); };
     const auto done = [this]() { finish_block(true); };
@@ -797,15 +804,15 @@ void AppWindow::prompt_paused() {
     if (!s.tiny_action.empty()) c.line = L"Next step: " + to_wide(s.tiny_action);
     if (session_guards(s)) c.line2 = L"Blocking is on again.";
     c.repeat_sec = 60;
-    show_prompt(std::move(c), {{L"Resume", [this]() { sched_.resume(now_epoch()); }},
+    show_prompt(std::move(c), {{L"Resume", [this]() { sched_.resume(); }},
                                {L"Stop for Now", [this]() { finish_block(false); }}});
 }
 
 void AppWindow::prompt_what_next() {
     const int64_t now_s = now_epoch();
     const auto next = planner_.next(now_s);
-    const auto idea = sched_.pick_free_time_suggestion(/*prefer_fun=*/true, 60, suggestion_idx_);
-    const bool fun = idea && idea->bucket != LifeBucket::Work;
+    const auto idea = sched_.pick_free_time_suggestion(suggestion_idx_ = SchedulerEngine::random_pick());
+    const bool fun = idea.has_value();
     PromptCard c{};
     c.kind = "next";
     c.badge = L"Block Over";
@@ -856,17 +863,81 @@ void AppWindow::prompt_start_something(bool after_break) {
 }
 
 // What was due while Lucent was closed or the computer slept. Within the last hour: its own reminder. When
-// something is older than that, one card for all of it.
+// something is older than that, one card for all of it, which comes back until it is answered.
 void AppWindow::take_missed(MissedRemindersResult missed) {
+    std::erase_if(missed.stale, [this](const ReminderEvent& e) { // its own reminder is still up, or waits its turn
+        return (reminder_win_.is_visible() && same_source(reminder_win_.current(), e)) ||
+               std::any_of(pending_reminders_.begin(), pending_reminders_.end(), [&](const ReminderEvent& r) { return same_source(r, e); });
+    });
     if (missed.stale.empty()) {
         dispatch_reminders(missed.fire_now);
         return;
     }
     for (auto* list : {&missed.stale, &missed.fire_now}) {
-        for (auto& e : *list) missed_.push_back(std::move(e));
+        for (auto& e : *list) add_once(missed_, std::move(e));
     }
+    std::stable_sort(missed_.begin(), missed_.end(), [](const ReminderEvent& a, const ReminderEvent& b) { return a.fire_epoch_s < b.fire_epoch_s; });
 }
 
+void AppWindow::save_waiting() {
+    std::vector<ReminderEvent> list(missed_);
+    for (const auto& e : pending_reminders_) list.push_back(e);
+    if (reminder_win_.is_visible() && reminder_win_.card().kind.empty()) list.push_back(reminder_win_.current());
+    const auto keep = [this](const char* key, std::string text, std::string& saved) {
+        if (text != saved && db_.save_app_state(key, text)) saved = std::move(text);
+    };
+    keep("reminders", reminders_to_text(list), saved_waiting_);
+    keep("reminders_after_block", reminders_to_text(after_this_), saved_after_this_);
+
+    std::string p;
+    const auto num = [&](const char* k, int64_t v) { if (v > 0) p += (p.empty() ? "{\"" : ",\"") + std::string(k) + "\":" + std::to_string(v); };
+    const int64_t now_s = now_epoch();
+    num("break_until", break_until_s_);
+    num("utility_until", utility_unlock_until_epoch_ > now_s ? utility_unlock_until_epoch_ : 0);
+    num("plan_after", plan_after_s_ > now_s ? plan_after_s_ : 0);
+    num("plan_later", plan_later_);
+    int64_t day = 0;
+    if (plan_later_ > 0 && parse_day_key(plan_later_day_, day)) num("plan_later_day", day);
+    num("ask_next_at", ask_next_ ? ask_next_at_ : 0);
+    keep("prompts", p.empty() ? p : p + "}", saved_prompts_);
+}
+
+void AppWindow::load_waiting() {
+    const int64_t now_s = now_epoch();
+    saved_waiting_ = db_.load_app_state("reminders");
+    saved_after_this_ = db_.load_app_state("reminders_after_block");
+    saved_prompts_ = db_.load_app_state("prompts");
+    last_seen_s_ = std::strtoll(db_.load_app_state("last_seen").c_str(), nullptr, 10);
+    MissedRemindersResult back{};
+    for (auto& e : sched_.reminders_from_text(saved_waiting_)) (now_s - e.fire_epoch_s <= 3600 ? back.fire_now : back.stale).push_back(std::move(e));
+    dispatch_reminders(back.fire_now);
+    take_missed({{}, std::move(back.stale)});
+    after_this_ = sched_.reminders_from_text(saved_after_this_);
+
+    const auto num = [this](const char* k) { return static_cast<int64_t>(text::json_number(saved_prompts_, k, true).value_or(0.0)); };
+    break_until_s_ = num("break_until");
+    if (break_until_s_ > 0) time_check_.wait_until(break_until_s_);
+    utility_unlock_until_epoch_ = num("utility_until");
+    plan_after_s_ = num("plan_after");
+    if (plan_later_ = static_cast<int>(num("plan_later")); plan_later_ > 0) plan_later_day_ = day_key(num("plan_later_day"));
+    ask_next_at_ = num("ask_next_at");
+    ask_next_ = ask_next_at_ > 0 && now_s - ask_next_at_ < kAskNextSec;
+}
+
+void AppWindow::start_waiting() {
+    const ReminderEvent ev = after_this_.front();
+    after_this_.erase(after_this_.begin());
+    if (sched_.day_bucket(ev.fire_epoch_s) != sched_.day_bucket(now_epoch())) { // the last block was answered on another day
+        take_missed({{}, {ev}});
+        return;
+    }
+    if (!ev.is_habit) {
+        const auto t = db_.get_task(ev.source_id);
+        if (!t || task_completed_for_day(*t, sched_.day_bucket(now_epoch()))) return;
+    }
+    ask_next_ = false;
+    if (start_reminder(ev, /*tiny=*/false, /*over_strict=*/false)) play_pad_preview(ev.pad);
+}
 namespace {
 
 // "Also: B, C and 2 more"
@@ -886,21 +957,27 @@ void AppWindow::prompt_missed() {
         const auto t = e.is_habit ? std::nullopt : db_.get_task(e.source_id);
         return !e.is_habit && (!t || task_completed_for_day(*t, today));
     });
-    const std::vector<ReminderEvent> list = std::exchange(missed_, {});
+    const std::vector<ReminderEvent> list = missed_; // they stay there until a button is pressed
     if (list.empty()) return;
     std::vector<std::string> titles;
     for (const auto& e : list) titles.push_back(e.title);
     const ReminderEvent first = list.front();
     PromptCard c{};
     c.kind = "missed";
-    c.badge = L"Missed Today";
-    c.meta = to_wide(first.trigger_reason);
+    c.badge = L"Missed";
+    c.meta = to_wide(missed_when(first.fire_epoch_s, now_epoch()));
     c.title = to_wide(first.title);
     c.line2 = also_line(titles);
     if (const std::string step = first_step(first.tiny_action); !step.empty()) c.line = L"First 5 min: " + to_wide(step);
-    show_prompt(std::move(c), {{L"Start", [this, first]() { handle_reminder_action(first, ReminderAction::StartAndLaunch); }},
-                               {L"Plan Today…", [this]() { open_plan(false); }},
-                               {L"Not Now", []() {}}});
+    const auto answered = [this](const std::vector<ReminderEvent>& these) {
+        std::erase_if(missed_, [&](const ReminderEvent& e) {
+            return std::any_of(these.begin(), these.end(), [&](const ReminderEvent& r) { return r.id == e.id || same_source(r, e); });
+        });
+    };
+    // Starting one leaves the others for after it
+    show_prompt(std::move(c), {{L"Start", [this, answered, first]() { answered({first}); handle_reminder_action(first, ReminderAction::StartAndLaunch); }},
+                               {L"Plan Today…", [this, answered, list]() { answered(list); open_plan(false); }},
+                               {L"Not Now", [answered, list]() { answered(list); }}});
 }
 
 void AppWindow::start_due(const PlanItem& item, bool tiny) {
@@ -927,7 +1004,7 @@ void AppWindow::prompt_due(const std::vector<PlanItem>& due) {
 }
 
 // Once a second: shows the one prompt that is due, if nothing else is asking.
-void AppWindow::offer_prompts(int64_t now_s, uint32_t idle_s) {
+void AppWindow::offer_prompts(int64_t now_s, uint32_t idle_s, int passed_s, bool asleep) {
     check_plan_window();
     const ActiveSession& s = sched_.session();
     if (s.active) break_until_s_ = 0;
@@ -936,20 +1013,26 @@ void AppWindow::offer_prompts(int64_t now_s, uint32_t idle_s) {
         reminder_win_.hide_reminder();
         show_next_queued_reminder();
     }
-    const bool asking = reminder_win_.is_visible() || plan_open_;
-    if (!asking) {
-        const bool quiet = settings_.off_duty || !settings_.time_checks || s.active;
+    bool asking = reminder_win_.is_visible() || plan_open_;
+    {
+        // Away as for limits: some minutes without input, unless a video plays. A block card in front hides what is under it
+        const bool away = asleep || live_snap_.is_afk || (guard_overlay_.is_visible() && idle_s >= static_cast<uint32_t>(settings_.afk_threshold_sec));
+        const auto doing = TimeCheck::doing(settings_.off_duty || !settings_.time_checks, sched_.guarded(), away, asking);
         std::string place = live_snap_.domain;
         if (place.empty()) place = live_snap_.app_exe.substr(0, live_snap_.app_exe.rfind('.'));
-        // Watching without touching anything reads as away: it is still the place it was
-        if (live_snap_.is_afk || text::to_lower_ascii(place) == "lucent") place.clear();
-        time_check_due_ = time_check_.on_second(now_s, quiet, idle_s >= kAtComputerSec, place) || (time_check_due_ && !quiet);
+        if (text::to_lower_ascii(place) == "lucent") place.clear();
+        time_check_due_ = time_check_.on_time(now_s, passed_s, doing, place) || (time_check_due_ && doing != TimeCheck::Doing::Rest && !time_check_.long_away());
+        if (time_check_.long_away() && reminder_win_.is_visible() && reminder_win_.card().kind == "time") { // about time before the break
+            reminder_win_.hide_reminder();
+            asking = plan_open_;
+        }
     }
     if (asking || modal_ == ModalKind::PauseBlock || modal_ == ModalKind::EmergencyExit) return;
 
+    if (!s.active && !after_this_.empty()) return start_waiting();
     if (s.active && s.soft_ended) return prompt_block_end();
     if (s.active) {
-        if (!s.running && !session_on_pause(s)) prompt_paused(); // also one stopped by sleep
+        if (!s.running && !session_on_pause(s)) prompt_paused();
         return;
     }
     const bool here = idle_s < kPresentSec;
@@ -977,8 +1060,9 @@ void AppWindow::offer_prompts(int64_t now_s, uint32_t idle_s) {
     }
     if (break_until_s_ > 0) {
         if (now_s >= break_until_s_) {
+            const bool slept_through = now_s - break_until_s_ >= kBreakLateSec;
             break_until_s_ = 0;
-            prompt_start_something(/*after_break=*/true);
+            if (!slept_through) prompt_start_something(/*after_break=*/true);
         }
         return;
     }

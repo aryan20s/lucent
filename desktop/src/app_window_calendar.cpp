@@ -193,7 +193,6 @@ void AppWindow::cal_ensure_items(int64_t first, int n, int64_t now_s) {
                 it.done = (!repeating && t.completed) || t.last_completed_day == logical ||
                           done_keys.count(t.id + "|" + logical) > 0;
                 it.title_w = W(t.title);
-                if (it.done) it.title_w += L" ✓";
                 it.span_w = W(span_text(o.start_min, o.duration_min));
                 it.start_w = std::format(L"{:02d}:{:02d}", o.start_min / 60, o.start_min % 60);
                 cal_items_[static_cast<size_t>(i)].push_back(std::move(it));
@@ -573,6 +572,24 @@ float AppWindow::draw_cal_toolbar(D2D1_RECT_F view, float y, bool docked) {
 // Day and Week: the time grid
 // ----------------------------------------------------------------------------
 
+void AppWindow::draw_strike(std::wstring_view s, float l, float y, float r, IDWriteTextFormat* fmt, D2D1_COLOR_F col) {
+    const float size = fmt->GetFontSize(), px = 96.0f / dpi_;
+    const float thick = std::max(px, std::round(1.0f / px) * px) * 2.0f;
+    const float at = std::round((y + std::round(size * 0.7f) - size * 0.25f - thick * 0.5f) / px) * px; // through the middle of the small letters, on whole pixels
+    // A title cut short ends at its "…", before the room it has
+    float w = 0.0f;
+    if (const auto* e = r > l ? text_cache_.lookup_or_create(dwrite_.Get(), fmt, s, r - l, size * 2.0f, dpi_) : nullptr) {
+        for (const auto& run : e->runs) {
+            float end = run.x;
+            for (const float a : run.advances) end += a;
+            w = std::max(w, end);
+        }
+        if (e->use_fallback) w = e->width_inc_ws;
+    }
+    brush_->SetColor(col);
+    dc_->FillRectangle(D2D1::RectF(l, at, std::min(l + std::ceil(w), r), at + thick), brush_.Get());
+}
+
 void AppWindow::draw_cal_event(D2D1_RECT_F r, const CalItem& it, int64_t today, int64_t now_s, bool selected,
                                bool dragging, const std::wstring& drag_label) {
     const TaskBlock& t = tasks_[it.task];
@@ -580,7 +597,8 @@ void AppWindow::draw_cal_event(D2D1_RECT_F r, const CalItem& it, int64_t today, 
     const bool active = sess.active && sess.task_id == t.id && it.o.day == today;
     const bool past = !active && !dragging && (it.o.start_epoch_s + static_cast<int64_t>(it.o.duration_min) * 60) < now_s;
     const bool hover = !dragging && cal_drag_.mode == CalDragMode::None && pt_in_rect(mouse_x_, mouse_y_, r) && pt_in_rect(mouse_x_, mouse_y_, cal_body_clip_);
-    const float p = event_strength(past, active) + (hover ? 0.10f : 0.0f);
+    const bool done = it.done && !active; // finished early fades like one gone by
+    const float p = event_strength(past || done, active) + (hover ? 0.10f : 0.0f);
     const D2D1_COLOR_F c = bucket_color(t.bucket);
     fill_rrect(r, kCtlRadius, dragging ? mix_over_base(c, p) : D2D1_COLOR_F{c.r, c.g, c.b, p}); // a dragged one covers what it passes
     if (selected || dragging) {
@@ -589,24 +607,28 @@ void AppWindow::draw_cal_event(D2D1_RECT_F r, const CalItem& it, int64_t today, 
     }
 
     const float h = r.bottom - r.top, l = r.left + 8.0f, tr = r.right - 6.0f;
-    const D2D1_COLOR_F name_col = past ? kTextSecondary : kTextPrimary;
+    const D2D1_COLOR_F name_col = done ? kTextMuted : past ? kTextSecondary : kTextPrimary, span_col = done ? kTextMuted : kTextSecondary;
+    const auto draw_name = [&](float y) {
+        draw_cap(it.title_w, l, y, tr, fmt_label_.Get(), name_col);
+        if (done) draw_strike(it.title_w, l, y, tr, fmt_label_.Get(), name_col);
+    };
     const std::wstring& span = drag_label.empty() ? it.span_w : drag_label;
     if (cal_view_ == 0) {
         // A day has the width for all of it on one line
         const float y = r.top + std::min(13.0f, (h - kCap13) * 0.5f), name_w = std::ceil(measure_text_w(it.title_w, fmt_label_.Get()));
-        draw_cap(it.title_w, l, y, tr, fmt_label_.Get(), name_col);
+        draw_name(y);
         const float sx = l + name_w + 10.0f;
-        draw_cap(span, sx, y, tr, fmt_small_.Get(), kTextSecondary);
+        draw_cap(span, sx, y, tr, fmt_small_.Get(), span_col);
         if (active) draw_cap(L"Active", sx + std::ceil(measure_text_w(span, fmt_small_.Get())) + 10.0f, y, tr, fmt_small_.Get(), kAccent);
         return;
     }
     if (h < 34.0f) {
-        draw_mid(it.title_w, l, (r.top + r.bottom) * 0.5f, tr, fmt_label_.Get(), name_col);
+        draw_name((r.top + r.bottom - kCap13) * 0.5f);
         return;
     }
-    draw_cap(it.title_w, l, r.top + 7.0f, tr, fmt_label_.Get(), name_col);
+    draw_name(r.top + 7.0f);
     const bool fits = measure_text_w(span, fmt_small_.Get()) <= tr - l;
-    draw_cap(fits || !drag_label.empty() ? span : it.start_w, l, r.top + 23.0f, tr, fmt_small_.Get(), kTextSecondary);
+    draw_cap(fits || !drag_label.empty() ? span : it.start_w, l, r.top + 23.0f, tr, fmt_small_.Get(), span_col);
 }
 
 void AppWindow::draw_cal_grid(D2D1_RECT_F card, int64_t first, int n, int64_t today, int64_t now_s) {
@@ -969,7 +991,9 @@ void AppWindow::draw_cal_month_direct(D2D1_RECT_F card, int64_t first, int64_t t
             const bool past = (it.o.start_epoch_s + static_cast<int64_t>(it.o.duration_min) * 60) < now_s;
             brush_->SetColor(bucket_color(tasks_[it.task].bucket));
             dc_->FillEllipse(D2D1::Ellipse(D2D1::Point2F(l + 3.5f, mid), 3.5f, 3.5f), brush_.Get());
-            draw_mid(it.title_w, l + 12.0f, mid, one_line ? r - 22.0f : r, fmt_small_.Get(), past || !in_month ? kTextSecondary : kTextPrimary);
+            const float tr = one_line ? r - 22.0f : r;
+            draw_mid(it.title_w, l + 12.0f, mid, tr, fmt_small_.Get(), it.done ? kTextMuted : past || !in_month ? kTextSecondary : kTextPrimary);
+            if (it.done) draw_strike(it.title_w, l + 12.0f, mid - kCap13 * 0.5f, tr, fmt_small_.Get(), kTextMuted);
             if (one_line) draw_mid(L"+" + std::to_wstring(total - 1), r - 22.0f, mid, r, fmt_small_right_.Get(), kTextSecondary);
             mid += kLineH;
         }
@@ -1144,7 +1168,7 @@ float AppWindow::draw_cal_details_card(D2D1_RECT_F r, const CalItem& it, int64_t
     rows.push_back({L"Life bucket", W(bucket_label(t.bucket))});
     rows.push_back({L"Strictness", strict_word(t.strictness)});
     if (!t.description.empty()) rows.push_back({L"Description", W(t.description)});
-    if (!t.tiny_action.empty()) rows.push_back({L"First step", W(t.tiny_action)});
+    if (!t.tiny_action.empty()) rows.push_back({t.steps.empty() ? L"First step" : L"Steps", W(t.steps.empty() ? t.tiny_action : t.tiny_action + "\n" + t.steps)});
     if (!t.launch_target.empty()) rows.push_back({L"Opens", W(t.launch_target)});
     if (rule_match::has_rules(t.allowed) && t.strictness != Strictness::L1_Gentle) rows.push_back({L"Allowed apps", W(rule_match::rules_summary(t.allowed))});
     rows.push_back({L"Sound", W(std::string(timbre_label(t.pad.timbre)) + " pad" + (pad_tuned(t.pad) ? ", tuned" : ""))});

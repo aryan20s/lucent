@@ -213,7 +213,7 @@ std::string off_duty_names(const std::vector<CategoryRule>& rules) {
 }
 
 int64_t looser_from(int64_t now_s, int reset_hour) noexcept {
-    const int64_t day = local_day_of(now_s - static_cast<int64_t>(reset_hour) * 3600);
+    const int64_t day = logical_day_of(now_s, reset_hour);
     const int64_t next = local_epoch_at(day + 1, reset_hour * 60);
     return next - now_s >= kLooserNoticeSec ? next : local_epoch_at(day + 2, reset_hour * 60);
 }

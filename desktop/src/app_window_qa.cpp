@@ -146,7 +146,7 @@ bool AppWindow::run_gpu_benchmark(const std::wstring& out_file) {
     return true;
 }
 
-bool AppWindow::save_window_bmp(const std::wstring& path) {
+bool AppWindow::save_window_png(const std::wstring& path) {
     qa_capture_path_ = path;
     qa_capture_ok_ = false;
     render(true);
@@ -154,7 +154,7 @@ bool AppWindow::save_window_bmp(const std::wstring& path) {
     return qa_capture_ok_;
 }
 
-bool AppWindow::readback_target_bmp(const std::wstring& path) {
+bool AppWindow::readback_target_png(const std::wstring& path) {
     if (!dc_ || !target_bmp_) return false;
     const D2D1_SIZE_U sz = target_bmp_->GetPixelSize();
     const D2D1_BITMAP_PROPERTIES1 props = D2D1::BitmapProperties1(
@@ -166,7 +166,7 @@ bool AppWindow::readback_target_bmp(const std::wstring& path) {
     if (FAILED(cpu->CopyFromBitmap(&origin, target_bmp_.Get(), nullptr))) return false;
     D2D1_MAPPED_RECT mapped{};
     if (FAILED(cpu->Map(D2D1_MAP_OPTIONS_READ, &mapped))) return false;
-    const bool ok = write_bmp24(path, mapped.bits, static_cast<int>(sz.width), static_cast<int>(sz.height),
+    const bool ok = write_png24(path, mapped.bits, static_cast<int>(sz.width), static_cast<int>(sz.height),
                                 static_cast<int>(mapped.pitch));
     cpu->Unmap();
     return ok;
@@ -195,7 +195,7 @@ bool AppWindow::run_visual_qa(const std::wstring& out_dir) {
             render(true);
             Sleep(15);
         }
-        save_window_bmp(out_dir + L"\\" + name + L".bmp");
+        save_window_png(out_dir + L"\\" + name + L".png");
     };
 
     auto resize_win = [&](int w, int h) {
@@ -516,9 +516,37 @@ bool AppWindow::run_visual_qa(const std::wstring& out_dir) {
             << "\nup_goes_to_step=" << up_one << "\nup_goes_a_line=" << up_line << "\nlong_texts_saved=" << saved << "\n";
         toast_until_ms_ = 0; toast_msg_.clear();
         focused_field_ = TextFieldId::None;
+        {
+            // A daily block moved for today only: Today lists it at today's time and in its place, and its dialog says so
+            const int64_t today = logical_today(now_epoch());
+            TaskBlock m{};
+            m.id = "qa_moved"; m.title = "Study Japanese Grammar"; m.start_time = "10:30"; m.end_time = "11:00"; m.duration_minutes = 30;
+            m.tiny_action = "Open the grammar guide"; m.repeat = RepeatRule::daily(); m.start_date = day_key(today - 7); m.pad = settings_.default_pad;
+            m.exceptions.push_back(TaskException{day_key(today), false, day_key(today), "19:30", 30});
+            db_.upsert_task(m);
+            reload_cache();
+            refresh_today();
+            const auto row = std::find_if(today_rows_.begin(), today_rows_.end(), [&](const TodayRow& x) { return tasks_[x.task].id == m.id; });
+            const bool time_ok = row != today_rows_.end() && clock_of(row->start_epoch_s) == "19:30";
+            const bool sorted = std::is_sorted(today_rows_.begin(), today_rows_.end(), [](const TodayRow& a, const TodayRow& b) { return a.start_epoch_s < b.start_epoch_s; });
+            const bool digest_ok = build_real_coach_digest().find("- Today 19:30 [ ] Study Japanese Grammar") != std::string::npos;
+            std::ofstream{std::filesystem::path(out_dir + L"\\qa_moved_check.txt")}
+                << std::boolalpha << "today_shows_todays_time=" << time_ok << "\ntoday_by_time=" << sorted << "\ndigest_shows_todays_time=" << digest_ok << "\n";
+            render(true);
+            scroll_y_ = scroll_target_ = std::min(260.0f, std::max(0.0f, content_height_ - viewport_height_));
+            settle_and_snap(L"11j_today_moved_block", /*reset_scroll=*/false);
+            open_edit_task(m);
+            render(true);
+            modal_scroll_y_ = modal_scroll_target_ = std::clamp(modal_content_h_ - modal_viewport_h_, 0.0f, 260.0f);
+            settle_and_snap(L"11k_edit_moved_block");
+            close_modal();
+            db_.delete_task(m.id);
+        }
         sched_.start_task("qa_t1", false, now_epoch());
         reload_cache();
     }
+    for (const int d : {0, 1}) db_.mark_task_completed_for_day("qa_t3", day_key(monday_of(local_day_of(now_epoch())) + d)); // struck through, also when cut short
+    reload_cache();
     page_ = NavPage::Schedule; settle_and_snap(L"12_schedule_populated");
     {
         // Calendar states: the side panel, a selected block, Day and Month views, quick add, the
@@ -811,9 +839,12 @@ bool AppWindow::run_visual_qa(const std::wstring& out_dir) {
     // Remaining dialogs, so every dialog's spacing is inspected
     page_ = NavPage::Today;
     open_modal(ModalKind::NewBlock);
-    comp_bucket_ = 1; // Focused does not guard a Hobby block, and says so
+    comp_bucket_ = 1; // Focused guards a Hobby block as it does Work
     strict_help_pinned_ = true;
+    render(true); // measure the form, then scroll to Focus
+    modal_scroll_y_ = modal_scroll_target_ = std::clamp(modal_content_h_ - modal_viewport_h_, 0.0f, 460.0f);
     settle_and_snap(L"19a0_modal_newblock_hobby_focused");
+    modal_scroll_y_ = modal_scroll_target_ = 0.0f;
     open_modal(ModalKind::NewHabit);
     settle_and_snap(L"19a_modal_newhabit");
     comp_habit_trigger_ = TriggerType::Clock; // a habit saved with a clock time
@@ -1028,7 +1059,7 @@ bool AppWindow::run_visual_qa(const std::wstring& out_dir) {
             Sleep(80);
             const float sc = reminder_win_.dpi_scale();
             const D2D1_RECT_F p = reminder_win_.panel_rect_dip();
-            reminder_win_.save_last_frame_bmp(out_dir + L"\\" + name + L".bmp",
+            reminder_win_.save_last_frame_png(out_dir + L"\\" + name + L".png",
                 RECT{static_cast<LONG>(p.left * sc) - 10, static_cast<LONG>(p.top * sc) - 10, static_cast<LONG>(p.right * sc) + 10, static_cast<LONG>(p.bottom * sc) + 10});
             reminder_win_.hide_reminder(/*immediate=*/true);
         };
@@ -1036,19 +1067,87 @@ bool AppWindow::run_visual_qa(const std::wstring& out_dir) {
         prompt_due(planner_.waiting(now_epoch())); snap_card(L"22f_prompt_due");
         {
             ReminderEvent e{};
-            e.title = "Anki"; e.tiny_action = "One card"; e.is_habit = true; e.trigger_reason = "Missed at 09:00";
+            e.title = "Anki"; e.tiny_action = "One card"; e.is_habit = true; e.fire_epoch_s = local_epoch_at(local_day_of(now_epoch()) - 1, 21 * 60);
             missed_ = {e, e, e, e, e};
             missed_[1].title = "Lab report"; missed_[2].title = "Laundry";
             prompt_missed(); snap_card(L"22g_prompt_missed");
+            const bool waits = missed_.size() == 5;
+            prompt_missed();
+            reminder_win_.press(2);
+            std::ofstream{std::filesystem::path(out_dir + L"\\qa_missed_check.txt")} << "missed_stay_until_answered=" << (waits && missed_.empty() ? "true" : "false") << "\n";
         }
-        for (int i = 0; i < 50 * 60; ++i) time_check_.on_second(i, false, false, "youtube.com");
+        for (int i = 0; i < 50 * 60; ++i) time_check_.on_time(i, 1, TimeCheck::Doing::Using, "youtube.com");
         prompt_start_something(false); snap_card(L"22b_prompt_time_check");
+        {   // Two hours of sleep: the card about the time before goes, the count starts over, and a break is not told hours late
+            const ActiveSession at_rest = std::exchange(sched_.session(), ActiveSession{});
+            const std::string planned = std::exchange(settings_.plan_day, sched_.day_bucket(now_epoch()));
+            const auto kept = std::exchange(missed_, {});
+            due_checked_min_ = now_epoch() / 60;
+            for (int i = 0; i < 50 * 60; ++i) time_check_.on_time(i, 1, TimeCheck::Doing::Using, "youtube.com");
+            prompt_start_something(false);
+            offer_prompts(now_epoch(), 0, 7200, /*asleep=*/true);
+            const bool dropped = !reminder_win_.is_visible() && time_check_.used_sec() == 0 && !time_check_due_;
+            break_until_s_ = now_epoch() - 3600;
+            offer_prompts(now_epoch(), 0);
+            const bool forgotten = !reminder_win_.is_visible() && break_until_s_ == 0;
+            break_until_s_ = now_epoch() - 60;
+            offer_prompts(now_epoch(), 0);
+            const bool told = reminder_win_.is_visible() && reminder_win_.card().kind == "break";
+            reminder_win_.hide_reminder(/*immediate=*/true);
+            std::ofstream{std::filesystem::path(out_dir + L"\\qa_sleep_check.txt")} << "time_check_starts_over=" << (dropped ? "true" : "false")
+                << "\nold_break_forgotten=" << (forgotten ? "true" : "false") << "\nrecent_break_told=" << (told ? "true" : "false") << "\n";
+            sched_.session() = at_rest;
+            settings_.plan_day = planned;
+            missed_ = kept;
+        }
         prompt_start_something(true); snap_card(L"22c_prompt_break_over");
         sched_.session() = running;
         prompt_block_end(); snap_card(L"22d_prompt_time_up");
         sched_.session().tiny_mode = true;
         prompt_block_end(); snap_card(L"22h_prompt_five_minutes_up");
         sched_.session().tiny_mode = running.tiny_mode;
+        {   // A block and a habit come due while a strict block runs; Start Now, waiting for its end, and a block over since yesterday
+            const auto check = [&](const char* name, bool ok) { std::ofstream{std::filesystem::path(out_dir + L"\\qa_busy_check.txt"), std::ios::app} << name << "=" << (ok ? "true" : "false") << "\n"; };
+            const int64_t now_s = now_epoch();
+            const ActiveSession before = sched_.session();
+            sched_.session().strictness = Strictness::L3_Lockdown;
+            sched_.session().remaining_seconds = 1440;
+            sched_.session().running = true;
+            ReminderEvent h{};
+            h.id = "qa_rh"; h.source_id = "qa_habit"; h.is_habit = true; h.title = "Drink water"; h.tiny_action = "One glass"; h.duration_minutes = 5; h.trigger_reason = "11:30"; h.fire_epoch_s = now_s;
+            dispatch_reminders({h});
+            check("habit_card_offers_to_wait", reminder_win_.is_visible() && reminder_win_.card().buttons.front() == L"After This Block");
+            snap_card(L"22i_reminder_busy_habit");
+            handle_reminder_action(h, ReminderAction::StartNow);
+            check("habit_holds_the_block", sched_.held() && sched_.session().title == "Drink water" && session_is_locked(sched_.guarded()));
+            page_ = NavPage::Today;
+            settle_and_snap(L"20h_today_block_on_hold");
+            finish_block(true);
+            check("block_goes_on", !sched_.held() && sched_.session().title == before.title && sched_.session().running && sched_.session().remaining_seconds == 1440);
+            handle_reminder_action(h, ReminderAction::AfterThis);
+            check("waits_for_the_end", after_this_.size() == 1 && sched_.session().title == before.title);
+            sched_.session().remaining_seconds = 1;
+            sched_.tick(1, now_s);
+            sched_.session().ended_epoch_s = now_s - 86400;
+            prompt_block_end(); snap_card(L"22j_prompt_time_up_yesterday");
+            const std::string task = sched_.session().task_id;
+            finish_block(false);
+            offer_prompts(now_s, 0);
+            check("starts_after_the_end", after_this_.empty() && sched_.session().title == "Drink water" && !sched_.held());
+            sched_.stop_all(now_s, false);
+            reminder_win_.hide_reminder(/*immediate=*/true);
+            ask_next_ = false;
+            if (!task.empty()) db_.set_active_task(task);
+            sched_.session() = before;
+            ReminderEvent t = h;
+            t.id = "qa_rt"; t.source_id.clear(); t.is_habit = false; t.title = "Team meeting"; t.tiny_action = "Join the call"; t.strictness = Strictness::L2_Focused; t.trigger_reason = "11:00"; t.fire_epoch_s = now_s - 720;
+            sched_.session().strictness = Strictness::L2_Focused;
+            sched_.session().remaining_seconds = 1440;
+            sched_.session().running = true;
+            dispatch_reminders({t}); snap_card(L"22k_reminder_busy_block");
+            sched_.session() = before;
+            reload_cache();
+        }
         // The time of a pause is over: the card, and that it stays in front
         sched_.session().running = false;
         prompt_paused();
@@ -1090,14 +1189,13 @@ bool AppWindow::run_visual_qa(const std::wstring& out_dir) {
             const bool open = session_on_pause(sched_.session()) && !session_guards(sched_.session());
             offer_prompts(now_epoch(), 0);
             const bool quiet = !reminder_win_.is_visible();
-            sched_.session().paused_at -= 900;
-            sched_.session().pause_until = 0; // as the clock leaves it
+            sched_.tick(900, now_epoch());
             offer_prompts(now_epoch(), 0);
             const bool asks = reminder_win_.is_visible() && reminder_win_.card().kind == "paused" && session_guards(sched_.session());
             reminder_win_.press(0);
             const bool goes_on = sched_.session().running && !reminder_win_.is_visible();
             pause_for(5);
-            const bool waits = sched_.session().running && pause_state(sched_.session(), now_epoch()).wait_sec > 890;
+            const bool waits = sched_.session().running && pause_state(sched_.session()).wait_sec > 890;
             std::ofstream rep{std::filesystem::path(out_dir + L"\\qa_pause_check.txt")};
             rep << "pause_opens_and_is_quiet=" << (open && quiet ? "true" : "false") << "\n"
                 << "pause_over_asks_and_blocks=" << (asks ? "true" : "false") << "\n"
@@ -1149,7 +1247,7 @@ bool AppWindow::run_visual_qa(const std::wstring& out_dir) {
         const auto snap_overlay = [&](const wchar_t* name) {
             DwmFlush();
             Sleep(80);
-            guard_overlay_.save_last_frame_bmp(out_dir + L"\\" + name + L".bmp",
+            guard_overlay_.save_last_frame_png(out_dir + L"\\" + name + L".png",
                 RECT{0, 0, guard_overlay_.last_frame_width(), guard_overlay_.last_frame_height()});
             guard_overlay_.dismiss(/*immediate=*/true);
         };
@@ -1593,7 +1691,7 @@ bool AppWindow::run_visual_qa(const std::wstring& out_dir) {
             static_cast<LONG>(std::floor(pr_dip.top * psc)) - 8,
             static_cast<LONG>(std::ceil(pr_dip.right * psc)) + 8,
             static_cast<LONG>(std::ceil(pr_dip.bottom * psc)) + 8};
-        sightline_.save_last_frame_bmp(out_dir + L"\\08_sightline_pill.bmp", crop);
+        sightline_.save_last_frame_png(out_dir + L"\\08_sightline_pill.png", crop);
     }
     sightline_.set_visible(false, /*immediate=*/true);
 
@@ -1633,7 +1731,7 @@ bool AppWindow::run_visual_qa(const std::wstring& out_dir) {
                 static_cast<LONG>(std::floor(pr_dip.top * rscale)) - 10,
                 static_cast<LONG>(std::ceil(pr_dip.right * rscale)) + 10,
                 static_cast<LONG>(std::ceil(pr_dip.bottom * rscale)) + 10};
-            reminder_win_.save_last_frame_bmp(out_dir + L"\\11_reminder_overlay.bmp", crop);
+            reminder_win_.save_last_frame_png(out_dir + L"\\11_reminder_overlay.png", crop);
             // Actually simulate physical-pixel click on Button [1] ("Start 5 min")!
             if (rects.size() >= 3) {
                 const int px = static_cast<int>(std::round(((rects[1].left + rects[1].right) * 0.5f) * rscale));
@@ -1643,8 +1741,10 @@ bool AppWindow::run_visual_qa(const std::wstring& out_dir) {
                 SendMessageW(rh, WM_LBUTTONDOWN, MK_LBUTTON, lpt);
                 SendMessageW(rh, WM_LBUTTONUP, 0, lpt);
                 // The running Focused block is not replaced: it has to be ended first
-                click_just5m_ok = !reminder_win_.is_visible() &&
-                    (session_is_strict(sched_.session()) ? modal_ == ModalKind::EmergencyExit : sched_.session().active && sched_.session().tiny_mode);
+                // Over a strict block it asks again, with what can be done about that block
+                click_just5m_ok = session_is_strict(sched_.guarded())
+                    ? reminder_win_.is_visible() && reminder_win_.card().buttons.front() == L"After This Block"
+                    : !reminder_win_.is_visible() && sched_.session().active && sched_.session().tiny_mode;
             }
         }
         reminder_win_.hide_reminder();

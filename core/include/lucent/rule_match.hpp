@@ -115,6 +115,11 @@ RuleMatch match_allowed(const MatchRules& r, const GuardTarget& t);
 // pattern ("^com\\.discord$"). An app already listed is not added twice.
 void add_app(MatchRules& r, const std::string& app);
 
+// Adds what was allowed for good to a block's whitelist: an app by its name, of a website only this page, by its
+// address or else its title. False, with nothing added, when the list would still not allow it: something it
+// excludes matches, or nothing names it.
+bool allow_target(MatchRules& r, const GuardTarget& t);
+
 // Whether add_app() has nothing to add.
 bool lists_app(const MatchRules& r, const std::string& app);
 

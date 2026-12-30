@@ -571,7 +571,7 @@ void AppWindow::render(bool uncapped_present) {
     if (cal_month_pending_bake_) {
         bake_cal_month_cache();
     }
-    if (!qa_capture_path_.empty()) qa_capture_ok_ = readback_target_bmp(qa_capture_path_);
+    if (!qa_capture_path_.empty()) qa_capture_ok_ = readback_target_png(qa_capture_path_);
 
     const UINT sync = uncapped_present ? 0 : 1;
     const UINT pflags = (uncapped_present && allow_tearing_) ? DXGI_PRESENT_ALLOW_TEARING : 0;

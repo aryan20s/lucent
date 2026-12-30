@@ -301,21 +301,23 @@ bool Planner::set_step(const PlanItem& item, const std::string& step) {
     return false;
 }
 
-bool TimeCheck::on_second(int64_t now_s, bool in_block, bool away, const std::string& place) {
-    if (in_block) {
+bool TimeCheck::on_time(int64_t now_s, int secs, Doing doing, const std::string& place) {
+    if (doing == Doing::Rest) {
         reset();
         return false;
     }
-    if (away) {
-        if (++away_sec_ >= kLongAwaySec) { // a long time away is a break of its own
+    if (doing == Doing::Away) {
+        away_sec_ = std::min(away_sec_ + std::max(0, secs), kLongAwaySec);
+        if (long_away()) { // a break of its own
             used_sec_ = 0;
             places_.clear();
         }
         return false;
     }
     away_sec_ = 0;
-    ++used_sec_;
-    if (!place.empty()) ++places_[place];
+    if (doing == Doing::Held) return false;
+    used_sec_ += std::max(0, secs);
+    if (!place.empty()) places_[place] += std::max(0, secs);
     const bool moved = !place.empty() && !last_place_.empty() && place != last_place_;
     if (!place.empty()) last_place_ = place;
     if (now_s < quiet_until_s_ || used_sec_ < kDueSec) return false;

@@ -33,7 +33,7 @@ class LucentAlarmReceiver : BroadcastReceiver() {
             ExactAlarmScheduler.ACTION_HABIT_SNOOZE -> {
                 ReminderData.parse(intent.getStringExtra(ReminderActivity.EXTRA_JSON))?.let {
                     ExactAlarmScheduler.habitSnoozeShown(context, it)
-                    Reminders.dispatch(context, listOf(it))
+                    if (LucentCore.nHabitBack(it.sourceId, System.currentTimeMillis() / 1000L, it.durationMinutes, it.anchor)) Reminders.dispatch(context, listOf(it))
                 }
             }
         }

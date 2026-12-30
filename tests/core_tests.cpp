@@ -276,16 +276,14 @@ int main() {
     auto anchor_evs = sched.fire_anchor_event(TriggerType::PcUnlock, now_s + 400);
     CHECK(anchor_evs.size() == 1);
     CHECK(anchor_evs[0].strictness == Strictness::L1_Gentle);
-    // Cooldown prevents duplicate firing right away
-    CHECK(sched.fire_anchor_event(TriggerType::PcUnlock, now_s + 410).empty());
-    // Ignore cooldown in testing mode works
-    CHECK(sched.fire_anchor_event(TriggerType::PcUnlock, now_s + 410, true).size() == 1);
+    // Every unlock, however soon after the last one
+    CHECK(sched.fire_anchor_event(TriggerType::PcUnlock, now_s + 410).size() == 1);
 
     // Sightline cue & Off-Duty Free-Time Suggestion
     const std::string cue = sched.build_sightline_cue(now_s + 410, false);
     CHECK(cue.find("Sketch Practice") != std::string::npos);
 
-    auto fun_sugg = sched.pick_free_time_suggestion(/*prefer_fun=*/true, 30, 0);
+    auto fun_sugg = sched.pick_free_time_suggestion(0);
     CHECK(fun_sugg.has_value());
     CHECK(fun_sugg->bucket != LifeBucket::Work);
 
@@ -444,28 +442,27 @@ int main() {
         CHECK(mdb.upsert_task(stale_t));
 
         SchedulerEngine ms1(mdb);
-        const auto m1 = ms1.collect_missed_reminders(t_1510, 3600);
+        const auto m1 = ms1.collect_missed_reminders(t_1510);
         CHECK(m1.fire_now.size() == 1);
         CHECK(m1.fire_now[0].title == "Recent 15:00 Block");
-        CHECK(m1.fire_now[0].trigger_reason.find("Missed 10 min ago") != std::string::npos);
-        CHECK(m1.stale_carryover_titles.size() == 1);
-        CHECK(m1.stale_carryover_titles[0] == "Stale 09:00 Block");
+        CHECK(reminder_when(m1.fire_now[0], t_1510) == "Missed 10 min ago (15:00)");
+        CHECK(m1.stale.size() == 1 && m1.stale[0].title == "Stale 09:00 Block");
+        CHECK(reminder_when(m1.stale[0], t_1510) == "Missed today at 09:00");
 
         // Fresh SchedulerEngine instance (simulating app restart at 15:12) must NOT double-fire!
         SchedulerEngine ms2(mdb);
-        const auto m2 = ms2.collect_missed_reminders(t_1510 + 120, 3600);
+        const auto m2 = ms2.collect_missed_reminders(t_1510 + 120);
         CHECK(m2.fire_now.empty());
-        CHECK(m2.stale_carryover_titles.empty());
+        CHECK(m2.stale.empty());
 
-        // Power resume: short sleep pauses active session; overnight sleep closes stale session
+        // Sleep does not move a block's end, short or overnight, and is not time spent on it
         CHECK(ms2.start_task("t_1500", false, t_1510));
-        const auto p_short = ms2.handle_power_resume(/*real_sleep_sec=*/180, t_1510 + 180);
-        CHECK(p_short.paused_short_sleep);
-        CHECK(ms2.session().active && !ms2.session().running);
-
-        const auto p_overnight = ms2.handle_power_resume(/*real_sleep_sec=*/36000, t_1510 + 36000);
-        CHECK(p_overnight.closed_stale_session);
-        CHECK(!ms2.session().active);
+        CHECK(!ms2.tick(180, t_1510 + 180, /*awake_sec=*/1).soft_block_ended);
+        CHECK(ms2.session().running && ms2.session().remaining_seconds == 25 * 60 - 180 && ms2.session().elapsed_seconds == 1);
+        CHECK(ms2.tick(36000, t_1510 + 36180, 1).soft_block_ended);
+        CHECK(ms2.session().active && ms2.session().soft_ended && ms2.session().ended_epoch_s == t_1510 + 25 * 60);
+        ms2.complete_active(t_1510 + 36200); // answered hours later: logged when it really ended
+        CHECK(mdb.list_recent_session_logs(1)[0].ended_epoch_s == t_1510 + 25 * 60 && mdb.list_recent_session_logs(1)[0].duration_sec == 2);
 
         // Sightline visibility: only shown when active OR starting in <5 minutes (<300s)
         TaskBlock soon_t{};
@@ -530,7 +527,7 @@ int main() {
 
             const auto due = es.tick(1, t_1900);
             CHECK(due.fired_reminders.empty());
-            CHECK(es.collect_missed_reminders(t_1900 + 300, 3600).fire_now.empty());
+            CHECK(es.collect_missed_reminders(t_1900 + 300).fire_now.empty());
 
             // A reminder that still slipped through (e.g. an Android alarm) must not reset the block
             CHECK(es.start_task(id, false, t_1900 + 5));
@@ -558,7 +555,7 @@ int main() {
             CHECK(next.has_value() == repeating);
             if (repeating) CHECK(next->fire_epoch_s == next_day_1900);
             CHECK(ss.tick(1, t_1900).fired_reminders.empty());
-            CHECK(ss.collect_missed_reminders(t_1900 + 300, 3600).fire_now.empty());
+            CHECK(ss.collect_missed_reminders(t_1900 + 300).fire_now.empty());
 
             // A fresh engine (app restart) sees the same, since the store records it
             SchedulerEngine restarted(sdb);
@@ -574,7 +571,7 @@ int main() {
             SchedulerEngine ls(ldb);
             CHECK(ls.start_task(daily.id, false, t_1900 + 600));
             ls.stop_active(t_1900 + 900, false);
-            CHECK(ls.collect_missed_reminders(t_1900 + 1200, 3600).fire_now.empty());
+            CHECK(ls.collect_missed_reminders(t_1900 + 1200).fire_now.empty());
             const auto next = ls.next_scheduled_reminder(t_1900 + 1200);
             CHECK(next.has_value() && next->fire_epoch_s == next_day_1900);
             CHECK(ls.tick(1, next_day_1900).fired_reminders.size() == 1);
@@ -1243,26 +1240,29 @@ int main() {
                     const bool guarded = lvl != Strictness::L1_Gentle;
                     CHECK((judge(feed, s, svcs, used_under, rules, cache, false).verdict == GuardVerdict::Block) == guarded);
                     s.running = false;
-                    s.pause_until = 1000;
+                    s.pause_left_sec = 60;
                     const bool still = lvl == Strictness::L3_Lockdown;
                     CHECK((judge(feed, s, svcs, used_under, rules, cache, false).verdict == GuardVerdict::Block) == still);
-                    s.pause_until = 0; // the pause is over and nobody resumed: blocked again
+                    s.pause_left_sec = 0; // the pause is over and nobody resumed: blocked again
                     CHECK((judge(feed, s, svcs, used_under, rules, cache, false).verdict == GuardVerdict::Block) == guarded);
                     s.soft_ended = true; // time is up
                     CHECK(judge(feed, s, svcs, used_under, rules, cache, false).verdict == GuardVerdict::Allow);
                 }
             }
-            // In a Focused Hobby block that is all: nothing else is judged, whatever was saved for its title
-            {
+            // A Hobby block is judged as a Work block is, in Focused and in Lockdown
+            for (const auto lvl : {Strictness::L2_Focused, Strictness::L3_Lockdown}) {
                 ActiveSession guitar = foc;
+                guitar.strictness = lvl;
                 guitar.bucket = LifeBucket::Hobby;
                 guitar.title = "Guitar";
                 const GuardTarget video{"browser", "Chords - YouTube", "youtube.com", "https://www.youtube.com/watch?v=chords"};
                 const auto v = judge(video, guitar, svcs, used_under, rules, cache, false);
-                CHECK(v.verdict == GuardVerdict::Allow && !v.needs_ai_check);
+                CHECK(v.verdict == GuardVerdict::Allow && v.needs_ai_check); // allowed while Gemini is asked
+                const std::unordered_set<std::string> off{DecisionCache::normalize_key("Guitar", v.cache_target)};
+                CHECK(judge(video, guitar, svcs, used_under, rules, cache, false, &off).source == "offline");
                 DecisionCache saved;
                 saved.put({"Guitar", v.cache_target, GuardVerdict::Block, 0.95f, "decision-2", "distraction", false}, nullptr);
-                CHECK(judge(video, guitar, svcs, used_under, rules, saved, false).verdict == GuardVerdict::Allow);
+                CHECK(judge(video, guitar, svcs, used_under, rules, saved, false).verdict == GuardVerdict::Block);
                 CategoryRule yt = make_svc("svc_yt", "YouTube", 1800, "", "", "youtube\\.com", "");
                 const auto lim = judge(video, guitar, {yt}, {{"svc_yt", 60}}, rules, cache, false);
                 CHECK(lim.verdict == GuardVerdict::Allow && GuardEngine::allowed_within_limit(lim)); // its check-ins still come
@@ -1271,12 +1271,18 @@ int main() {
                 CHECK(judge(feed, guitar, svcs, used_under, rules, cache, false).verdict == GuardVerdict::Allow); // allowed by the block
             }
             // A block's own kind of app is allowed; another kind is judged against the block
-            ActiveSession art = foc;
-            art.bucket = LifeBucket::Hobby;
-            art.title = "Model a chair";
-            art.strictness = Strictness::L3_Lockdown;
-            CHECK(!judge({"blender.exe", "chair.blend", "", ""}, art, svcs, used_under, rules, cache, false).needs_ai_check);
-            CHECK(judge({"Code.exe", "main.cpp", "", ""}, art, svcs, used_under, rules, cache, false).needs_ai_check);
+            for (const auto lvl : {Strictness::L2_Focused, Strictness::L3_Lockdown}) {
+                ActiveSession art = foc;
+                art.bucket = LifeBucket::Hobby;
+                art.title = "Model a chair";
+                art.strictness = lvl;
+                CHECK(!judge({"blender.exe", "chair.blend", "", ""}, art, svcs, used_under, rules, cache, false).needs_ai_check);
+                CHECK(judge({"Code.exe", "main.cpp", "", ""}, art, svcs, used_under, rules, cache, false).needs_ai_check);
+                art.bucket = LifeBucket::Fun;
+                art.title = "Watch a film";
+                CHECK(!judge({"chrome.exe", "Netflix", "netflix.com", "https://www.netflix.com/watch/1"}, art, svcs, used_under, rules, cache, false).needs_ai_check);
+                CHECK(judge({"Code.exe", "main.cpp", "", ""}, art, svcs, used_under, rules, cache, false).needs_ai_check);
+            }
         }
 
         // System-safe app never blocked
@@ -1308,6 +1314,17 @@ int main() {
         CHECK(split && split->match_kind == "exe" && split->end_epoch_s == t0 + 110);
         const auto last = ge.finalize_open_span(t0 + 130);
         CHECK(last && last->match_kind == "title" && last->match_text == "Discord" && last->match_app == "alacritty.exe");
+
+        // Being away is noticed after 3 minutes, which are given back, also when they are stored already
+        {
+            SqliteStore gdb;
+            CHECK(gdb.open(":memory:", /*seed_if_empty=*/false));
+            for (int i = 0; i <= 600; i += 5) CHECK(!ge.tick_usage_span(t0 + 200 + i, "2026-12-15", gdb.device_id(), disc_app, "Discord.exe", false, false));
+            CHECK(gdb.add_usage_span(*ge.open_span()) && gdb.compute_used_seconds("svc_disc", "2026-12-15") == 600);
+            ge.mark_span_clean();
+            const auto left = ge.tick_usage_span(t0 + 801, "2026-12-15", gdb.device_id(), disc_app, "Discord.exe", true, false, 181);
+            CHECK(left && left->end_epoch_s == t0 + 620 && gdb.add_usage_span(*left) && gdb.compute_used_seconds("svc_disc", "2026-12-15") == 420);
+        }
 
         // Stored and read back with the span
         SqliteStore sdb;
@@ -1610,13 +1627,13 @@ int main() {
         CHECK(rdb.upsert_task(rep));
 
         // An approved app joins the block's whitelist once, by its exact name; its exclusions stay
-        CHECK(rdb.add_task_allowed_app("t_rep", "Code.exe"));
-        CHECK(rdb.add_task_allowed_app("t_rep", "blender.exe"));
+        CHECK(rdb.allow_for_task("t_rep", {"Code.exe", "main.cpp", "", ""}));
+        CHECK(rdb.allow_for_task("t_rep", {"blender.exe", "sim.blend", "", ""}));
         auto loaded = rdb.get_task("t_rep");
         CHECK(loaded.has_value());
         CHECK(loaded->repeat == rep.repeat);
         CHECK(loaded->allowed.exe == "Code.exe, blender.exe" && loaded->allowed.not_title == "Settings");
-        CHECK(!rdb.add_task_allowed_app("t_missing", "blender.exe"));
+        CHECK(!rdb.allow_for_task("t_missing", {"blender.exe", "", "", ""}) && !rdb.allow_for_task("", {"blender.exe", "", "", ""}));
 
         // Starting and completing a repeating task marks last_completed_day without permanently retiring it
         SchedulerEngine rsched(rdb);
@@ -2411,7 +2428,7 @@ int main() {
         CHECK(s.start_task("t_a", false, t0));
         CHECK(!s.start_task("t_b", false, t0) && !ad_hoc());
         CHECK(s.session().task_id == "t_a" && sdb.get_task("t_a")->active && !sdb.get_task("t_b")->active);
-        CHECK(s.pause() && !s.session().running); // Focused pauses, and is still not replaced
+        CHECK(s.pause_for(5) && !s.session().running); // Focused pauses, and is still not replaced
         CHECK(!ad_hoc());
         s.stop_active(t0, true);
 
@@ -2426,9 +2443,8 @@ int main() {
 
         a.strictness = Strictness::L3_Lockdown;
         CHECK(sdb.upsert_task(a) && s.start_task("t_a", false, t0));
-        CHECK(!s.pause() && s.session().running);
+        CHECK(!s.pause_for(5) && s.session().running);
         CHECK(!s.complete_active(t0) && s.session().active);
-        CHECK(!s.handle_power_resume(60, t0 + 60).paused_short_sleep && s.session().running);
         s.session().remaining_seconds = 1;
         CHECK(s.tick(1, t0 + 100).soft_block_ended);
         CHECK(s.complete_active(t0 + 100) && !s.session().active); // its time is up
@@ -2446,34 +2462,130 @@ int main() {
         SchedulerEngine s(sdb);
         for (const auto& [minutes, pauses] : std::vector<std::pair<int, int>>{{5, 1}, {10, 1}, {19, 1}, {25, 2}, {60, 6}}) {
             CHECK(start(s, minutes, Strictness::L1_Gentle));
-            CHECK(pause_state(s.session(), t0).left == pauses && pause_state(s.session(), t0).can);
+            CHECK(pause_state(s.session()).left == pauses && pause_state(s.session()).can);
         }
         CHECK(start(s, 30, Strictness::L2_Focused));
-        CHECK(pause_label(pause_state(s.session(), t0)) == "Pause (3 left)" && session_guards(s.session()));
-        CHECK(s.pause_for(30, t0) && s.session().pause_until == t0 + 900); // capped
-        CHECK(!s.pause_for(5, t0 + 5) && !session_guards(s.session()));
-        s.tick(1, t0 + 899);
+        CHECK(pause_label(pause_state(s.session())) == "Pause (3 left)" && session_guards(s.session()));
+        CHECK(s.pause_for(30) && s.session().pause_left_sec == 900); // capped
+        CHECK(!s.pause_for(5) && !session_guards(s.session()));
+        s.tick(899, t0 + 899);
         CHECK(!session_guards(s.session()));
-        s.tick(1, t0 + 900); // its time is over: blocked again, and the clock still stands
+        s.tick(1, t0 - 5000); // its time is over, whatever the clock was set to: blocked again, and the block still stands
         CHECK(session_guards(s.session()) && !s.session().running && s.session().remaining_seconds == 1800);
-        s.resume(t0 + 1200); // 20 minutes in all
-        CHECK(s.session().running && s.session().pause_again_at == t0 + 2400);
-        CHECK(!s.pause_for(5, t0 + 2399) && pause_label(pause_state(s.session(), t0 + 1921)) == "Pause in 8 min");
-        CHECK(pause_problem(s.session(), t0 + 1921) == "You can pause again in 8 min.");
-        CHECK(s.pause_for(5, t0 + 2400));
+        s.tick(300, t0 + 1200);
+        s.resume(); // 20 minutes in all
+        CHECK(s.session().running && s.session().pause_wait_sec == 1200);
+        s.tick(721, t0 + 1921);
+        CHECK(!s.pause_for(5) && pause_label(pause_state(s.session())) == "Pause in 8 min");
+        CHECK(pause_problem(s.session()) == "You can pause again in 8 min.");
+        s.tick(479, t0 + 2400);
+        CHECK(s.pause_for(5) && s.session().remaining_seconds == 600);
+        s.tick(10, t0 + 2410);
         // It goes on after a restart, pauses used and all
         s.save_session(t0 + 2410, true);
         SchedulerEngine again(sdb);
-        CHECK(again.restore_session(t0 + 2420) && again.session().pauses_used == 2 && again.session().pause_until == t0 + 2700);
-        again.shorten_to(600, t0 + 2460); // shortening resumes, and is no way round the wait
-        CHECK(again.session().running && again.session().remaining_seconds == 600 && again.session().pause_again_at == t0 + 2520);
-        CHECK(pause_label(pause_state(again.session(), t0 + 2520)) == "No Pauses Left");
-        // Sleep stops the clock without using a pause; nothing is open meanwhile
-        CHECK(start(s, 30, Strictness::L2_Focused) && s.handle_power_resume(60, t0 + 60).paused_short_sleep);
-        CHECK(s.session().pauses_used == 0 && session_guards(s.session()));
-        s.resume(t0 + 70);
-        CHECK(pause_state(s.session(), t0 + 70).can);
-        CHECK(start(s, 30, Strictness::L3_Lockdown) && !s.pause_for(5, t0) && !pause_state(s.session(), t0).can);
+        CHECK(again.restore_session(t0 + 2420) && again.session().pauses_used == 2 && again.session().pause_left_sec == 280);
+        again.tick(40, t0 + 2460);
+        again.shorten_to(600); // shortening resumes, and is no way round the wait
+        CHECK(again.session().running && again.session().remaining_seconds == 600 && again.session().pause_wait_sec == 60);
+        CHECK(pause_label(pause_state(again.session())) == "Pause in 1 min"); // 20 minutes run and 10 left: one of 3 remains
+        CHECK(start(s, 30, Strictness::L3_Lockdown) && !s.pause_for(5) && !pause_state(s.session()).can);
+    }
+
+    // A habit puts the block on hold and it goes on afterwards, its blocking on all along; Start Now ends any block
+    {
+        SqliteStore sdb;
+        CHECK(sdb.open(":memory:", /*seed_if_empty=*/false));
+        const int64_t t0 = local_epoch_at(local_day_of(static_cast<int64_t>(std::time(nullptr))), 12 * 60);
+        TaskBlock a{};
+        a.id = "t_a"; a.title = "Essay"; a.duration_minutes = 60; a.strictness = Strictness::L3_Lockdown;
+        TaskBlock b = a;
+        b.id = "t_b"; b.title = "Meeting"; b.strictness = Strictness::L2_Focused;
+        CHECK(sdb.upsert_task(a) && sdb.upsert_task(b));
+        SchedulerEngine s(sdb);
+        const auto habit = [&](SchedulerEngine& e, const char* title, int64_t at) {
+            return e.start_ad_hoc(title, "", "", LifeBucket::Hobby, Strictness::L1_Gentle, 5, PadConfig{}, false, at, "habit", "09:00");
+        };
+        CHECK(s.start_task("t_a", false, t0) && !s.held() && &s.guarded() == &s.session());
+        s.tick(600, t0 + 600);
+        CHECK(habit(s, "Water", t0 + 600) && s.held() && s.held()->title == "Essay" && s.session().title == "Water");
+        CHECK(session_is_locked(s.guarded()) && session_guards(s.guarded()) && !session_guards(s.session()));
+        CHECK(s.is_session_task("t_a") && sdb.get_task("t_a")->active);
+        CHECK(!s.start_task("t_b", false, t0 + 610) && !s.start_ad_hoc("X", "", "", LifeBucket::Fun, Strictness::L1_Gentle, 10, PadConfig{}, false, t0 + 610));
+        s.tick(60, t0 + 660);
+        s.save_session(t0 + 660);
+        {
+            SchedulerEngine again(sdb); // also over a restart
+            CHECK(again.restore_session(t0 + 670) && again.held() && again.held()->remaining_seconds == 3000 && again.session().remaining_seconds == 230);
+            CHECK(again.held()->strictness == Strictness::L3_Lockdown);
+        }
+        CHECK(habit(s, "Stretch", t0 + 700) && s.session().title == "Stretch" && s.held() && s.held()->title == "Essay"); // one after another
+        CHECK(s.tick(300, t0 + 1000).soft_block_ended && s.complete_block(t0 + 1000).empty());
+        CHECK(!s.held() && s.session().title == "Essay" && s.session().running && s.session().remaining_seconds == 3000);
+        CHECK(sdb.get_task("t_a")->active && s.tick(1, t0 + 1001).fired_reminders.empty() && s.session().remaining_seconds == 2999);
+        CHECK(habit(s, "Water", t0 + 1100) && s.cancel_active(t0 + 1110) && s.session().title == "Essay"); // cancelled: the same
+        // Start Now, in Lockdown too: what ran is logged, not finished
+        CHECK(habit(s, "Water", t0 + 1200) && s.start_task("t_b", false, t0 + 1300, /*over_strict=*/true));
+        CHECK(!s.held() && s.session().title == "Meeting" && !sdb.get_task("t_a")->active && !sdb.get_task("t_a")->completed);
+        const auto logs = sdb.list_recent_session_logs(1);
+        CHECK(logs.size() == 1 && logs[0].title == "Essay" && !logs[0].completed && logs[0].duration_sec == 601);
+        // A pause goes on counting while a habit holds the block
+        CHECK(s.pause_for(5) && habit(s, "Water", t0 + 1400) && !session_guards(s.guarded()));
+        s.tick(299, t0 + 1699);
+        CHECK(!session_guards(s.guarded()));
+        s.tick(1, t0 + 1700);
+        CHECK(session_guards(s.guarded()));
+        s.stop_all(t0 + 1800, false);
+        CHECK(!s.session().active && !s.held() && !sdb.get_task("t_b")->active);
+    }
+
+    // What was missed on earlier days is told once, the last time of each, except days off and what was done
+    {
+        SqliteStore sdb;
+        CHECK(sdb.open(":memory:", /*seed_if_empty=*/false));
+        const int64_t mon = days_from_civil(2026, 12, 28);
+        const auto at = [&](int64_t day, int h, int m = 0) { return local_epoch_at(day, h * 60 + m); };
+        const auto add = [&](const char* id, const char* start, int64_t day, bool daily) {
+            TaskBlock t{};
+            t.id = id; t.title = id; t.start_time = start; t.start_date = day_key(day);
+            if (daily) t.repeat = RepeatRule::daily();
+            return sdb.upsert_task(t);
+        };
+        CHECK(add("gym", "22:00", mon, true) && add("read", "21:00", mon, true) && add("call", "23:00", mon + 2, false) && add("old", "10:00", mon + 1, false));
+        CHECK(sdb.mark_task_completed_for_day("read", day_key(mon + 2)) && sdb.mark_task_completed_for_day("read", day_key(mon + 1)));
+        SchedulerEngine s(sdb);
+        // Last seen on Tuesday at noon, opened again on Thursday at 09:00
+        const auto m = s.collect_missed_reminders(at(mon + 3, 9), at(mon + 1, 12));
+        CHECK(m.fire_now.empty() && m.stale.size() == 2 && m.stale[0].title == "gym" && m.stale[1].title == "call");
+        CHECK(reminder_when(m.stale[0], at(mon + 3, 9)) == "Missed yesterday at 22:00" && missed_when(at(mon, 9), at(mon + 3, 9)) == "Mon 28 Dec at 09:00");
+        CHECK(s.collect_missed_reminders(at(mon + 3, 10), at(mon + 1, 12)).stale.empty());
+        CHECK(sdb.set_day_off(day_key(mon + 3), true) && s.collect_missed_reminders(at(mon + 4, 9), at(mon + 3, 9)).stale.empty()); // that day was off
+
+        // Unanswered ones survive a restart, once each, without those answered another way
+        auto list = m.stale;
+        add_once(list, m.stale[0]);
+        CHECK(list.size() == 2 && list[1].title == "gym");
+        SchedulerEngine again(sdb);
+        const auto back = again.reminders_from_text(reminders_to_text(list));
+        CHECK(back.size() == 2 && back[1].title == "gym" && back[1].fire_epoch_s == at(mon + 2, 22) && back[1].trigger_reason == "22:00");
+        CHECK(sdb.set_task_completed("call", true) && again.reminders_from_text(reminders_to_text(list)).size() == 1 && again.reminders_from_text("junk\n\t\n").empty());
+    }
+
+    // A day begins at 04:00 on the clock, also on the night the clocks change
+    {
+#ifdef _WIN32
+        const auto zone = [](const char* tz) { _putenv_s("TZ", tz); _tzset(); };
+#else
+        const auto zone = [](const char* tz) { if (*tz) setenv("TZ", tz, 1); else unsetenv("TZ"); tzset(); };
+#endif
+        zone("EST5EDT");
+        for (const auto& [y, mo, d] : std::vector<std::tuple<int, int, int>>{{2026, 3, 8}, {2026, 11, 1}, {2026, 7, 1}}) {
+            const int64_t day = days_from_civil(y, mo, d);
+            CHECK(SqliteStore::compute_day_bucket(local_epoch_at(day, 4 * 60) - 1, 4) == day_key(day - 1));
+            CHECK(SqliteStore::compute_day_bucket(local_epoch_at(day, 4 * 60), 4) == day_key(day));
+            CHECK(SqliteStore::compute_recent_day_buckets(local_epoch_at(day, 4 * 60 + 5), 2, 4) == (std::vector<std::string>{day_key(day), day_key(day - 1)}));
+        }
+        zone("");
     }
 
     // An appeal is approved for good, or once: until the block ends, or without one until the daily reset
@@ -2523,6 +2635,44 @@ int main() {
         CHECK(allowed(cache, chat, ActiveSession{}));
         cache.expire_once(ActiveSession{}, "2026-12-30", &sdb);
         CHECK(!allowed(cache, chat, ActiveSession{}));
+
+        // For good, pages are listed with the block as apps are: this page only, under any title
+        const GuardTarget video{"browser", "Lecture 1 - YouTube", "youtube.com", "https://www.youtube.com/watch?v=MIT801&t=1#top"};
+        const GuardTarget other{"browser", "Cats - YouTube", "youtube.com", "https://www.youtube.com/watch?v=MIT801&t=12"};
+        MatchRules wl{};
+        wl.url = rule_match::site_pattern("wikipedia.org");
+        CHECK(rule_match::allow_target(wl, video) && rule_match::allow_target(wl, video)); // once
+        CHECK(rule_match::rules_summary(wl) == "wikipedia.org, youtube.com/watch?v=MIT801&t=1" && rule_match::allowed_problem(wl).message.empty());
+        CHECK(rule_match::match_allowed(wl, {"zen.exe", "Another title", "", "https://www.youtube.com/watch?v=MIT801&t=1"}) && !rule_match::match_allowed(wl, other));
+        CHECK(rule_match::match_allowed(wl, {"browser", "Entropy", "", "https://en.wikipedia.org/wiki/Entropy"}));
+        MatchRules by_title{}; // no address is known without the extension
+        CHECK(rule_match::allow_target(by_title, {"zen.exe", "(2) Lecture (1) - YouTube \xE2\x80\x94 Zen Browser", "", ""}) && by_title.exe.empty());
+        CHECK(rule_match::match_allowed(by_title, {"zen.exe", "Lecture (1) - YouTube", "", ""}) && !rule_match::match_allowed(by_title, {"zen.exe", "Lecture 1 - YouTube", "", ""}));
+        CHECK(!rule_match::allow_target(by_title, {"zen.exe", "Zen Browser", "", ""}));
+        MatchRules phone{};
+        CHECK(rule_match::allow_target(phone, {"com.discord", "", "", ""}) && phone.package == "^com\\.discord$" && phone.exe.empty());
+        MatchRules barred{};
+        barred.not_url = rule_match::site_pattern("youtube.com");
+        const MatchRules as_was = barred;
+        CHECK(!rule_match::allow_target(barred, video) && barred == as_was); // what the block excludes stays excluded
+
+        // One approved before that moves to the block when it is used; taken out there, it is judged again
+        TaskBlock study{};
+        study.id = "study"; study.title = "Study Physics";
+        CHECK(sdb.upsert_task(study));
+        s.task_id = "study";
+        const auto source = [&](const ActiveSession& in) { return GuardEngine::evaluate(video, in, {}, {}, cache, false).source; };
+        const std::string vkey = GuardEngine::build_cache_target(GuardEngine::enrich_target(video));
+        cache.pin_allow("Study Physics", vkey, "helium", 0.94f, &sdb, GuardEngine::once_scope(s, "2026-12-29"));
+        CHECK(source(s) == "helium" && !GuardEngine::list_approval(sdb, cache, s, video)); // once is not for good
+        cache.pin_allow("Study Physics", vkey, "helium", 0.94f, &sdb);
+        cache.pin_allow("Study Physics", vkey + " (old title)", "helium", 0.94f, &sdb);
+        CHECK(!GuardEngine::list_approval(sdb, cache, s, other) && GuardEngine::list_approval(sdb, cache, s, video));
+        s.allowed = sdb.get_task("study")->allowed;
+        CHECK(rule_match::rules_summary(s.allowed) == "youtube.com/watch?v=MIT801&t=1" && source(s) == "task-whitelist");
+        s.allowed = {};
+        restarted.load_from_store(sdb);
+        CHECK(source(s) == "local-allow" && restarted.list_entries().empty());
     }
 
     // Allowed after Park & Close: no limit off duty, and still judged in a block
@@ -2775,9 +2925,9 @@ int main() {
         a.save_session(t0 + 600, /*force=*/true);
         {
             SchedulerEngine b(sdb);
-            CHECK(b.restore_session(t0 + 660)); // closed for a minute, which is not counted
+            CHECK(b.restore_session(t0 + 660)); // closed for a minute: the end stays where it was, the minute is not counted
             const ActiveSession& s = b.session();
-            CHECK(s.running && s.remaining_seconds == 2400 && s.elapsed_seconds == 600 && s.total_seconds == 3000);
+            CHECK(s.running && s.remaining_seconds == 2340 && s.elapsed_seconds == 600 && s.total_seconds == 3000);
             CHECK(s.title == tb.title && s.context_cluster == a.session().context_cluster);
             CHECK(s.description == tb.description && sdb.get_task("t_run")->description == tb.description);
             CHECK(s.strictness == Strictness::L3_Lockdown && s.bucket == LifeBucket::Hobby && s.allowed == tb.allowed);
@@ -2786,14 +2936,19 @@ int main() {
             b.tick(1, t0 + 661);
             b.save_session(t0 + 661);
             SchedulerEngine c(sdb);
-            CHECK(c.restore_session(t0 + 662) && c.session().remaining_seconds == 2400);
+            CHECK(c.restore_session(t0 + 662) && c.session().remaining_seconds == 2338);
         }
         {
-            SchedulerEngine b(sdb); // closed too long: over, crediting the time it ran
-            CHECK(!b.restore_session(t0 + 600 + 900) && !b.session().active);
+            SchedulerEngine b(sdb); // closed past its end, into the next day: at 00:00, until it is answered
+            CHECK(b.restore_session(t0 + 90000) && b.session().soft_ended && b.session().ended_epoch_s == t0 + 3000);
+            b.save_session(t0 + 90000);
+            SchedulerEngine c(sdb);
+            CHECK(c.restore_session(t0 + 90100) && c.session().soft_ended && c.session().ended_epoch_s == t0 + 3000);
+            c.complete_active(t0 + 90200);
+            c.save_session(t0 + 90200);
             const auto logs = sdb.list_session_logs({});
-            CHECK(logs.size() == 1 && logs[0].duration_sec == 600 && logs[0].ended_epoch_s == t0 + 600);
-            CHECK(!sdb.get_task("t_run")->active && sdb.load_session_state().empty());
+            CHECK(logs.size() == 1 && logs[0].completed && logs[0].duration_sec == 600 && logs[0].ended_epoch_s == t0 + 3000);
+            CHECK(logs[0].day_bucket == c.day_bucket(t0) && !sdb.get_task("t_run")->active && sdb.load_session_state().empty());
         }
         {
             SchedulerEngine b(sdb); // active without a saved session (an older version): ended, not started afresh
@@ -2804,7 +2959,7 @@ int main() {
             b.tick(30, t0 + 30);
             b.save_session(t0 + 30);
             SchedulerEngine c(sdb);
-            CHECK(c.restore_session(t0 + 40) && c.session().remaining_seconds == 570);
+            CHECK(c.restore_session(t0 + 40) && c.session().remaining_seconds == 560 && c.session().elapsed_seconds == 30);
             CHECK(c.session().source_kind == "habit" && c.session().habit_anchor == "After Block");
             c.stop_active(t0 + 50, false);
             c.save_session(t0 + 50);
@@ -2922,9 +3077,9 @@ int main() {
             HabitTrigger h{};
             h.id = "pills"; h.title = "pills"; h.trigger_type = TriggerType::Clock; h.trigger_spec = "08:00";
             CHECK(d2.upsert_habit(h));
-            const auto m = sch2.collect_missed_reminders(at(mon + 4, 15), 3600);
-            CHECK(m.fire_now.empty() && m.stale.size() == 2 && m.stale[0].title == "pills" && m.stale[1].trigger_reason == "Missed at 09:00");
-            CHECK(sch2.collect_missed_reminders(at(mon + 4, 16), 3600).stale.empty());
+            const auto m = sch2.collect_missed_reminders(at(mon + 4, 15));
+            CHECK(m.fire_now.empty() && m.stale.size() == 2 && m.stale[0].title == "pills" && reminder_when(m.stale[1], at(mon + 5, 10)) == "Missed yesterday at 09:00");
+            CHECK(sch2.collect_missed_reminders(at(mon + 4, 16)).stale.empty());
         }
 
         // Pausing with a note: it stays with the running block, never with the task
@@ -3005,15 +3160,22 @@ int main() {
         CHECK(pdb.save_settings(prefs) && pdb.load_settings().task_from_min == 840 && pdb.load_settings().task_to_min == 120);
 
         // Days off: 3, and one more for every 2 days worked
-        const auto worked = [&](int64_t day, const char* kind = "block", LifeBucket b = LifeBucket::Work) {
+        CHECK(pdb.save_app_state("work_done_since", std::to_string(at(mon - 1, 0))));
+        const auto worked = [&](int64_t day, const char* kind = "block", LifeBucket b = LifeBucket::Work, bool done = true) {
             SessionLog l{};
+            l.completed = done;
             l.day_bucket = day_key(day); l.started_epoch_s = at(day, 10); l.ended_epoch_s = at(day, 11); l.duration_sec = 3600;
             l.title = "w"; l.bucket = b; l.source_kind = kind;
             return pdb.add_session_log(l);
         };
         const auto off = [&](int64_t day) { return pdb.days_off(day_key(day)); };
-        CHECK(worked(mon - 1) && worked(mon - 2)); // before counting began
+        CHECK(worked(mon - 1) && worked(mon - 2)); // before days off were counted
+
         CHECK(off(mon).left == 3 && off(mon).work_days_to_next == 2 && !off(mon).today && !off(mon).worked_today);
+        CHECK(worked(mon + 3, "block", LifeBucket::Work, false) && !off(mon + 3).worked_today && off(mon + 3).work_sec_today == 3600); // stopped early
+        CHECK(pdb.save_app_state("work_done_since", std::to_string(at(mon + 4, 0))) && off(mon + 3).worked_today); // it counted until the rule changed
+        CHECK(pdb.save_app_state("work_done_since", std::to_string(at(mon - 1, 0))) && !off(mon + 3).worked_today);
+
         CHECK(pdb.set_day_off(day_key(mon), true) && pdb.set_day_off(day_key(mon), true) && off(mon).left == 2 && off(mon).today);
         CHECK(worked(mon) && off(mon).left == 2 && off(mon).work_days_to_next == 2); // Anki on a day off is no working day
         CHECK(pdb.set_day_off(day_key(mon + 1), true) && pdb.set_day_off(day_key(mon + 2), true) && off(mon + 3).left == 0);
@@ -3041,16 +3203,28 @@ int main() {
 
         TimeCheck c;
         int64_t now = at(mon, 9);
-        const auto run = [&](int secs, const char* place, bool away = false) { for (int i = 0; i < secs; ++i) if (c.on_second(++now, false, away, place)) return i + 1; return 0; };
+        using Doing = TimeCheck::Doing;
+        const auto run = [&](int secs, const char* place, Doing d = Doing::Using) { for (int i = 0; i < secs; ++i) if (c.on_time(++now, 1, d, place)) return i + 1; return 0; };
         CHECK(run(TimeCheck::kDueSec + 60, "youtube.com") == 0 && c.mostly() == "youtube.com");
         CHECK(run(5, "Code") == 1);                         // the next switch of apps
         for (int i = 0; i < 3; ++i) { // an hour of quiet, every time
             c.wait_until(now + TimeCheck::kFreeSec);
             CHECK(run(3590, "Code") == 0 && run(30, "Code") > 0);
         }
-        CHECK(!c.on_second(++now, true, false, "Code") && c.used_sec() == 0);
+        // A block that has only just begun holds the count, one of 3 minutes starts it over
+        ActiveSession b{};
+        CHECK(TimeCheck::doing(false, b, false, false) == Doing::Using && TimeCheck::doing(false, b, true, true) == Doing::Away && TimeCheck::doing(false, b, false, true) == Doing::Held);
+        b.active = true; b.elapsed_seconds = 179;
+        const int before = c.used_sec();
+        CHECK(TimeCheck::doing(false, b, false, false) == Doing::Held && !c.on_time(++now, 1, Doing::Held, "Code") && c.used_sec() == before && before > 0);
+        b.elapsed_seconds = 180;
+        CHECK(TimeCheck::doing(false, b, false, false) == Doing::Rest && TimeCheck::doing(true, ActiveSession{}, false, false) == Doing::Rest);
+        CHECK(!c.on_time(++now, 1, Doing::Rest, "Code") && c.used_sec() == 0);
         CHECK(run(TimeCheck::kDueSec + TimeCheck::kPatienceSec, "Code") == TimeCheck::kDueSec + TimeCheck::kPatienceSec);
-        CHECK(run(TimeCheck::kLongAwaySec, "", true) == 0 && c.used_sec() == 0); // away half an hour is a break
+        CHECK(run(TimeCheck::kLongAwaySec - 1, "", Doing::Away) == 0 && c.used_sec() > 0 && !c.long_away());
+        CHECK(run(1, "", Doing::Away) == 0 && c.used_sec() == 0 && c.long_away()); // away half an hour is a break
+        CHECK(run(600, "Code") == 0 && !c.long_away() && c.used_sec() == 600);
+        CHECK(!c.on_time(now += 7200, 7200, Doing::Away, "") && c.used_sec() == 0); // so is sleep
     }
 
     // Park & Close, Off-Duty, After Block habits, delays and what a session logs
@@ -3106,12 +3280,14 @@ int main() {
         h.id = "clock"; h.title = "Water"; h.trigger_type = TriggerType::Clock; h.trigger_spec = "9:00";
         CHECK(sdb.upsert_habit(h) && sdb.list_habits()[0].trigger_spec == "09:00");
         CHECK(fired(s, at(today + 6, 9)) == "clock ");
-        // Delayed: back once, 15 minutes later, and also after a restart; not when it is an hour late
+        // Delayed: back once, 15 minutes later, and also after a restart; more than an hour late it joins what was missed
         CHECK(sdb.delay_habit("clock", at(today + 6, 9, 20)) && fired(s, at(today + 6, 9, 19)).empty());
         {
             SchedulerEngine later(sdb);
             CHECK(fired(later, at(today + 6, 9, 20)) == "clock " && fired(later, at(today + 6, 9, 21)).empty());
-            CHECK(sdb.delay_habit("clock", at(today + 6, 10)) && fired(later, at(today + 6, 11, 1)).empty() && fired(later, at(today + 6, 11, 2)).empty());
+            CHECK(sdb.delay_habit("clock", at(today + 6, 10)));
+            const auto r = later.tick(1, at(today + 6, 11, 1));
+            CHECK(r.fired_reminders.empty() && r.missed.size() == 1 && r.missed[0].fire_epoch_s == at(today + 6, 10) && later.tick(1, at(today + 6, 11, 2)).missed.empty());
         }
         CHECK(sdb.delete_habit("clock"));
 
@@ -3471,6 +3647,83 @@ int main() {
         CHECK(s4.tick(1, local_epoch_at(today, 10 * 60)).fired_reminders.empty());
         const auto dated = s4.tick(1, local_epoch_at(today + 1, 10 * 60)).fired_reminders;
         CHECK(dated.size() == 1 && dated[0].source_id == "t_dated");
+    }
+
+    // A day changed on its own shows as changed everywhere: dialogs, digest, delays, and around midnight
+    {
+        const int64_t mon = days_from_civil(2026, 12, 28);
+        const auto at = [&](int64_t day, int h, int m = 0) { return local_epoch_at(day, h * 60 + m); };
+        const auto daily = [&](const char* id, const char* start) {
+            TaskBlock t{};
+            t.id = id; t.title = id; t.start_time = start; t.duration_minutes = 30;
+            t.start_date = day_key(mon - 7); t.repeat = RepeatRule::daily();
+            return t;
+        };
+        TaskBlock t = daily("grammar", "18:30");
+        t.exceptions.push_back({day_key(mon), false, day_key(mon), "19:30", 30});
+        CHECK(moved_today_text(t, mon) == "19:30" && moved_today_text(t, mon + 1).empty());
+        // The next days leave out a skipped one, a start that has passed, and a day counted twice
+        CHECK(next_days_text(t, at(mon, 19)) == "Mon 28 Dec, Tue 29 Dec, Wed 30 Dec" && next_days_text(t, at(mon, 20)) == "Tue 29 Dec, Wed 30 Dec, Thu 31 Dec");
+        TaskBlock gaps = daily("gaps", "18:30");
+        gaps.exceptions = {{day_key(mon + 1), true, "", "", 0}, {day_key(mon + 2), false, day_key(mon + 3), "10:00", 30}};
+        CHECK(next_days_text(gaps, at(mon, 9), 2) == "Mon 28 Dec, Thu 31 Dec");
+        gaps.start_date = day_key(mon + 30);
+        CHECK(next_days_text(gaps, at(mon, 9), 1) == short_date(mon + 30, mon));
+
+        SqliteStore d;
+        CHECK(d.open(":memory:", /*seed_if_empty=*/false));
+        SchedulerEngine s(d);
+        TaskBlock once{};
+        once.id = "once"; once.title = "once"; once.start_date = day_key(mon + 3); once.start_time = "08:00";
+        CHECK(d.upsert_task(t) && d.upsert_task(daily("anki", "19:00")) && d.upsert_task(once));
+        CHECK(d.mark_task_completed_for_day("anki", day_key(mon)));
+        CHECK(s.blocks_digest(at(mon, 18)) == "- Today 19:00 [x] anki (Work, Focused)\n- Today 19:30 [ ] grammar (Work, Focused)\n- 08:00 [ ] once (Work, Focused, Thu 31 Dec)\n");
+        CHECK(s.blocks_digest(at(mon + 1, 18)).find("- Today 18:30 [ ] grammar") == 0); // the next day as usual
+
+        // Delayed: the start that reminded moves, not one later that day, nor today's when yesterday's card was still open
+        const auto starts = [&](const char* id, int64_t day) {
+            std::string out;
+            const auto x = d.get_task(id);
+            if (x) for (const auto& o : occurrences_on(*x, day, at(day, 0))) out += hhmm_of(o.start_min) + " ";
+            return out;
+        };
+        TaskBlock two = daily("two", "18:30");
+        two.exceptions.push_back({day_key(mon - 1), false, day_key(mon), "10:00", 45});
+        CHECK(d.upsert_task(two) && starts("two", mon) == "10:00 18:30 ");
+        const auto delayed = s.delay_task("two", 15, at(mon, 10, 1));
+        CHECK(delayed && delayed->snooze_count == 1 && starts("two", mon) == "10:16 18:30 " && starts("two", mon + 1) == "18:30 ");
+        CHECK(occurrences_on(*d.get_task("two"), mon, 0).front().duration_min == 45);
+        CHECK(s.delay_task("two", 15, at(mon, 10, 17)) && starts("two", mon) == "10:32 18:30 ");
+        CHECK(d.upsert_task(daily("open", "18:30")) && s.delay_task("open", 15, at(mon + 1, 9)));
+        CHECK(starts("open", mon).empty() && starts("open", mon + 1) == "09:15 18:30 ");
+        CHECK(d.upsert_task(daily("late", "23:50")) && s.delay_task("late", 15, at(mon, 23, 50)));
+        CHECK(starts("late", mon).empty() && starts("late", mon + 1) == "00:05 23:50 ");
+        const auto o1 = s.delay_task("once", 15, at(mon + 3, 8));
+        CHECK(o1 && o1->start_time == "08:15" && o1->end_time == "09:15" && !s.delay_task("gone", 15, at(mon, 8)));
+
+        // Lucent closed at 23:50 and opened at 00:10: still today, so the block and the habit are not lost
+        {
+            SqliteStore n;
+            CHECK(n.open(":memory:", /*seed_if_empty=*/false));
+            SchedulerEngine ns(n);
+            HabitTrigger h{};
+            h.id = "pills"; h.title = "pills"; h.trigger_type = TriggerType::Clock; h.trigger_spec = "23:55";
+            CHECK(n.upsert_task(daily("read", "23:50")) && n.upsert_task(daily("noon", "12:00")) && n.upsert_habit(h));
+            const auto m = ns.collect_missed_reminders(at(mon + 1, 0, 10));
+            CHECK(m.fire_now.size() == 2 && m.fire_now[0].title == "read" && m.fire_now[1].title == "pills");
+            CHECK(m.stale.size() == 1 && m.stale[0].title == "noon");
+            const auto again = ns.collect_missed_reminders(at(mon + 1, 0, 20));
+            CHECK(again.fire_now.empty() && again.stale.empty());
+            // After the reset, the evening before is another day; the next evening reminds as usual
+            CHECK(ns.collect_missed_reminders(at(mon + 1, 9)).fire_now.empty());
+            CHECK(ns.tick(1, at(mon + 1, 23, 50)).fired_reminders.size() == 1);
+            CHECK(ns.tick(1, at(mon + 1, 23, 55)).fired_reminders.size() == 1);
+        }
+
+        // Started before the daily reset and finished after it: the new day's block is still to do
+        CHECK(d.upsert_task(daily("night", "03:30")) && s.start_task("night", false, at(mon + 1, 3, 40)));
+        CHECK(s.complete_active(at(mon + 1, 4, 10)));
+        CHECK(task_completed_for_day(*d.get_task("night"), day_key(mon)) && !task_completed_for_day(*d.get_task("night"), day_key(mon + 1)));
     }
 
     // The map behind the app: every line closes, none runs behind the title, and a larger window shows the same map

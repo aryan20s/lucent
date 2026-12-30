@@ -115,6 +115,9 @@ public:
     static std::string once_scope(const ActiveSession& session, const std::string& day_bucket);
     // What an approved appeal allows: the page, or the app whatever its window shows.
     static std::string appeal_target(const GuardTarget& target, const std::string& cache_target);
+    // What an appeal allowed for good before pages were listed with the block moves from the cache to the running
+    // block's whitelist, where it can be seen and taken out. True when it did.
+    static bool list_approval(SqliteStore& db, DecisionCache& cache, const ActiveSession& session, const GuardTarget& target);
     // Tier 3 results below this confidence block by default; the user can appeal to Tier 4.
     static constexpr float kTier3UncertainThreshold = 0.70f;
     static constexpr const char* kUncertainCategory = "uncertain";
@@ -149,16 +152,17 @@ public:
     // Coalesces foreground service usage into UsageSpans in RAM. `app` is the exe or package the
     // time is spent in; a span records why it counted, so a change of app or matched rule starts a
     // new one. Returns a finalized span ONLY when switching off a tracked service, changing why it
-    // counts, or across day boundaries.
+    // counts, or across day boundaries. Going away is noticed late: `idle_sec` before it are given back.
     std::optional<UsageSpan> tick_usage_span(int64_t now_epoch_s,
                                              const std::string& day_bucket,
                                              const std::string& device_id,
                                              const std::optional<MatchedService>& matched,
                                              const std::string& app,
                                              bool is_afk,
-                                             bool contextual_exempt);
+                                             bool contextual_exempt,
+                                             int64_t idle_sec = 0);
 
-    std::optional<UsageSpan> finalize_open_span(int64_t now_epoch_s);
+    std::optional<UsageSpan> finalize_open_span(int64_t now_epoch_s, int64_t idle_sec = 0);
 
     const UsageSpan* open_span() const noexcept { return has_open_span_ ? &open_span_ : nullptr; }
     bool is_span_dirty() const noexcept { return span_dirty_; }

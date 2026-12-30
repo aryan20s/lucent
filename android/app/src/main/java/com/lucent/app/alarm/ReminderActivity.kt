@@ -28,7 +28,8 @@ import com.lucent.app.ui.px
 
 /**
  * The reminder screen: shows over the lock screen, repeats the block's warm pad until answered,
- * and offers Start (and open), Start 5 min, Play Sound and Delay 15 min — the desktop reminder.
+ * and offers Start (and open), Start 5 min, Play Sound and Delay 15 min, or After This Block and
+ * Start Now while a strict block runs — the desktop reminder.
  */
 class ReminderActivity : Activity() {
     companion object {
@@ -106,8 +107,16 @@ class ReminderActivity : Activity() {
         val action = { label: String, style: Btn, f: () -> Unit ->
             card.addView(Ui.button(ctx, label, style, ButtonSize.Large) { f() }, Ui.lp().apply { topMargin = px(10) })
         }
-        action(if (r.launchTarget.isEmpty()) "Start Block" else "Start & Open", Btn.Primary) { start(r, false) }
-        action("Start 5 min", Btn.Neutral) { start(r, true) }
+        val busy = LucentCore.busy()?.takeIf { !it.over }
+        if (busy != null) {
+            card.addView(Ui.text(ctx, (if (r.isHabit) "Start Now pauses" else "Start Now ends") + " \u201C${busy.title}\u201D, which has ${busy.minutes} min left",
+                TextType.Small, R.color.text_secondary), Ui.lp().apply { topMargin = px(6) })
+            action("After This Block", Btn.Primary) { afterThis(r) }
+            action("Start Now", Btn.Neutral) { begin(r) { LucentCore.startNow(r) } }
+        } else {
+            action(if (r.launchTarget.isEmpty()) "Start Block" else "Start & Open", Btn.Primary) { start(r, false) }
+            action("Start 5 min", Btn.Neutral) { start(r, true) }
+        }
         action("Play Sound", Btn.Neutral) { PadAudioPlayer.play(r.pad) }
         action("Delay 15 min", Btn.Neutral) { delay(r) }
         stage.addView(card, Ui.lp())
@@ -119,13 +128,25 @@ class ReminderActivity : Activity() {
         }
     }
 
-    private fun start(r: ReminderData, tiny: Boolean) {
+    /** It starts by itself once the running block is over and answered. */
+    private fun afterThis(r: ReminderData) {
         answer()
-        if (!LucentCore.startReminder(r, tiny)) {
-            // A strict block is running: end it first, then this one starts
-            startActivity(Intent(this, MainActivity::class.java)
-                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP)
-                .putExtra("action", "exit").putExtra("then_start", r.json).putExtra("then_tiny", tiny))
+        LucentCore.nAfterThis(r.sourceId, r.isHabit)
+        finishAndNext()
+    }
+
+    private fun start(r: ReminderData, tiny: Boolean) {
+        val busy = LucentCore.busy()
+        when {
+            busy?.over == true -> afterThis(r) // the block that is over is asked about first
+            busy != null && !r.isHabit -> setContentView(build(r)) // a strict block was started meanwhile: ask again
+            else -> begin(r) { LucentCore.startReminder(r, tiny) }
+        }
+    }
+
+    private fun begin(r: ReminderData, startIt: () -> Boolean) {
+        answer()
+        if (!startIt()) { // its block is gone
             finishAndNext()
             return
         }
@@ -166,7 +187,7 @@ class ReminderActivity : Activity() {
 
     private fun finishAndNext() {
         finish()
-        reminder?.let { Reminders.answered(applicationContext, it.id) }
+        reminder?.let { Reminders.answered(applicationContext, it) }
     }
 
     @Deprecated("Deprecated in Java")

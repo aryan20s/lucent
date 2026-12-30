@@ -10,6 +10,7 @@ import android.os.PowerManager
 import com.lucent.app.LucentCore
 import com.lucent.app.MainActivity
 import com.lucent.app.PadAudioPlayer
+import com.lucent.app.PadTuning
 import com.lucent.app.ReminderData
 import com.lucent.app.service.LucentGuardService
 import com.lucent.app.ui.LucentDialog
@@ -58,6 +59,11 @@ object Prompts {
         val r = JSONObject(LucentCore.nOffer(JSONObject().put("present", present).put("away", away).put("place", place)
             .put("asking", busy).put("showing", showing?.optString("kind") ?: "").toString()))
         if (r.optBoolean("drop")) clear(ctx)
+        r.optJSONObject("started")?.let { // it waited for the last block to be over
+            if (!inCall(ctx) && !LucentCore.qaMode) PadAudioPlayer.play(PadTuning.from(it.optJSONObject("pad")))
+            opened(ctx, it.optString("launch"))
+            return
+        }
         if (r.optBoolean("plan")) {
             // Without the app guard nothing covers Lucent itself: Today offers the plan, and there is setting up to do
             if (now - planLeftAt > PLAN_AGAIN_MS && (LucentGuardService.instance != null || !MainActivity.inFront)) showPlan(ctx)
@@ -123,6 +129,7 @@ object Prompts {
         if (action.optString("act") == "none") return
         if (action.optString("act") == "reminder") {
             ReminderData.parse(action.optJSONObject("reminder")?.toString())?.let { r ->
+                LucentCore.nAnswered(r.sourceId, r.isHabit) // the others missed wait for the end of this one
                 if (LucentCore.startReminder(r, false)) opened(ctx, r.launchTarget)
                 else main(ctx) { putExtra("action", "exit").putExtra("then_start", r.json) }
             }
@@ -137,6 +144,7 @@ object Prompts {
             else -> opened(ctx, r.optString("launch"))
         }
         Reminders.dispatch(ctx, ReminderData.list(r.optJSONArray("reminders")?.toString()))
+        if (r.optString("open").isEmpty()) offer(ctx, present = true) // what waited for this answer
     }
 
     private fun main(ctx: Context, extra: Intent.() -> Unit) {

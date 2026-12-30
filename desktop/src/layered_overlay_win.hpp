@@ -103,8 +103,8 @@ public:
     // Visual QA: while enabled, present() keeps a copy of the last frame so it can be saved
     // without reading the screen (which is black on a locked or remote session).
     void set_frame_capture(bool on) { capture_frames_ = on; if (!on) { last_frame_.clear(); last_w_ = last_h_ = 0; } }
-    // Saves the crop (window pixels) of the last presented frame as a BMP, over black.
-    bool save_last_frame_bmp(const std::wstring& path, RECT crop_px) const;
+    // Saves the crop (window pixels) of the last presented frame as a PNG, over black.
+    bool save_last_frame_png(const std::wstring& path, RECT crop_px) const;
     int last_frame_width() const noexcept { return last_w_; }
     int last_frame_height() const noexcept { return last_h_; }
 

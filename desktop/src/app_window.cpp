@@ -91,7 +91,9 @@ bool AppWindow::open_database(const std::string& path) {
     guard_cache_.load_from_store(db_);
     refresh_gemini_key_status();
     audio_muter_.restore(db_.list_muted_apps());
-    sched_.restore_session(now_epoch());
+    ticked_s_ = now_epoch();
+    tick_ms_ = GetTickCount64();
+    sched_.restore_session(ticked_s_);
     reload_cache();
     return true;
 }
@@ -112,6 +114,7 @@ AppWindow::~AppWindow() {
             WTSUnRegisterSessionNotification(hwnd_);
             wts_registered_ = false;
         }
+        if (power_note_) UnregisterSuspendResumeNotification(std::exchange(power_note_, nullptr));
         guard_overlay_.destroy();
         reminder_win_.destroy();
         sightline_.destroy();
@@ -181,7 +184,7 @@ void AppWindow::record_block(const std::string& key, BlockRecord rec) {
     if (!settings_.activity_tracking_enabled || !block_log_.is_new(key, now_s)) return;
     rec.epoch_s = now_s;
     rec.day_bucket = sched_.day_bucket(now_s);
-    if (sched_.session().active) rec.context = sched_.session().title;
+    if (sched_.guarded().active) rec.context = sched_.guarded().title;
     db_.add_block_record(rec);
     if (!in_tray_ && page_ == NavPage::Stats && stats_mode_ == 1) refresh_activity_summary();
 }
@@ -213,9 +216,11 @@ void AppWindow::refresh_progress_summary() {
     const auto acts = db_.list_hour_totals(query_buckets);
     const auto milestones = db_.list_milestone_events(query_buckets);
     const auto spans = db_.list_limit_totals(query_buckets);
-    const int64_t active_elapsed = (sched_.session().active && sched_.session().elapsed_seconds > 0)
-        ? sched_.session().elapsed_seconds
-        : 0;
+    // The running block counts on the day it began
+    int64_t active_elapsed = 0;
+    for (const ActiveSession* s : {&std::as_const(sched_).session(), sched_.held()}) {
+        if (s && s->active && sched_.day_bucket(s->started_epoch_s) == sched_.day_bucket(now_s)) active_elapsed += s->elapsed_seconds;
+    }
     progress_summary_ = ActivityTracker::compute_progress(
         now_s, settings_.daily_reset_hour, opts, sessions, acts, milestones, category_rules_, spans,
         nullptr, active_elapsed);
@@ -254,7 +259,15 @@ void AppWindow::persist_telemetry() {
 void AppWindow::flush_dirty_state(bool finalize_open_intervals) {
     if (!db_.is_open()) return;
     const int64_t now_s = now_epoch();
-    sched_.save_session(now_s, /*force=*/sched_.session().running);
+    sched_.save_session(now_s, /*force=*/sched_.session().active);
+    if (!memory_db_) {
+        save_waiting();
+        const bool writes = finalize_open_intervals || sched_.session().active || telemetry_dirty_ || activity_tracker_.is_dirty() || guard_engine_.is_span_dirty();
+        if (writes && ticked_s_ > last_seen_s_) {
+            last_seen_s_ = ticked_s_;
+            db_.save_app_state("last_seen", std::to_string(last_seen_s_));
+        }
+    }
 
     if (finalize_open_intervals) {
         auto fin_act = activity_tracker_.finalize_current(now_s);
@@ -482,7 +495,7 @@ void AppWindow::show_tray_menu() {
     if (!menu) return;
     AppendMenuW(menu, MF_STRING, kCmdTrayOpen, L"Open Lucent");
     const ActiveSession& s = sched_.session();
-    const PauseState pause = pause_state(s, now_epoch());
+    const PauseState pause = pause_state(s);
     const std::wstring quick = !s.active ? L"Plan Today…" : !s.running && !session_is_locked(s) ? L"Resume Active Block"
                              : session_is_locked(s) ? L"Pause Active Block" : to_wide(pause_label(pause));
     AppendMenuW(menu, MF_STRING | (session_is_locked(s) || (s.active && s.running && !pause.can) ? MF_GRAYED : 0), kCmdTrayQuick, quick.c_str());
@@ -528,11 +541,11 @@ void AppWindow::after_block(bool held, std::function<void()> then) {
 }
 
 void AppWindow::when_unlocked(std::function<void()> then) {
-    after_block(session_is_locked(sched_.session()), std::move(then));
+    after_block(session_is_locked(sched_.guarded()), std::move(then));
 }
 
 void AppWindow::start_session(std::function<bool()> start, const std::string& launch, bool show_today) {
-    after_block(session_is_strict(sched_.session()), [this, start = std::move(start), launch, show_today]() {
+    after_block(session_is_strict(sched_.guarded()), [this, start = std::move(start), launch, show_today]() {
         if (!start()) return;
         if (!launch.empty() && !qa_mode_) PlatformWin::launch_target(launch);
         reload_cache();
@@ -552,13 +565,13 @@ void AppWindow::toggle_pause() {
         open_pause();
         return;
     }
-    sched_.resume(now_epoch());
+    sched_.resume();
     refresh_sightline();
     request_redraw();
 }
 
 void AppWindow::request_quit() {
-    after_block(session_is_strict(sched_.session()), [this]() {
+    after_block(session_is_strict(sched_.guarded()), [this]() {
         if (!settings_.reopen_when_closed) {
             quit_now();
             return;
@@ -591,7 +604,7 @@ int64_t AppWindow::next_reset_s() const {
 }
 
 void AppWindow::quit_for(bool until_tomorrow) {
-    if (session_is_strict(sched_.session())) { // started from a card while the dialog was open
+    if (session_is_strict(sched_.guarded())) { // started from a card while the dialog was open
         request_quit();
         return;
     }
@@ -672,6 +685,9 @@ bool AppWindow::create(HINSTANCE hInstance, int nCmdShow) {
     DwmSetWindowAttribute(hwnd_, 35, &cap, sizeof(cap));
 
     wts_registered_ = WTSRegisterSessionNotification(hwnd_, NOTIFY_FOR_THIS_SESSION) != FALSE;
+    // Computers with Modern Standby tell of sleep only when asked to
+    power_note_ = RegisterSuspendResumeNotification(hwnd_, DEVICE_NOTIFY_WINDOW_HANDLE);
+    if (!qa_mode_ && !memory_db_) starts_with_windows_ = startup::enabled();
 
     // Start zero-hook, zero-cursor-lag Raw Input telemetry with calibrated physical CPI!
     win_tel_.set_mouse_cpi(settings_.mouse_cpi);
@@ -718,10 +734,10 @@ bool AppWindow::create(HINSTANCE hInstance, int nCmdShow) {
     update_window_title();
     request_redraw();
 
-    // Startup catch-up: fire recent missed reminders (<= 60m, e.g. opened at 15:10 for 15:00)
-    // and roll older misses (> 60m or yesterday) calmly into Carryover without popup spam.
-    if (!qa_mode_) {
-        take_missed(sched_.collect_missed_reminders(now_epoch(), 3600));
+    // What was still waiting to be answered, and what came due since Lucent last ran
+    if (!qa_mode_ && !memory_db_) {
+        load_waiting();
+        take_missed(sched_.collect_missed_reminders(now_epoch(), last_seen_s_));
     }
     return true;
 }
@@ -1070,8 +1086,22 @@ void AppWindow::close_modal() {
     request_redraw();
 }
 
+// The computer slept, or Lucent did not run for another reason. The clock may have changed its time zone meanwhile.
+void AppWindow::woke_up(int64_t now_s, int64_t since_s) {
+    _tzset();
+    take_missed(sched_.collect_missed_reminders(now_s, since_s));
+}
+
 void AppWindow::on_one_second_tick() {
     const int64_t now_s = now_epoch();
+    // The real seconds since the last tick. A gap in them is sleep: nothing ran, and nobody was there.
+    constexpr int kAsleepSec = 10;
+    const uint64_t ms = GetTickCount64();
+    const int passed = qa_mode_ || tick_ms_ == 0 ? 1 : static_cast<int>(std::min<uint64_t>((ms - tick_ms_) / 1000, 10ull * 365 * 86400));
+    tick_ms_ = tick_ms_ == 0 ? ms : tick_ms_ + static_cast<uint64_t>(passed) * 1000;
+    const bool asleep = passed >= kAsleepSec;
+    const int64_t since_s = std::exchange(ticked_s_, now_s);
+    if (!qa_mode_ && !memory_db_ && since_s > 0 && (asleep || now_s - since_s >= 55)) woke_up(now_s, since_s);
 
     // A new day starts the daily limits over, whether or not input statistics are on
     if (const std::string today_b = sched_.day_bucket(now_s); telemetry_.day_bucket != today_b) {
@@ -1128,8 +1158,8 @@ void AppWindow::on_one_second_tick() {
             }
             telemetry_dirty_ = true;
         }
-        if (sched_.session().active && sched_.session().running) {
-            ++telemetry_.focus_seconds_today;
+        if (sched_.session().active && sched_.session().running && passed > 0) {
+            telemetry_.focus_seconds_today += asleep ? 1 : passed;
             telemetry_dirty_ = true;
         }
     }
@@ -1156,7 +1186,8 @@ void AppWindow::on_one_second_tick() {
     }
 
     // 4. Scheduler tick (active timer + scheduled clock reminders — always active in tray!)
-    auto res = sched_.tick(1, now_s);
+    auto res = sched_.tick(passed, now_s, asleep ? 1 : passed);
+    take_missed({{}, std::move(res.missed)});
     if (res.soft_block_ended) {
         if (!prompts_on_) play_pad_preview(sched_.session().pad);
         if (modal_ == ModalKind::PauseBlock) close_modal();
@@ -1168,13 +1199,16 @@ void AppWindow::on_one_second_tick() {
 
     // 5. Event-Anchored Habit Trigger: Returning from >15m idle
     const uint32_t idle = PlatformWin::idle_seconds();
-    if (prev_idle_sec_ >= 900 && idle < 10) {
+    if (static_cast<int64_t>(prev_idle_sec_) + (asleep ? passed : 0) >= 900 && idle < 10) {
         auto evs = sched_.fire_anchor_event(TriggerType::IdleReturn15m, now_s);
         if (!evs.empty()) dispatch_reminders(evs);
     }
     prev_idle_sec_ = idle;
 
-    if (prompts_on_ && !qa_mode_) offer_prompts(now_s, idle);
+    if (prompts_on_ && !qa_mode_) {
+        offer_prompts(now_s, idle, passed, asleep);
+        save_waiting();
+    }
     refresh_sightline();
     // Only redraw if visible AND a live readout (Today timer or Stats) changed!
     if (!in_tray_ && (page_ == NavPage::Today || page_ == NavPage::Stats)) {
@@ -1191,7 +1225,7 @@ void AppWindow::on_one_second_tick() {
 }
 
 void AppWindow::dispatch_guard_check(const GuardTarget& tgt) {
-    const ActiveSession& s = sched_.session();
+    const ActiveSession& s = sched_.guarded();
     dispatch_async_gemini_check(GuardEngine::session_context_cluster(s),
                                 s.description, s.tiny_action, tgt);
 }
@@ -1203,7 +1237,7 @@ void AppWindow::sample_activity_and_guard(bool from_win_event) {
     const HWND front = GetForegroundWindow();
     const bool on_shield = front && guard_overlay_.is_visible() && front == guard_overlay_.hwnd();
 
-    guard_cache_.expire_once(sched_.session(), day_b, &db_);
+    guard_cache_.expire_once(sched_.guarded(), day_b, &db_);
     // Offline blocks belong to the running focus block only
     if (!sched_.session().active) {
         offline_blocked_.clear();
@@ -1281,8 +1315,10 @@ void AppWindow::sample_activity_and_guard(bool from_win_event) {
     const bool util_open = (utility_unlock_until_epoch_ > now_s);
     const GuardDecision dec = snap.is_afk
         ? GuardDecision{}
-        : GuardEngine::evaluate(tgt, sched_.session(), rules, eff_used, guard_cache_, util_open,
+        : GuardEngine::evaluate(tgt, sched_.guarded(), rules, eff_used, guard_cache_, util_open,
                                 &offline_blocked_);
+
+    if (dec.source == "helium" && GuardEngine::list_approval(db_, guard_cache_, sched_.guarded(), tgt)) reload_allowed(sched_.guarded().task_id);
 
     // What a block allows is never blocked, but its time counts toward the limit like any other
     const bool block_allows = dec.source == "task-whitelist";
@@ -1293,9 +1329,12 @@ void AppWindow::sample_activity_and_guard(bool from_win_event) {
     }
     set_pending_checkin(checkin_mark > 0 ? svc->id : std::string(), checkin_mark);
 
+    // Away is noticed after some minutes without input, which are given back. After longer than that it was a video
+    // that ended, watched until now.
+    const auto idle = static_cast<int64_t>(PlatformWin::idle_seconds());
     auto finished_span = guard_engine_.tick_usage_span(
         now_s, day_b, db_.device_id(), (checkin_mark > 0 || under_ours) ? std::nullopt : matched_svc, snap.app_exe,
-        snap.is_afk, /*contextual_exempt=*/false);
+        snap.is_afk, /*contextual_exempt=*/false, idle <= settings_.afk_threshold_sec + 15 ? idle : 0);
     if (finished_span.has_value()) {
         db_.add_usage_span(*finished_span);
         refresh_service_usage_cache();
@@ -1392,12 +1431,12 @@ void AppWindow::sample_activity_and_guard(bool from_win_event) {
             sev.domain = site;
             sev.url = snap.url;
             sev.window_title = snap.window_title;
-            sev.task_id = sched_.session().task_id;
+            sev.task_id = sched_.guarded().task_id;
             sev.target_label = label;
-            sev.prompt = GuardEngine::block_prompt(dec, sev.target_label, sched_.session(),
+            sev.prompt = GuardEngine::block_prompt(dec, sev.target_label, sched_.guarded(),
                                                    svc ? svc->checkin_every_sec : 0,
                                                    muted_now ? "Sound is muted." : "");
-            sev.context_cluster = GuardEngine::session_context_cluster(sched_.session());
+            sev.context_cluster = GuardEngine::session_context_cluster(sched_.guarded());
             // Same enriched key evaluate() reads, so an approved appeal's pin actually lifts the block
             sev.cache_target = !dec.cache_target.empty()
                 ? dec.cache_target
@@ -1430,7 +1469,7 @@ void AppWindow::sync_browser_guard_policy() {
     BrowserGuardPolicy pol{};
     pol.enforcement_enabled = settings_.guard_enforcement_enabled;
     pol.utility_unlocked = (utility_unlock_until_epoch_ > now_s);
-    pol.session = sched_.session();
+    pol.session = sched_.guarded();
     pol.used_sec_by_service = service_used_sec_;
     for (auto& [id, used] : pol.used_sec_by_service) used += guard_engine_.open_span_extra_seconds(id, day_b);
     pol.category_rules = rules_in_force();
@@ -1471,9 +1510,9 @@ void AppWindow::process_browser_actions() {
             ev.domain = a.domain;
             ev.window_title = a.window_title;
             ev.target_label = !a.target_label.empty() ? a.target_label : (!a.domain.empty() ? a.domain : "Web Page");
-            ev.context_cluster = a.context.empty() ? GuardEngine::session_context_cluster(sched_.session()) : a.context;
+            ev.context_cluster = a.context.empty() ? GuardEngine::session_context_cluster(sched_.guarded()) : a.context;
             ev.cache_target = a.cache_target;
-            ev.task_id = a.task_id.empty() ? sched_.session().task_id : a.task_id;
+            ev.task_id = a.task_id.empty() ? sched_.guarded().task_id : a.task_id;
             open_guard_appeal_modal(ev);
             PlatformWin::bring_forward(hwnd_); // clicked in the browser, which still has the focus
         } else if (a.action == "blocked") {
@@ -1481,7 +1520,7 @@ void AppWindow::process_browser_actions() {
                          BlockRecord{0, "", 0, "browser", a.target_label, a.window_title, a.source, a.reason, ""});
         } else if (a.action == "ai_check") {
             // The tab as the extension reported it, so the verdict is saved under the key it looks up
-            if (!settings_.guard_enforcement_enabled || !session_guards(sched_.session())) continue;
+            if (!settings_.guard_enforcement_enabled || !session_guards(sched_.guarded())) continue;
             GuardTarget tgt{};
             tgt.app_exe = "browser";
             tgt.window_title = a.window_title;
@@ -1532,19 +1571,12 @@ void AppWindow::refresh_gemini_key_status() {
     gemini_key_available_ = !qa_mode_ && GeminiWinHttp::has_api_key();
 }
 
-bool AppWindow::promote_desktop_app_to_task_whitelist(const std::string& task_id, const std::string& app_exe) {
-    if (task_id.empty() || app_exe.empty() || ActivityTracker::is_browser_exe(app_exe) || app_exe == "browser") {
-        return false;
-    }
-    if (!db_.add_task_allowed_app(task_id, app_exe)) return false;
+void AppWindow::reload_allowed(const std::string& task_id) {
     if (auto updated = db_.get_task(task_id)) {
-        if (sched_.session().active && sched_.session().task_id == task_id) {
-            sched_.session().allowed = updated->allowed;
-        }
+        if (sched_.is_session_task(task_id)) sched_.guarded().allowed = updated->allowed;
     }
     tasks_ = db_.list_tasks();
     sync_browser_guard_policy();
-    return true;
 }
 
 void AppWindow::open_guard_appeal_modal(const GuardShieldEvent& ev) {
@@ -1593,8 +1625,8 @@ void AppWindow::submit_guard_appeal() {
     request_redraw();
 
     const GuardShieldEvent ev = appeal_event_;
-    const std::string ctx = ev.context_cluster.empty() ? GuardEngine::session_context_cluster(sched_.session()) : ev.context_cluster;
-    const std::string description = sched_.session().description, step = sched_.session().tiny_action;
+    const std::string ctx = ev.context_cluster.empty() ? GuardEngine::session_context_cluster(sched_.guarded()) : ev.context_cluster;
+    const std::string description = sched_.guarded().description, step = sched_.guarded().tiny_action;
     const std::string target_desc = !ev.url.empty()
         ? (ev.url + (ev.window_title.empty() ? "" : (" (" + ev.window_title + ")")))
         : (!ev.domain.empty() ? (ev.domain + " - " + ev.window_title) : (ev.app_exe + " - " + ev.window_title));
@@ -1640,7 +1672,7 @@ void AppWindow::dispatch_async_gemini_check(const std::string& ctx, const std::s
     // Describe the page as the user sees it (cleaned title, no browser name), not the raw window
     const std::string url_or_app = !etgt.url.empty() ? etgt.url : (!etgt.domain.empty() ? etgt.domain : etgt.app_exe);
     const std::string title = etgt.window_title;
-    const std::string active_task_id = sched_.session().task_id;
+    const std::string active_task_id = sched_.guarded().task_id;
     HWND target_hwnd = hwnd_;
 
     std::thread([inbox = ai_, target_hwnd, ctx, description, step, tgt, active_task_id, url_or_app, title, target_key, norm]() {
@@ -1707,11 +1739,12 @@ void AppWindow::approve_appeal(const PendingAppealResult& res) {
     tgt.domain = ev.domain;
     tgt.url = ev.url;
     tgt.window_title = ev.window_title;
-    // For good, an app joins the task's allowed apps. Otherwise the app is pinned, whatever its window shows; of a
-    // website only this page.
-    const bool listed = res.always && !GuardEngine::is_web_target(tgt) && promote_desktop_app_to_task_whitelist(ev.task_id, ev.app_exe);
-    const std::string once = res.always ? std::string() : GuardEngine::once_scope(sched_.session(), sched_.day_bucket(now_epoch()));
-    guard_cache_.pin_allow(ev.context_cluster, listed ? ev.cache_target : GuardEngine::appeal_target(tgt, ev.cache_target), "helium", 0.94f, &db_, once);
+    // For good, it joins the task's allowed apps and sites, the one place it is kept: taken out there, it is judged
+    // again. Otherwise the app is pinned, whatever its window shows. Of a website, only this page either way.
+    const bool web = GuardEngine::is_web_target(tgt), listed = res.always && db_.allow_for_task(ev.task_id, tgt);
+    const std::string once = res.always ? std::string() : GuardEngine::once_scope(sched_.guarded(), sched_.day_bucket(now_epoch()));
+    if (listed) reload_allowed(ev.task_id);
+    else guard_cache_.pin_allow(ev.context_cluster, GuardEngine::appeal_target(tgt, ev.cache_target), "helium", 0.94f, &db_, once);
 
     if (!ev.app_exe.empty() && ev.app_exe != "browser") audio_muter_.unmute_app(ev.app_exe);
     if (guard_overlay_.is_visible()) guard_overlay_.dismiss();
@@ -1726,7 +1759,7 @@ void AppWindow::approve_appeal(const PendingAppealResult& res) {
         return;
     }
     leave_appeal();
-    show_toast(listed ? L"Always allowed: " + to_wide(ev.app_exe) + L" was added to the task’s allowed apps"
+    show_toast(listed ? L"Always allowed: " + (web ? std::wstring(L"this page") : to_wide(ev.app_exe)) + L" was added to the block’s allowed apps and sites"
                : res.always ? std::wstring(L"Always allowed") : L"Allowed " + until);
 }
 
@@ -1913,10 +1946,11 @@ bool AppWindow::step_animations(float dt) {
 void AppWindow::dispatch_reminders(const std::vector<ReminderEvent>& evs) {
     if (evs.empty()) return;
     for (const auto& ev : evs) {
-        // A habit due again while it still waits to be answered is asked once
-        const auto same = [&](const ReminderEvent& r) { return ev.is_habit && r.is_habit && r.source_id == ev.source_id; };
+        // A block or habit due again while it still waits to be answered is asked once
+        const auto same = [&](const ReminderEvent& r) { return same_source(r, ev); };
         if (reminder_win_.is_visible() && same(reminder_win_.current())) continue;
         std::erase_if(pending_reminders_, same);
+        std::erase_if(missed_, same);
         pending_reminders_.push_back(ev);
     }
     if (!reminder_win_.is_visible()) {
@@ -1926,56 +1960,48 @@ void AppWindow::dispatch_reminders(const std::vector<ReminderEvent>& evs) {
 
 void AppWindow::show_next_queued_reminder() {
     if (reminder_win_.is_visible() || plan_cover_ || quitting_) return; // Plan Today is answered first
+    if (prompts_on_ && !pending_reminders_.empty() && sched_.session().active && sched_.session().soft_ended) return prompt_block_end(); // so is a block that is over
+    const int64_t now_s = now_epoch();
     while (!pending_reminders_.empty()) {
         ReminderEvent ev = pending_reminders_.front();
         pending_reminders_.pop_front();
         // Queued behind another reminder while the user started this block themselves
         if (!ev.is_habit && sched_.is_session_task(ev.source_id)) continue;
-        reminder_win_.show_reminder(ev, settings_.fullscreen_breakthrough);
+        if (!ev.is_habit && !ev.source_id.empty()) { // or finished or deleted it
+            const auto t = db_.get_task(ev.source_id);
+            if (!t || task_completed_for_day(*t, sched_.day_bucket(now_s))) continue;
+        }
+        if (std::any_of(after_this_.begin(), after_this_.end(), [&](const ReminderEvent& r) { return same_source(r, ev); })) continue;
+        // While a strict block runs: what Start Now does to it
+        const ActiveSession& s = sched_.guarded();
+        std::wstring running;
+        if (session_is_strict(s)) {
+            running = std::wstring(ev.is_habit ? L"Start Now pauses “" : L"Start Now ends “") + to_wide(s.title) + L"”, which has " +
+                      to_wide(dur_text(std::max(1, (s.remaining_seconds + 59) / 60))) + L" left";
+        }
+        reminder_win_.show_reminder(ev, settings_.fullscreen_breakthrough, /*immediate_anim=*/false, to_wide(reminder_when(ev, now_s)), running);
         return;
     }
 }
 
 void AppWindow::handle_reminder_action(const ReminderEvent& ev, ReminderAction act) {
     const int64_t now_s = now_epoch();
-    if (act == ReminderAction::StartAndLaunch || act == ReminderAction::Just5Min) {
-        const bool tiny = (act == ReminderAction::Just5Min);
-        if (!ev.is_habit && !ev.source_id.empty() && db_.get_task(ev.source_id).has_value()) {
-            start_task_session(ev.source_id, tiny, ev.launch_target);
+    const ActiveSession& s = sched_.session();
+    if (act != ReminderAction::Reschedule15m) {
+        if (act == ReminderAction::AfterThis || (prompts_on_ && s.active && s.soft_ended)) {
+            add_once(after_this_, ev); // the block that is over is asked about first
+        } else if (act != ReminderAction::StartNow && !ev.is_habit && session_is_strict(sched_.guarded())) {
+            pending_reminders_.push_front(ev); // a strict block was started while the card was up: ask again
         } else {
-            start_session([this, ev, tiny]() {
-                return sched_.start_ad_hoc(ev.title, ev.tiny_action, ev.launch_target, ev.bucket,
-                                           ev.strictness, ev.duration_minutes, ev.pad, tiny, now_epoch(),
-                                           ev.is_habit ? "habit" : "ad_hoc",
-                                           ev.is_habit ? ev.trigger_reason : "");
-            }, ev.launch_target);
+            start_reminder(ev, act == ReminderAction::Just5Min, act == ReminderAction::StartNow);
         }
-    } else if (act == ReminderAction::Reschedule15m) {
+    } else {
         if (!ev.is_habit && !ev.source_id.empty()) {
-            db_.increment_task_snooze(ev.source_id, sched_.day_bucket(now_s));
-            auto t = db_.get_task(ev.source_id);
-            if (t.has_value()) {
-                const int64_t at = now_s + 15 * 60;
-                const std::string at_day = day_key(local_day_of(at));
-                const std::string at_hhmm = hhmm_of(static_cast<int>((at - local_epoch_at(local_day_of(at), 0)) / 60));
-                if (task_is_repeating(*t)) {
-                    // Only today's start moves; the other days keep their usual time
-                    if (const auto occ = sched_.occurrence_for_day(*t, now_s)) {
-                        const std::string series = day_key(occ->series_day);
-                        std::erase_if(t->exceptions, [&](const TaskException& x) { return x.series_day == series; });
-                        t->exceptions.push_back({series, false, at_day, at_hhmm, occ->duration_min});
-                    }
-                } else {
-                    t->start_date = at_day;
-                    t->start_time = at_hhmm;
-                    t->scheduled_epoch_s = 0;
-                }
-                db_.upsert_task(*t);
-                if (t->snooze_count == 2 && !session_is_locked(sched_.session())) {
-                    restore_from_tray();
-                    open_modal(ModalKind::BarrierTriage);
-                    adjust_task_id_ = t->id;
-                }
+            const auto t = sched_.delay_task(ev.source_id, 15, now_s);
+            if (t && t->snooze_count == 2 && !session_is_strict(sched_.guarded())) {
+                restore_from_tray();
+                open_modal(ModalKind::BarrierTriage);
+                adjust_task_id_ = t->id;
             }
             reload_cache();
         } else if (ev.is_habit) {
@@ -1983,6 +2009,19 @@ void AppWindow::handle_reminder_action(const ReminderEvent& ev, ReminderAction a
         }
     }
     show_next_queued_reminder();
+}
+
+bool AppWindow::start_reminder(const ReminderEvent& ev, bool tiny, bool over_strict) {
+    const int64_t now_s = now_epoch();
+    const bool task = !ev.is_habit && !ev.source_id.empty();
+    if (task && sched_.is_session_task(ev.source_id)) return true;
+    const bool ok = task ? sched_.start_task(ev.source_id, tiny, now_s, over_strict)
+                         : sched_.start_ad_hoc(ev.title, ev.tiny_action, ev.launch_target, ev.bucket, ev.strictness, ev.duration_minutes, ev.pad,
+                                               tiny, now_s, ev.is_habit ? "habit" : "ad_hoc", ev.is_habit ? ev.trigger_reason : "");
+    if (!ok) return false;
+    if (!ev.launch_target.empty() && !qa_mode_) PlatformWin::launch_target(ev.launch_target);
+    reload_cache();
+    return true;
 }
 
 LRESULT CALLBACK AppWindow::wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
@@ -2096,28 +2135,20 @@ LRESULT AppWindow::handle_message(UINT msg, WPARAM wp, LPARAM lp) {
     }
     case WM_POWERBROADCAST:
         if (wp == PBT_APMSUSPEND) {
-            suspend_tick_ms_ = GetTickCount64();
-            flush_dirty_state(/*finalize_open_intervals=*/true);
+            if (!qa_mode_) flush_dirty_state(/*finalize_open_intervals=*/true);
             return TRUE;
         }
         if (wp == PBT_APMRESUMEAUTOMATIC || wp == PBT_APMRESUMESUSPEND) {
-            const uint64_t now_ms = GetTickCount64();
-            const int64_t sleep_sec = (suspend_tick_ms_ > 0 && now_ms >= suspend_tick_ms_)
-                ? static_cast<int64_t>((now_ms - suspend_tick_ms_) / 1000ULL)
-                : 0;
-            suspend_tick_ms_ = 0;
-            const int64_t now_s = now_epoch();
-            if (end_off_duty_if_over(settings_, sched_.day_bucket(now_s))) persist_settings();
-            const auto pres = sched_.handle_power_resume(sleep_sec, now_s);
-            take_missed(pres.missed);
-            if (pres.closed_stale_session) {
-                show_toast(L"The block ended while the computer slept");
-            } // a short sleep pauses the session, which the Today hero already shows (Paused)
+            if (!qa_mode_) on_one_second_tick(); // it finds the gap, whether or not Windows told of the sleep
             refresh_sightline();
             request_redraw();
             return TRUE;
         }
         return DefWindowProcW(hwnd_, msg, wp, lp);
+    case WM_TIMECHANGE: // also another time zone
+        _tzset();
+        reload_cache();
+        return 0;
     case WM_WTSSESSION_CHANGE:
         if (wp == WTS_SESSION_UNLOCK) {
             auto evs = sched_.fire_anchor_event(TriggerType::PcUnlock, now_epoch());

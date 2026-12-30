@@ -150,7 +150,7 @@ void AppWindow::apply_waiting_changes(int64_t now_s) {
         reclassify_and_refresh();
     }
     if (count_idle_.due_s > 0 && count_idle_.due_s <= now_s) set_count_idle({count_idle_.later, {}, 0});
-    if (session_is_strict(sched_.session())) return; // a strict block goes first
+    if (session_is_strict(sched_.guarded())) return; // a strict block goes first
     const auto due = [&](int64_t AppSettings::* at) {
         return settings_.*at > 0 && settings_.*at <= now_s && std::exchange(settings_.*at, 0) > 0;
     };
