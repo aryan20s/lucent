@@ -104,6 +104,8 @@ void AppWindow::cycle_modal_field(bool reverse) {
         if (comp_limited_ && in_limit_mins_ != L"0") order.push_back(TextFieldId::LimitMins);
     } else if (modal_ == ModalKind::CountIdle) {
         add_rules();
+    } else if (modal_ == ModalKind::Terminals) {
+        order = {TextFieldId::TerminalApps, TextFieldId::TerminalShells};
     } else if (modal_ == ModalKind::GuardAppeal) {
         order = {TextFieldId::AppealReason};
     }
@@ -197,7 +199,7 @@ std::wstring AppWindow::validate_active_modal(TextFieldId* field) const {
         if (on && on->bucket == LifeBucket::Work && typed_steps().empty()) return L"Write the first 5-minute step.";
     } else if (modal_ == ModalKind::PauseBlock) {
         at = TextFieldId::PauseNote;
-        if (first_step(PlatformWin::to_utf8(in_pause_note_)).empty()) return L"Write where to pick this up again.";
+        if (!session_is_gentle(sched_.session()) && first_step(PlatformWin::to_utf8(in_pause_note_)).empty()) return L"Write where to pick this up again.";
     } else if (modal_ == ModalKind::EmergencyExit && exit_tab_ == 1) {
         at = TextFieldId::ExitReason;
         if (text::trim_ascii(PlatformWin::to_utf8(in_exit_reason_)).size() < 4) return L"Add a short reason for ending the block.";
@@ -213,6 +215,12 @@ std::wstring AppWindow::validate_active_modal(TextFieldId* field) const {
         } catch (...) {
             return L"Enter a numeric mouse sensitivity between 100 and 30000 DPI.";
         }
+    } else if (modal_ == ModalKind::Terminals) {
+        const terminals::Lists typed = typed_terminals();
+        at = TextFieldId::TerminalApps;
+        if (const std::string p = terminals::problem(typed.terminals); !p.empty()) return to_wide(p);
+        at = TextFieldId::TerminalShells;
+        if (const std::string p = terminals::problem(typed.shells); !p.empty()) return to_wide(p);
     } else if (modal_ == ModalKind::CountIdle) {
         const RulesProblem rp = rule_fields_problem(&at);
         if (!rp.message.empty()) return to_wide(rp.message);
@@ -383,6 +391,11 @@ void AppWindow::submit_active_modal() {
         set_count_idle(list);
         close_modal();
         if (list.due_s > 0) show_toast(L"What you took out keeps counting until " + starts_label(list.due_s));
+    } else if (modal_ == ModalKind::Terminals) {
+        const terminals::Config c = terminals::edit(terminals_, typed_terminals(), category_rules_, rule_windows_, now_epoch(), settings_.daily_reset_hour);
+        set_terminals(c);
+        close_modal();
+        if (c.due_s > 0) show_toast(L"Your limits need this, so it changes " + starts_label(c.due_s));
     } else if (modal_ == ModalKind::EditCategoryRule) {
         CategoryRule r = rule_from_form();
         if (r.id.empty()) r.id = SqliteStore::generate_id("cr");

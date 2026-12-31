@@ -1231,6 +1231,13 @@ float AppWindow::draw_page_settings(D2D1_RECT_F view, float y) {
             draw_mid(count_idle_names_, names_l + kGapItem, mid, r - bw - kGapItem, fmt_body_right_.Get(), kTextSecondary);
             draw_button(D2D1::RectF(r - bw, mid - kRowBtnH * 0.5f, r, mid + kRowBtnH * 0.5f), L"Choose…", "st_idle", kBtn, [this]() { open_modal(ModalKind::CountIdle); });
         }},
+        {L"", false, "", {}, [this](float l, float mid, float r) {
+            const float bw = button_w(L"Choose…"), names_l = r - bw - std::min(300.0f, (r - l) * 0.4f);
+            if (terminals_.due_s > 0) draw_two_lines(l, mid, names_l, L"Programs in terminals", {}, kTextSecondary, L"Changes " + starts_label(terminals_.due_s));
+            else draw_mid(L"Programs in terminals", l, mid, names_l, fmt_body_.Get(), kTextPrimary);
+            draw_mid(terminal_names_, names_l + kGapItem, mid, r - bw - kGapItem, fmt_body_right_.Get(), kTextSecondary);
+            draw_button(D2D1::RectF(r - bw, mid - kRowBtnH * 0.5f, r, mid + kRowBtnH * 0.5f), L"Choose…", "st_term", kBtn, [this]() { open_modal(ModalKind::Terminals); });
+        }},
         waits(L"Enforce limits and focus blocking", settings_.guard_enforcement_enabled, "st_grd", &AppSettings::guard_off_at, [this]() {
             const bool turn_on = !settings_.guard_enforcement_enabled;
             after_block(!turn_on && session_is_locked(sched_.guarded()), [this, turn_on]() {

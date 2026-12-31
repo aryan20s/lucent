@@ -1,6 +1,7 @@
 #include "lucent/scheduler.hpp"
 #include "lucent/gemini_client.hpp"
 #include "lucent/pad_synth.hpp"
+#include "lucent/rule_match.hpp"
 #include "lucent/text_util.hpp"
 
 #include <algorithm>
@@ -173,6 +174,7 @@ std::string session_json(const ActiveSession& s) {
     str("except_title", s.allowed.not_title);
     str("except_url", s.allowed.not_url);
     str("except_package", s.allowed.not_package);
+    str("allow_all", rule_match::all_to_text(s.allowed.all));
     num("bucket", static_cast<int>(s.bucket));
     num("strict", static_cast<int>(s.strictness));
     num("total", s.total_seconds);
@@ -220,7 +222,8 @@ ActiveSession session_from_json(const std::string& j) {
     s.launch_target = str("launch");
     s.used_start = str("used_start");
     s.allowed = MatchRules{str("allow_exe"), str("allow_title"), str("allow_url"), str("allow_package"),
-                           str("except_exe"), str("except_title"), str("except_url"), str("except_package")};
+                           str("except_exe"), str("except_title"), str("except_url"), str("except_package"),
+                           rule_match::all_from_text(str("allow_all"))};
     s.bucket = static_cast<LifeBucket>(std::clamp(static_cast<int>(num("bucket")), 0, 3));
     s.strictness = static_cast<Strictness>(std::clamp(static_cast<int>(num("strict", 1)), 1, 4));
     s.total_seconds = static_cast<int>(num("total"));
@@ -259,7 +262,7 @@ std::string habit_reason(const HabitTrigger& h) {
 void advance_pause(ActiveSession& s, int dt) noexcept {
     if (!s.active || dt <= 0) return;
     if (!s.running && !s.soft_ended) s.paused_sec += dt;
-    s.pause_left_sec = std::max(0, s.pause_left_sec - dt); // at 0 blocking is back
+    if (s.pause_left_sec < kOpenPauseSec) s.pause_left_sec = std::max(0, s.pause_left_sec - dt); // at 0 blocking is back
     s.pause_wait_sec = std::max(0, s.pause_wait_sec - dt);
 }
 
@@ -482,14 +485,18 @@ bool SchedulerEngine::start_ad_hoc(
 bool SchedulerEngine::pause_for(int minutes) noexcept {
     if (!pause_state(session_).can) return false;
     session_.running = false;
-    ++session_.pauses_used;
     session_.paused_sec = 0;
+    if (session_is_gentle(session_)) {
+        session_.pause_left_sec = minutes > 0 ? std::min(minutes, 24 * 60) * 60 : kOpenPauseSec;
+        return true;
+    }
+    ++session_.pauses_used;
     session_.pause_left_sec = std::clamp(minutes, 1, kMaxPauseMinutes) * 60;
     return true;
 }
 
 void SchedulerEngine::end_pause() noexcept {
-    if (session_.paused_sec > 0) session_.pause_wait_sec = session_.paused_sec;
+    if (session_.paused_sec > 0 && !session_is_gentle(session_)) session_.pause_wait_sec = session_.paused_sec;
     session_.paused_sec = session_.pause_left_sec = 0;
 }
 
@@ -510,6 +517,7 @@ void SchedulerEngine::shorten_to(int secs) noexcept {
 }
 
 std::string pause_label(const PauseState& p) {
+    if (!p.limited) return "Pause";
     if (p.left <= 0) return "No Pauses Left";
     if (p.wait_sec > 0) return "Pause in " + std::to_string((p.wait_sec + 59) / 60) + " min";
     return "Pause (" + std::to_string(p.left) + " left)";

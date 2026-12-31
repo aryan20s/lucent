@@ -193,32 +193,52 @@ data class PlanItem(
 /** What to do now: a block of today ([timed]) or something waiting. [when]: "missed at 14:00", "due today". */
 data class NextUp(val item: PlanItem, val timed: Boolean, val whenText: String)
 
+/** A combination: what all of its filled fields match. */
+data class MatchAll(val exe: String = "", val title: String = "", val url: String = "", val pkg: String = "") {
+    val isEmpty: Boolean get() = exe.isBlank() && title.isBlank() && url.isBlank() && pkg.isBlank()
+
+    companion object {
+        const val MAX = 6 // rule_match::kMaxAll
+
+        /** As the core writes them: one a line, its fields apart by U+001F. */
+        fun toText(all: List<MatchAll>): String = all.joinToString("\n") { listOf(it.exe, it.title, it.url, it.pkg).joinToString("\u001F") }
+
+        fun fromText(s: String): List<MatchAll> = s.split('\n').filter { it.isNotEmpty() }.map { line ->
+            val f = line.split('\u001F')
+            MatchAll(f[0], f.getOrElse(1) { "" }, f.getOrElse(2) { "" }, f.getOrElse(3) { "" })
+        }
+    }
+}
+
 /** What a limit, a whitelist or a category matches, and what it leaves out, by kind. One matcher in the core reads it. */
 data class MatchRules(
     val exe: String = "", val title: String = "", val url: String = "", val pkg: String = "",
-    val notExe: String = "", val notTitle: String = "", val notUrl: String = "", val notPkg: String = ""
+    val notExe: String = "", val notTitle: String = "", val notUrl: String = "", val notPkg: String = "",
+    val all: List<MatchAll> = emptyList()
 ) {
     /** Match and except of each kind, in dialog order. */
     fun fields(): List<String> = listOf(exe, notExe, title, notTitle, url, notUrl, pkg, notPkg)
 
-    val isEmpty: Boolean get() = fields().all { it.isEmpty() }
+    val isEmpty: Boolean get() = fields().all { it.isEmpty() } && all.all { it.isEmpty }
 
     fun toJson(): JSONObject = JSONObject().put("exe", exe).put("title", title).put("url", url).put("package", pkg)
         .put("not_exe", notExe).put("not_title", notTitle).put("not_url", notUrl).put("not_package", notPkg)
+        .put("all", MatchAll.toText(all))
 
     companion object {
-        fun of(f: List<String>) = MatchRules(f[0], f[2], f[4], f[6], f[1], f[3], f[5], f[7])
+        fun of(f: List<String>, all: List<MatchAll>) = MatchRules(f[0], f[2], f[4], f[6], f[1], f[3], f[5], f[7], all)
 
         fun from(o: JSONObject?) = if (o == null) MatchRules() else MatchRules(
             o.optString("exe"), o.optString("title"), o.optString("url"), o.optString("package"),
-            o.optString("not_exe"), o.optString("not_title"), o.optString("not_url"), o.optString("not_package"))
+            o.optString("not_exe"), o.optString("not_title"), o.optString("not_url"), o.optString("not_package"), MatchAll.fromText(o.optString("all")))
     }
 }
 
-/** Rules checked while they are edited: the field to fix and why, or the 7-day preview. */
+/** Rules checked while they are edited: the field to fix and why, or the 7-day preview. [problemSet]: the combination it is in, or -1. */
 data class RulesCheck(
     val problemField: String, val problemInExclude: Boolean, val problem: String,
-    val totalSec: Long, val rows: List<Pair<String, Long>>, val excludedSec: Long, val excludedRows: List<Pair<String, Long>>
+    val totalSec: Long, val rows: List<Pair<String, Long>>, val excludedSec: Long, val excludedRows: List<Pair<String, Long>>,
+    val problemSet: Int = -1
 )
 
 data class RecentApp(val app: String, val seconds: Long) {
@@ -275,6 +295,7 @@ data class SessionState(
     val pauseLabel: String = "",   // "Pause (2 left)"
     val pauseProblem: String = "", // why it cannot be paused now
     val pausesLeft: Int = 0,
+    val pauseLimited: Boolean = true, // a Gentle block pauses as often and as long as one likes
     val heldTitle: String = "", // the block on hold while this habit runs
     val heldTask: String = "",
     val guardStrict: Int = 0    // how strict the block is whose blocking is on, this one or the one on hold
@@ -303,7 +324,7 @@ data class SessionState(
             o.optInt("remaining"), o.optInt("total"), o.optInt("elapsed"), PadTuning.from(o.optJSONObject("pad")),
             (o.optJSONArray("checklist") ?: JSONArray()).let { a -> (0 until a.length()).map { i -> a.getJSONObject(i).let { Check(it.optString("text"), it.optBoolean("done")) } } },
             o.optInt("next", -1), o.optBoolean("can_cancel"),
-            o.optString("pause_label"), o.optString("pause_problem"), o.optInt("pauses_left"), o.optString("held_title"), o.optString("held_task"), o.optInt("guard_strict")
+            o.optString("pause_label"), o.optString("pause_problem"), o.optInt("pauses_left"), o.optBoolean("pause_limited", true), o.optString("held_title"), o.optString("held_task"), o.optInt("guard_strict")
         )
     }
 }
@@ -601,7 +622,7 @@ object LucentCore {
             return (0 until arr.length()).map { arr.getJSONObject(it).let { r -> r.optString("text") to r.optLong("sec") } }
         }
         return RulesCheck(o.optString("field"), o.optBoolean("exclude"), o.optString("message"),
-            o.optLong("total_sec"), rows("rows"), o.optLong("excluded_sec"), rows("excluded_rows"))
+            o.optLong("total_sec"), rows("rows"), o.optLong("excluded_sec"), rows("excluded_rows"), o.optInt("set", -1))
     }
 
     fun recentApps(): List<RecentApp> = objects(nRecentApps()).map { RecentApp(it.optString("app"), it.optLong("sec")) }

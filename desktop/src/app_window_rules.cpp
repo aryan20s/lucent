@@ -45,6 +45,29 @@ std::string MatchRules::* const kRuleMembers[8] = {
     &MatchRules::exe, &MatchRules::not_exe, &MatchRules::title, &MatchRules::not_title,
     &MatchRules::url, &MatchRules::not_url, &MatchRules::package, &MatchRules::not_package};
 
+constexpr int kFirstSetField = static_cast<int>(TextFieldId::RuleSet0);
+constexpr int kSetParts = 4;
+struct SetPart {
+    MatchKind kind;
+    const wchar_t* word;
+    std::string MatchAll::* member;
+};
+constexpr SetPart kSetPartsOf[kSetParts] = {
+    {MatchKind::Exe, L"app", &MatchAll::exe}, {MatchKind::Title, L"title", &MatchAll::title},
+    {MatchKind::Url, L"URL", &MatchAll::url}, {MatchKind::Package, L"package", &MatchAll::package}};
+
+constexpr TextFieldId set_field(size_t set, int part) noexcept { return static_cast<TextFieldId>(kFirstSetField + static_cast<int>(set) * kSetParts + part); }
+// The combination a field is in, or -1.
+int set_of(TextFieldId id) noexcept {
+    const int i = static_cast<int>(id) - kFirstSetField;
+    return i >= 0 && i < static_cast<int>(rule_match::kMaxAll) * kSetParts ? i / kSetParts : -1;
+}
+bool is_terminal_field(TextFieldId id) noexcept { return id == TextFieldId::TerminalApps || id == TextFieldId::TerminalShells; }
+
+bool is_blank(const std::array<std::wstring, 4>& set) {
+    return std::all_of(set.begin(), set.end(), [](const std::wstring& s) { return s.find_first_not_of(L" \t") == std::wstring::npos; });
+}
+
 constexpr int kSuggestRows = 7;
 constexpr float kSuggestRowH = 32.0f;
 
@@ -60,10 +83,15 @@ std::pair<size_t, size_t> entry_at(const std::wstring& list, size_t caret) {
 
 bool AppWindow::is_rule_field(TextFieldId id) noexcept {
     const int i = static_cast<int>(id) - kFirstRuleField;
-    return i >= 0 && i < 8;
+    return (i >= 0 && i < 8) || set_of(id) >= 0 || is_terminal_field(id);
 }
 
 std::wstring* AppWindow::rule_field_buffer(TextFieldId id) {
+    if (is_terminal_field(id)) return &in_terminals_[id == TextFieldId::TerminalApps ? 0 : 1];
+    if (const int set = set_of(id); set >= 0) {
+        const size_t part = static_cast<size_t>((static_cast<int>(id) - kFirstSetField) % kSetParts);
+        return static_cast<size_t>(set) < in_rule_sets_.size() ? &in_rule_sets_[static_cast<size_t>(set)][part] : nullptr;
+    }
     return is_rule_field(id) ? &in_rules_[static_cast<size_t>(static_cast<int>(id) - kFirstRuleField)] : nullptr;
 }
 
@@ -73,7 +101,11 @@ void AppWindow::set_rule_fields(const MatchRules& r) {
         in_rules_[i] = to_wide(r.*kRuleMembers[i]);
         if (!in_rules_[i].empty()) rule_rows_ = static_cast<uint8_t>(rule_rows_ | (1u << (i / 2)));
     }
-    if (rule_rows_ == 0) rule_rows_ = 0b0001; // nothing yet: start with the Windows apps row
+    in_rule_sets_.clear();
+    for (const MatchAll& c : r.all) {
+        if (in_rule_sets_.size() < rule_match::kMaxAll) in_rule_sets_.push_back({to_wide(c.exe), to_wide(c.title), to_wide(c.url), to_wide(c.package)});
+    }
+    if (rule_rows_ == 0 && in_rule_sets_.empty()) rule_rows_ = 0b0001; // nothing yet: start with the Windows apps row
     rules_key_.clear();
 }
 
@@ -81,6 +113,11 @@ MatchRules AppWindow::rule_fields() const {
     MatchRules r;
     for (size_t i = 0; i < 8; ++i) {
         if (rule_rows_ & (1u << (i / 2))) r.*kRuleMembers[i] = PlatformWin::to_utf8(in_rules_[i]);
+    }
+    for (const auto& set : in_rule_sets_) {
+        MatchAll c;
+        for (size_t i = 0; i < kSetParts; ++i) c.*kSetPartsOf[i].member = PlatformWin::to_utf8(set[i]);
+        r.all.push_back(std::move(c));
     }
     return rule_match::tidy(r);
 }
@@ -91,6 +128,9 @@ std::vector<TextFieldId> AppWindow::shown_rule_fields() const {
         if (!(rule_rows_ & (1u << k))) continue;
         out.push_back(rule_field(k, false));
         out.push_back(rule_field(k, true));
+    }
+    for (size_t i = 0; i < in_rule_sets_.size(); ++i) {
+        for (int part = 0; part < (in_rule_sets_[i][3].empty() ? 3 : 4); ++part) out.push_back(set_field(i, part));
     }
     return out;
 }
@@ -103,6 +143,7 @@ RulesProblem AppWindow::rule_fields_problem(TextFieldId* field) const {
         // Two rules for one thing would leave it to their order which limit counts. Asked every frame, worked out once.
         std::string key = editing_id_;
         for (const auto member : kRuleMembers) key += '\x1F' + r.*member;
+        key += '\x1F' + rule_match::all_to_text(r.all);
         if (key != clash_key_) {
             clash_key_ = key;
             const categories::Clash c = categories::clash(category_rules_, r, editing_id_, rule_windows_);
@@ -111,7 +152,11 @@ RulesProblem AppWindow::rule_fields_problem(TextFieldId* field) const {
         }
         p = clash_problem_;
     }
-    if (field && !p.message.empty()) {
+    // Empty combinations are left out of `r`: back to the one on the screen
+    for (int i = 0; p.set >= 0 && i <= p.set && i < static_cast<int>(in_rule_sets_.size()); ++i) if (is_blank(in_rule_sets_[static_cast<size_t>(i)])) ++p.set;
+    if (field && !p.message.empty() && p.set >= 0) {
+        *field = set_field(static_cast<size_t>(p.set), kind_index(p.field));
+    } else if (field && !p.message.empty()) {
         const int k = kind_index(p.field);
         const auto shown = shown_rule_fields();
         *field = k >= 0 ? rule_field(k, p.exclude) : (shown.empty() ? TextFieldId::None : shown.front());
@@ -142,6 +187,7 @@ void AppWindow::refresh_rules_state() {
         key += '\x1F';
         if (rule_rows_ & (1u << (i / 2))) key += PlatformWin::to_utf8(in_rules_[i]);
     }
+    for (const auto& set : in_rule_sets_) for (const auto& s : set) key += '\x1E' + PlatformWin::to_utf8(s);
     if (key == rules_key_) return;
     rules_key_ = key;
     rules_problem_ = rule_fields_problem();
@@ -177,9 +223,10 @@ float AppWindow::draw_rules_editor(float l, float y, float r) {
         draw_mid(L"except", l, y + kButtonH * 0.5f, l + kExceptW - kGapTight, fmt_small_right_.Get(), kTextSecondary);
         draw_rule_input(D2D1::RectF(l + kExceptW, y, r, y + xh), rule_field(k, true), L"None");
         y += xh;
-        if (rules_problem_.field == row.kind && !(typing_app && row.kind == MatchKind::Exe)) y = form_error(l, y, r, problem);
+        if (rules_problem_.set < 0 && rules_problem_.field == row.kind && !(typing_app && row.kind == MatchKind::Exe)) y = form_error(l, y, r, problem);
     }
-    if (rule_rows_ != (modal_ == ModalKind::CountIdle ? 0b0111 : 0b1111)) {
+    y = draw_rule_sets(l, y, r, first);
+    if (in_rule_sets_.size() < rule_match::kMaxAll || rule_rows_ != (modal_ == ModalKind::CountIdle ? 0b0111 : 0b1111)) {
         if (!first) y += kGapCard;
         else if (whitelist) y = form_label(l, y, r, L"Allowed apps and sites");
         const D2D1_RECT_F ar = D2D1::RectF(l, y, l + button_w(L"Add Match ▾"), y + kButtonH);
@@ -188,6 +235,40 @@ float AppWindow::draw_rules_editor(float l, float y, float r) {
     }
     // An optional whitelist with only exclusions: told here, since nothing else in the dialog would
     return whitelist && rules_problem_.field == MatchKind::None ? form_error(l, y, r, problem) : y;
+}
+
+// The combinations: app, title and URL of each, all of which must match.
+float AppWindow::draw_rule_sets(float l, float y, float r, bool& first) {
+    const bool whitelist = modal_ == ModalKind::NewBlock;
+    constexpr float kWordW = 60.0f;
+    for (size_t i = 0; i < in_rule_sets_.size(); ++i) {
+        if (!first) y += kGapCard;
+        first = false;
+        draw_remove(r, y + kCap13 * 0.5f, "mr_s" + std::to_string(i), [this, i]() {
+            in_rule_sets_.erase(in_rule_sets_.begin() + static_cast<std::ptrdiff_t>(i));
+            if (set_of(focused_field_) >= 0) focused_field_ = TextFieldId::None;
+            close_app_suggestions();
+        });
+        const std::wstring_view name = whitelist ? L"Allowed combination" : L"Combination";
+        draw_cap(L"All of these must match", l + std::ceil(measure_text_w(name, fmt_label_.Get())) + kGapItem, y, r - 28.0f, fmt_small_.Get(), kTextSecondary);
+        y = form_label(l, y, r - 28.0f, name);
+        bool top = true;
+        for (int part = 0; part < kSetParts; ++part) {
+            const TextFieldId id = set_field(i, part);
+            // Only one that came from the phone has a package
+            if (part == 3 && in_rule_sets_[i][3].empty() && focused_field_ != id) continue;
+            if (!top) y += kGapItem;
+            top = false;
+            const float h = rule_field_height(id, r - l - kWordW, kButtonH);
+            draw_mid(kSetPartsOf[part].word, l, y + kButtonH * 0.5f, l + kWordW - kGapTight, fmt_small_right_.Get(), kTextSecondary);
+            draw_rule_input(D2D1::RectF(l + kWordW, y, r, y + h), id, L"Any");
+            y += h;
+        }
+        // One still being filled in is not told off
+        const bool typing = set_of(focused_field_) == static_cast<int>(i) && !modal_submit_attempted_;
+        if (rules_problem_.set == static_cast<int>(i) && !typing) y = form_error(l, y, r, to_wide(rules_problem_.message));
+    }
+    return y;
 }
 
 // What the rules would have counted in the last 7 days, and what the exclusions kept out.
@@ -226,8 +307,7 @@ void AppWindow::draw_rule_input(D2D1_RECT_F r, TextFieldId id, const wchar_t* pl
     if (kChevronW <= 0.0f) return;
     if (suggest_.open && suggest_.field == id) suggest_.anchor = r;
 
-    const char* bid = id == TextFieldId::RuleExe ? "mr_c0" : "mr_c1";
-    const uint64_t hk = hash_cstr(bid);
+    const uint64_t hk = hash_cstr(("mr_c" + std::to_string(static_cast<int>(id))).c_str());
     const float hv = hover_amount(hk);
     const D2D1_RECT_F c = D2D1::RectF(r.right - kChevronW, r.top + 2.0f, r.right - 2.0f, r.top + kButtonH - 2.0f);
     if (hv > 0.01f) fill_rrect(c, kCtlRadius, rgba(255, 255, 255, 0.08f * hv));
@@ -250,6 +330,10 @@ void AppWindow::show_add_rule_menu(D2D1_RECT_F anchor) {
     for (int k = 0; k < kinds; ++k) {
         if (!(rule_rows_ & (1u << k))) AppendMenuW(menu, MF_STRING, static_cast<UINT_PTR>(k + 1), kRuleKinds[k].menu_label);
     }
+    if (in_rule_sets_.size() < rule_match::kMaxAll) {
+        if (GetMenuItemCount(menu) > 0) AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+        AppendMenuW(menu, MF_STRING, 5, L"Combination");
+    }
     const float px = dpi_ / 96.0f;
     POINT pt{static_cast<LONG>(std::lround(anchor.left * px)), static_cast<LONG>(std::lround(anchor.bottom * px))};
     ClientToScreen(hwnd_, &pt);
@@ -261,8 +345,43 @@ void AppWindow::show_add_rule_menu(D2D1_RECT_F anchor) {
         focused_btn_hash_ = 0;
         caret_to_end();
         reveal_focus_ = true;
+    } else if (cmd == 5) {
+        in_rule_sets_.emplace_back();
+        focused_field_ = set_field(in_rule_sets_.size() - 1, 0);
+        focused_btn_hash_ = 0;
+        caret_to_end();
+        reveal_focus_ = true;
     }
     request_redraw();
+}
+
+// ----------------------------------------------------------------------------
+// The terminals dialog: two lists of apps, and what they find in the terminals open now
+// ----------------------------------------------------------------------------
+
+void AppWindow::show_terminal_lists(const terminals::Lists& l) {
+    in_terminals_ = {to_wide(l.terminals), to_wide(l.shells)};
+    terminals_key_.clear();
+}
+
+terminals::Lists AppWindow::typed_terminals() const {
+    return {PlatformWin::to_utf8(in_terminals_[0]), PlatformWin::to_utf8(in_terminals_[1])};
+}
+
+// Once a second while the dialog is open, and with every change to a list.
+void AppWindow::refresh_terminal_preview() {
+    const terminals::Lists typed = typed_terminals();
+    const std::string key = typed.terminals + "\n" + typed.shells;
+    const uint64_t ms = GetTickCount64();
+    if (key == terminals_key_ && ms - terminals_ms_ < 1000) return;
+    if (key != terminals_key_) terminals_after_ = terminals::edit(terminals_, typed, category_rules_, rule_windows_, now_epoch(), settings_.daily_reset_hour, &terminals_because_);
+    terminals_key_ = key;
+    terminals_ms_ = ms;
+    terminal_rows_.clear();
+    std::vector<OpenTerminal> open;
+    if (qa_terminals_) std::copy_if(qa_terminals_->begin(), qa_terminals_->end(), std::back_inserter(open), [&](const OpenTerminal& t) { return terminals::lists_name(typed.terminals, t.app); });
+    else if (!qa_mode_) open = open_terminals(typed);
+    for (const OpenTerminal& t : open) terminal_rows_.emplace_back(to_wide(t.app), to_wide(terminals::preview(t.sessions)));
 }
 
 // ----------------------------------------------------------------------------
@@ -270,7 +389,8 @@ void AppWindow::show_add_rule_menu(D2D1_RECT_F anchor) {
 // ----------------------------------------------------------------------------
 
 bool AppWindow::is_app_rule_field(TextFieldId id) noexcept {
-    return id == TextFieldId::RuleExe || id == TextFieldId::RuleNotExe;
+    return id == TextFieldId::RuleExe || id == TextFieldId::RuleNotExe || is_terminal_field(id) ||
+           (set_of(id) >= 0 && (static_cast<int>(id) - kFirstSetField) % kSetParts == 0);
 }
 
 void AppWindow::open_app_suggestions(TextFieldId id, bool typing) {

@@ -55,7 +55,8 @@ AppWindow::DialogSpec AppWindow::dialog_spec() {
     case ModalKind::CalibrateMouse:   return dialog_calibrate_mouse();
     case ModalKind::ConfirmClearData: return dialog_confirm_clear();
     case ModalKind::EditCategoryRule: return dialog_category_rule();
-    case ModalKind::CountIdle: return dialog_count_idle();
+    case ModalKind::CountIdle:        return dialog_count_idle();
+    case ModalKind::Terminals:        return dialog_terminals();
     case ModalKind::ProgressGoals:    return dialog_progress_goals();
     case ModalKind::GuardAppeal:      return dialog_guard_appeal();
     case ModalKind::None:             break;
@@ -858,9 +859,14 @@ float AppWindow::draw_shelf_item_form(float l, float y, float r) {
 }
 
 AppWindow::DialogSpec AppWindow::dialog_pause() {
-    static constexpr int kPauses[3] = {5, 10, 15};
+    static constexpr int kPauses[3] = {5, 10, 15}, kGentlePauses[5] = {0, 5, 15, 30, 60};
     DialogSpec d{L"Pause Block", "pb_x"};
     d.body = [this](float l, float y, float r) {
+        if (session_is_gentle(sched_.session())) {
+            y = form_field(l, y, r, L"Next step, to pick this up again (optional)", TextFieldId::PauseNote, in_pause_note_, L"Solve problem 4");
+            y = form_choice(l, y + kGapCard, r, L"For", {L"No Limit", L"5 min", L"15 min", L"30 min", L"60 min"}, index_of(kGentlePauses, pause_minutes_), "pb_m", [this](int i) { pause_minutes_ = kGentlePauses[i]; });
+            return form_note(l, y, r, pause_minutes_ == 0 ? L"Paused until you resume it." : L"Asks you to resume when the time is over.");
+        }
         y = form_field(l, y, r, L"Next step, to pick this up again", TextFieldId::PauseNote, in_pause_note_, L"Solve problem 4");
         y = form_error(l, y, r, dialog_err_);
         y = form_choice(l, y + kGapCard, r, L"For", {L"5 min", L"10 min", L"15 min"}, index_of(kPauses, pause_minutes_), "pb_m", [this](int i) { pause_minutes_ = kPauses[i]; });
@@ -906,7 +912,7 @@ AppWindow::DialogSpec AppWindow::dialog_adjust() {
         return form_options(l, y + kGapCard, r, {
             {L"10-minute step", L"Shrink what is left to 10 minutes", L"Shrink", "bt1", kBtnPrimary, [shrink_to]() { shrink_to(600); }},
             {L"20-minute sprint", L"Set what is left to 20 minutes", L"Switch", "bt3", kBtn, [shrink_to]() { shrink_to(1200); }},
-            {L"Pause", why.empty() ? std::wstring(L"Note the next step, for up to 15 minutes") : to_wide(why), L"Pause…", "bt2", kBtn, [this]() {
+            {L"Pause", !why.empty() ? to_wide(why) : session_is_gentle(sched_.session()) ? std::wstring(L"For as long as you like") : std::wstring(L"Note the next step, for up to 15 minutes"), L"Pause…", "bt2", kBtn, [this]() {
                 close_modal();
                 open_pause();
             }, why.empty() && sched_.session().running}});
@@ -1115,6 +1121,55 @@ AppWindow::DialogSpec AppWindow::dialog_count_idle() {
     return d;
 }
 
+AppWindow::DialogSpec AppWindow::dialog_terminals() {
+    DialogSpec d{L"Programs in Terminals", "tm_x"};
+    d.body = [this](float l, float y, float r) {
+        refresh_terminal_preview();
+        if (terminals_.due_s > 0) {
+            y = form_text(l, y, r, L"These lists start " + starts_label(terminals_.due_s) + L". Until then, the earlier ones count.") + kGapItem;
+            draw_button(D2D1::RectF(l, y, l + button_w(L"Cancel Change"), y + kButtonH), L"Cancel Change", "tm_keep", kBtn, [this]() {
+                const terminals::Lists now = terminals_.now;
+                set_terminals({now, {}, 0});
+                show_terminal_lists(now);
+            });
+            y += kButtonH + kGapGroup;
+        }
+        y = form_text(l, y, r, L"While a terminal is in front, its time goes to the program running inside it.") + kGapCard;
+        const auto list = [&](const wchar_t* label, TextFieldId id, const wchar_t* hint, const std::string& names) {
+            y = form_label(l, y, r, label);
+            const float h = rule_field_height(id, r - l, kButtonH);
+            draw_rule_input(D2D1::RectF(l, y, r, y + h), id, hint);
+            y += h;
+            const bool typing = suggest_.open && suggest_.typing && suggest_.field == id && !app_suggestions().empty();
+            if (const std::string p = terminals::problem(names); !p.empty() && !typing) y = form_error(l, y, r, to_wide(p));
+            y += kGapCard;
+        };
+        const terminals::Lists typed = typed_terminals();
+        list(L"Terminals", TextFieldId::TerminalApps, L"alacritty.exe", typed.terminals);
+        list(L"Shells", TextFieldId::TerminalShells, L"pwsh.exe, cmd.exe", typed.shells);
+
+        y = form_label(l, y, r, L"Preview");
+        if (terminal_rows_.empty()) {
+            y = draw_cap(L"No terminal from this list is open.", l, y, r, fmt_small_.Get(), kTextSecondary);
+        } else {
+            constexpr float kSpare = (kRowTwoH - kTwoLines) * 0.5f;
+            y += 8.0f - kSpare;
+            for (size_t i = 0; i < terminal_rows_.size(); ++i) {
+                if (i > 0) draw_line(l, r, y);
+                draw_two_lines(l, y + kRowTwoH * 0.5f, r, terminal_rows_[i].first, {}, kTextSecondary, terminal_rows_[i].second);
+                y += kRowTwoH;
+            }
+            y -= kSpare;
+        }
+        if (terminals_after_.due_s > 0 && !(terminals_.due_s > 0 && terminals_after_.later == terminals_.later)) {
+            y = form_text(l, y + kGapCard, r, to_wide(terminals_because_) + L" has a limit, so this changes " + starts_label(terminals_after_.due_s) + L".");
+        }
+        return y;
+    };
+    d.right = {{L"Save", "tm_sv", kBtnPrimary, [this]() { submit_active_modal(); }}, cancel_button("tm_cn")};
+    return d;
+}
+
 AppWindow::DialogSpec AppWindow::dialog_category_rule() {
     const bool is_edit = !editing_id_.empty();
     DialogSpec d{is_edit ? L"Edit Rule" : L"Add Rule", "ce_x"};
@@ -1252,12 +1307,8 @@ AppWindow::DialogSpec AppWindow::dialog_progress_goals() {
 AppWindow::DialogSpec AppWindow::dialog_guard_appeal() {
     DialogSpec d{L"Appeal", "ga_x"};
     d.body = [this](float l, float y, float r) {
-        GuardTarget t{};
-        t.app_exe = appeal_event_.app_exe;
-        t.domain = appeal_event_.domain;
-        t.url = appeal_event_.url;
-        t.window_title = appeal_event_.window_title;
-        const std::wstring app = to_wide(appeal_event_.app_exe);
+        const GuardTarget t = appeal_event_.target();
+        const std::wstring app = to_wide(t.app_exe);
         y = draw_cap(!appeal_event_.target_label.empty() ? to_wide(appeal_event_.target_label) : app, l, y, r, fmt_body_bold_.Get(), kTextPrimary) + kGapItem;
         y = form_field(l, y + kGapPart - kGapItem, r, sched_.session().active ? L"Why is this needed for the current block?" : L"Why is this needed?", TextFieldId::AppealReason, in_appeal_reason_, L"e.g. Watching MIT 8.01 lecture for Problem 2");
         const bool web = GuardEngine::is_web_target(t), block = sched_.session().active;

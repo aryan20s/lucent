@@ -70,32 +70,44 @@ inline constexpr int kCancelStrictSec = 60;
 inline bool session_can_cancel(const ActiveSession& s) noexcept {
     return s.active && !s.soft_ended && (!session_is_strict(s) || s.elapsed_seconds < kCancelStrictSec);
 }
-// A pause lasts 15 minutes at most, a block has one for every 10 minutes of its length, and the next one opens
-// when it has run for as long as the last one took.
+// A Gentle block blocks nothing, so it pauses as often and as long as one likes. For a Focused one a pause lasts
+// 15 minutes at most, it has one for every 10 minutes of its length, and the next one opens when it has run for
+// as long as the last one took.
 inline constexpr int kMaxPauseMinutes = 15;
 inline constexpr int kPauseEverySec = 600;
+inline constexpr int kOpenPauseSec = 1 << 30; // a pause until it is resumed
+inline bool session_is_gentle(const ActiveSession& s) noexcept {
+    return s.strictness != Strictness::L2_Focused && s.strictness != Strictness::L3_Lockdown;
+}
 struct PauseState {
     bool can = false;     // it may be paused now
+    bool limited = true;  // the rest applies
     int left = 0;         // pauses it still has
     int64_t wait_sec = 0; // until the next one opens
 };
 inline PauseState pause_state(const ActiveSession& s) noexcept {
     PauseState p{};
     if (!s.active || s.soft_ended || session_is_locked(s)) return p;
+    if (session_is_gentle(s)) {
+        p.limited = false;
+        p.can = s.running;
+        return p;
+    }
     // What has run and what is left: shortening a block never takes back the time already spent on it
     p.left = std::max(0, std::max(1, (s.elapsed_seconds + s.remaining_seconds) / kPauseEverySec) - s.pauses_used);
     p.wait_sec = s.pause_wait_sec;
     p.can = s.running && p.left > 0 && p.wait_sec == 0;
     return p;
 }
-// "Pause (2 left)", "Pause in 8 min" or "No Pauses Left": the button of a running block.
+// "Pause", "Pause (2 left)", "Pause in 8 min" or "No Pauses Left": the button of a running block.
 std::string pause_label(const PauseState& p);
 // Why it cannot be paused now, or empty.
 std::string pause_problem(const ActiveSession& s);
 
 // The time a pause was given. After it the block still waits, but what it blocks is blocked again.
 inline bool session_on_pause(const ActiveSession& s) noexcept {
-    return s.active && !s.running && !s.soft_ended && s.pause_left_sec > 0;
+    // A Gentle block paused without an end and then made stricter: that pause is over
+    return s.active && !s.running && !s.soft_ended && s.pause_left_sec > 0 && (session_is_gentle(s) || s.pause_left_sec <= kMaxPauseMinutes * 60);
 }
 // Whether the guard judges apps and sites for `s`, in any life bucket: Lockdown always, Focused except in a pause.
 inline bool session_guards(const ActiveSession& s) noexcept {
@@ -199,7 +211,8 @@ public:
     void toggle_step(size_t index);
     void add_step(const std::string& text);
     void refresh_steps(const TaskBlock& t); // the task was edited: ticks stay with their step
-    // A pause the user asked for, of up to kMaxPauseMinutes. False: pause_state() says no.
+    // A pause the user asked for, of up to kMaxPauseMinutes; a Gentle block's of any length, and until it is resumed
+    // for 0. False: pause_state() says no.
     bool pause_for(int minutes) noexcept;
     void resume() noexcept;
     void extend_minutes(int minutes) noexcept;

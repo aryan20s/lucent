@@ -212,10 +212,7 @@ const CategoryRule* ActivityTracker::find_rule(const std::vector<CategoryRule>& 
     // A page recorded without its URL (before the extension) is matched by the site it is listed under
     const GuardTarget target = rule_match::activity_target(
         app_exe, window_title, (url.empty() && !domain.empty()) ? "https://" + domain + "/" : url);
-    for (const auto& r : rules) {
-        if (rule_match::match(r.rules, target)) return &r;
-    }
-    return nullptr;
+    return rule_match::first_rule(rules, target);
 }
 
 ClassifiedActivity ActivityTracker::classify(const std::string& app_exe,

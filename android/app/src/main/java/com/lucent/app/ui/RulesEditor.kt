@@ -1,5 +1,6 @@
 package com.lucent.app.ui
 
+import android.os.Build
 import android.os.SystemClock
 import android.text.Editable
 import android.text.InputType
@@ -12,8 +13,10 @@ import android.widget.EditText
 import android.widget.LinearLayout
 import android.widget.ListPopupWindow
 import android.widget.PopupMenu
+import android.widget.TextView
 import com.lucent.app.LucentCore
 import com.lucent.app.MainActivity
+import com.lucent.app.MatchAll
 import com.lucent.app.MatchRules
 import com.lucent.app.R
 import com.lucent.app.RecentApp
@@ -30,6 +33,9 @@ class RulesEditor(private val host: MainActivity, initial: MatchRules, private v
 
     private class Section(val view: LinearLayout, val match: LabeledField, val except: LabeledField)
 
+    /** A combination: its fields by the place of their kind in KINDS. */
+    private class Combo(val view: LinearLayout, val fields: List<LabeledField>, val problem: TextView)
+
     private companion object {
         val KINDS = listOf(
             Kind("exe", "Windows apps", "Allowed Windows apps", "Windows Apps", "WhatsApp.Root.exe, Discord.exe"),
@@ -38,7 +44,10 @@ class RulesEditor(private val host: MainActivity, initial: MatchRules, private v
             Kind("package", "Android packages", "Allowed Android packages", "Android Packages", "Regex, such as ^com\\.whatsapp$")
         )
         const val EXE = 0
+        const val TITLE = 1
+        const val URL = 2
         const val PACKAGE = 3
+        const val COMBO = 100
         const val INPUT = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI
         val PLAIN = Regex("^[\\w. ]*$")
     }
@@ -46,6 +55,8 @@ class RulesEditor(private val host: MainActivity, initial: MatchRules, private v
     val view: LinearLayout = Ui.vbox(host)
     private val recent: List<RecentApp> by lazy { LucentCore.recentApps() }
     private val sections: List<Section>
+    private val combos = ArrayList<Combo>()
+    private val comboBox = Ui.vbox(host)
     private val emptyLabel = label("Allowed apps and sites")
     private val addRule = Ui.button(host, "Add Match ▾") {}
     private val problem = Ui.text(host, "", TextType.Small, R.color.accent_pink)
@@ -57,9 +68,11 @@ class RulesEditor(private val host: MainActivity, initial: MatchRules, private v
     init {
         val values = initial.fields()
         sections = KINDS.indices.map { k -> section(k, values[k * 2], values[k * 2 + 1]) }
+        initial.all.take(MatchAll.MAX).forEach { addCombo(it) }
         // Nothing yet: start with this phone's own kind of app
-        if (sections.none { it.view.visibility == View.VISIBLE }) sections[PACKAGE].view.visibility = View.VISIBLE
+        if (combos.isEmpty() && sections.none { it.view.visibility == View.VISIBLE }) sections[PACKAGE].view.visibility = View.VISIBLE
         sections.forEach { view.addView(it.view) }
+        view.addView(comboBox)
         view.addView(emptyLabel)
         addRule.setOnClickListener { showMenu(it) }
         view.addView(Ui.buttonRow(host, listOf(addRule)).apply { layoutParams = Ui.lp().apply { bottomMargin = host.px(12) } })
@@ -71,7 +84,7 @@ class RulesEditor(private val host: MainActivity, initial: MatchRules, private v
     /** The fields shown; a removed section keeps nothing. */
     fun rules(): MatchRules = MatchRules.of(sections.flatMap { s ->
         if (s.view.visibility == View.VISIBLE) listOf(s.match.value, s.except.value) else listOf("", "")
-    })
+    }, combos.map { c -> MatchAll(c.fields[EXE].value, c.fields[TITLE].value, c.fields[URL].value, c.fields[PACKAGE].value) })
 
     /** Shows what is wrong and returns the field to fix, or null when the rules can be saved. */
     fun validate(): EditText? {
@@ -119,6 +132,40 @@ class RulesEditor(private val host: MainActivity, initial: MatchRules, private v
         return Section(box, matchF, exceptF)
     }
 
+    /** App, title and URL, all of which must match. A Windows app shows only in one that came from the computer. */
+    private fun addCombo(c: MatchAll): Combo {
+        val box = Ui.vbox(host)
+        val name = if (mode == Mode.Whitelist) "Allowed combination" else "Combination"
+        val fields = listOf(c.exe, c.title, c.url, c.pkg).mapIndexed { k, v -> field(k, "Any", v) }
+        val problem = Ui.text(host, "", TextType.Small, R.color.accent_pink).apply { setPadding(0, 0, 0, host.px(8)) }
+        val combo = Combo(box, fields, problem)
+        val head = Ui.hbox(host)
+        head.addView(label("$name: all of these must match"), Ui.lp(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+        head.addView(Ui.button(host, "×", Btn.Flat, ButtonSize.Icon) {
+            combos.remove(combo)
+            comboBox.removeView(box)
+            refresh()
+        }.apply { contentDescription = "Remove combination" })
+        box.addView(head)
+        for ((k, word) in listOf(PACKAGE to "app", TITLE to "title", URL to "URL", EXE to "exe")) {
+            if (k == EXE && c.exe.isEmpty()) continue
+            fields[k].edit.contentDescription = "$name, ${KINDS[k].label.lowercase()}"
+            fields[k].view.layoutParams = Ui.lp().apply { bottomMargin = host.px(6) }
+            val row = Ui.hbox(host).apply { gravity = Gravity.TOP }
+            row.addView(Ui.text(host, word, TextType.Small, R.color.text_muted).apply {
+                gravity = Gravity.CENTER_VERTICAL
+                minHeight = host.px(44)
+                setPadding(host.px(12), 0, 0, 0)
+            }, Ui.lp(host.px(56)))
+            row.addView(fields[k].view, Ui.lp(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+            box.addView(row, Ui.lp())
+        }
+        box.addView(problem)
+        combos.add(combo)
+        comboBox.addView(box, Ui.lp().apply { bottomMargin = host.px(12) })
+        return combo
+    }
+
     private fun field(k: Int, hint: String, value: String): LabeledField {
         val apps = when (k) {
             EXE -> recent.filter { it.isExe }
@@ -146,7 +193,14 @@ class RulesEditor(private val host: MainActivity, initial: MatchRules, private v
     private fun showMenu(anchor: View) {
         val m = PopupMenu(host, anchor)
         KINDS.forEachIndexed { i, kind -> if (sections[i].view.visibility != View.VISIBLE) m.menu.add(0, i, i, kind.menu) }
+        if (combos.size < MatchAll.MAX) m.menu.add(1, COMBO, KINDS.size, "Combination")
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) m.menu.setGroupDividerEnabled(true)
         m.setOnMenuItemClickListener {
+            if (it.itemId == COMBO) {
+                addCombo(MatchAll()).fields[PACKAGE].edit.requestFocus()
+                refresh()
+                return@setOnMenuItemClickListener true
+            }
             sections[it.itemId].view.visibility = View.VISIBLE
             sections[it.itemId].match.edit.requestFocus()
             refresh()
@@ -158,8 +212,8 @@ class RulesEditor(private val host: MainActivity, initial: MatchRules, private v
     /** Checks the rules as the core matches them; returns the field with the problem, if any. */
     private fun refresh(): EditText? {
         val shown = sections.filter { it.view.visibility == View.VISIBLE }
-        addRule.visibility = if (shown.size < sections.size) View.VISIBLE else View.GONE
-        emptyLabel.visibility = if (mode == Mode.Whitelist && shown.isEmpty()) View.VISIBLE else View.GONE
+        addRule.visibility = if (shown.size < sections.size || combos.size < MatchAll.MAX) View.VISIBLE else View.GONE
+        emptyLabel.visibility = if (mode == Mode.Whitelist && shown.isEmpty() && combos.isEmpty()) View.VISIBLE else View.GONE
 
         val r = rules()
         val c = LucentCore.checkRules(r, whitelist = mode == Mode.Whitelist, preview = mode == Mode.Rule)
@@ -167,11 +221,19 @@ class RulesEditor(private val host: MainActivity, initial: MatchRules, private v
         // Nor is an app name still being typed, while the list offers to complete it
         val told = c.problem.isNotEmpty() && (attempted || !r.isEmpty) && suggestions.none { it.completing }
         val at = KINDS.indexOfFirst { it.key == c.problemField }
+        // The core leaves empty combinations out: back to the one on the screen
+        val combo = if (c.problemSet < 0) null else combos.filterNot { x -> x.fields.all { it.value.isEmpty() } }.getOrNull(c.problemSet)
         problem.text = c.problem
         problem.visibility = if (told && at < 0) View.VISIBLE else View.GONE
         sections.forEachIndexed { i, s ->
-            s.match.error(if (told && i == at && !c.problemInExclude) c.problem else null)
-            s.except.error(if (told && i == at && c.problemInExclude) c.problem else null)
+            s.match.error(if (told && combo == null && i == at && !c.problemInExclude) c.problem else null)
+            s.except.error(if (told && combo == null && i == at && c.problemInExclude) c.problem else null)
+        }
+        combos.forEach { x ->
+            // One still being filled in is not told off
+            val tell = told && x === combo && (attempted || x.fields.none { it.edit.hasFocus() })
+            x.problem.text = if (tell) c.problem else ""
+            x.problem.visibility = if (tell) View.VISIBLE else View.GONE
         }
 
         preview.removeAllViews()
@@ -182,6 +244,7 @@ class RulesEditor(private val host: MainActivity, initial: MatchRules, private v
         }
         return when {
             c.problem.isEmpty() -> null
+            combo != null -> combo.fields[if (at == EXE && combo.fields[EXE].value.isEmpty()) PACKAGE else maxOf(at, 0)].edit
             at >= 0 -> if (c.problemInExclude) sections[at].except.edit else sections[at].match.edit
             else -> (shown.firstOrNull() ?: sections[PACKAGE]).match.edit
         }

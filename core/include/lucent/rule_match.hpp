@@ -8,6 +8,7 @@
 #include <string>
 #include <string_view>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 namespace lucent {
@@ -20,10 +21,11 @@ struct GuardTarget {
     std::string domain;
     std::string url;
     std::string package;
+    std::string terminal{}; // the terminal `app_exe` runs in ("alacritty.exe"), see terminals.hpp
 };
 
 // Which kind of rule matched. When several of one rule's fields do, exe and package outrank URL, which
-// outranks title.
+// outranks title. A combination counts as its title, or without one as its URL.
 enum class MatchKind : uint8_t { None = 0, Exe, Package, Url, Title };
 
 // "exe" | "package" | "url" | "title" ("" for None), as stored in usage_spans.match_kind.
@@ -33,6 +35,7 @@ MatchKind match_kind_from_key(std::string_view key) noexcept;
 struct RuleMatch {
     MatchKind kind = MatchKind::None;
     std::string text; // the exe name, or the part of the package, URL or title the regex found
+    bool program = false; // it names the program in a terminal: such a rule goes before the terminal's own
     explicit operator bool() const noexcept { return kind != MatchKind::None; }
 };
 
@@ -46,6 +49,7 @@ struct RulesProblem {
     MatchKind field = MatchKind::None; // the kind to fix; None with a message means nothing to match
     bool exclude = false;              // the problem is in that kind's exclude field
     std::string message;               // empty: the rules are fine
+    int set = -1;                      // the combination it is in, or -1
 };
 
 // Time spent in one window (app + title + URL), summed over activity events.
@@ -82,6 +86,11 @@ std::vector<std::string> exe_names(std::string_view list);
 // "x.com", "web.whatsapp.com": dotted, ending in a common top-level domain. "com.whatsapp" is not.
 bool looks_like_domain(std::string_view s);
 
+// Combinations as text, one a line, and back.
+std::string all_to_text(const std::vector<MatchAll>& all);
+std::vector<MatchAll> all_from_text(std::string_view text);
+inline constexpr size_t kMaxAll = 6; // as many as the editors offer
+
 // Whether any match field is filled (exclusions alone match nothing).
 bool has_rules(const MatchRules& r) noexcept;
 bool has_exclusions(const MatchRules& r) noexcept;
@@ -90,7 +99,8 @@ bool has_exclusions(const MatchRules& r) noexcept;
 MatchRules tidy(const MatchRules& r);
 
 // The first problem, in dialog order: Windows apps, window titles, website URLs, Android packages,
-// each kind's match field before its exclude field. At least one match field is needed.
+// each kind's match field before its exclude field, then the combinations, which need two fields each.
+// At least one match field is needed.
 RulesProblem problem(const MatchRules& r);
 
 inline constexpr const char* kWholeBrowserProblem =
@@ -140,11 +150,22 @@ MatchRules rules_for_activity(const std::string& label, bool is_site);
 // Whether `r` already names that app or site, so a click on it edits `r` instead of adding a rule.
 bool names_activity(const MatchRules& r, const std::string& label, bool is_site);
 
-// The target of a recorded activity event: `app` is an exe, or an Android package.
+// A program in a terminal is recorded with both names: "claude.exe in alacritty.exe".
+std::string app_label(const std::string& program, const std::string& terminal);
+// The two names in it. The second is empty for any other app.
+std::pair<std::string, std::string> split_app(std::string_view app);
+// The app of `t` as activity records it.
+std::string activity_app(const GuardTarget& t);
+
+// The target of a recorded activity event: `app` is an exe, an Android package, or an app_label().
 GuardTarget activity_target(const std::string& app, const std::string& title, const std::string& url);
 
+// The rule `t` falls under: the first that names the program in a terminal, else the first that matches.
+const CategoryRule* first_rule(const std::vector<CategoryRule>& rules, const GuardTarget& t, RuleMatch* match = nullptr);
+
 // The limit `t` counts toward. The first rule that matches decides, as it does for the category (the
-// newest rule is first), so a rule without a limit keeps its windows out of older rules' limits.
+// newest rule is first), so a rule without a limit keeps its windows out of older rules' limits. A limit on
+// a terminal is the exception: it also counts the programs in it that have rules without one.
 std::optional<MatchedService> find(const std::vector<CategoryRule>& rules, const GuardTarget& t);
 
 // Activity events (AFK ones skipped) summed per distinct window, for preview().

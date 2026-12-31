@@ -26,7 +26,8 @@ enum class GuardShieldAction : int {
 
 struct GuardShieldEvent {
     HWND blocked_hwnd = nullptr;
-    std::string app_exe;        // Used for unmuting & desktop app task whitelisting
+    std::string app_exe;        // Used for unmuting
+    std::string program;        // what was judged when that is a terminal: the program in it
     std::string domain;
     std::string url;
     std::string window_title;
@@ -40,6 +41,8 @@ struct GuardShieldEvent {
     bool allow_once_enabled = false;
     bool appeal_enabled = true;
     bool audio_muted = false;
+
+    GuardTarget target() const { return {program.empty() ? app_exe : program, window_title, domain, url, {}, program.empty() ? std::string() : app_exe}; }
 };
 
 // Calm, non-shaming native Direct2D Guard Shield overlay, for blocks and usage check-ins:

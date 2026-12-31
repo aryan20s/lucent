@@ -34,7 +34,7 @@ void AppWindow::refresh_category_usage() {
 
 void AppWindow::refresh_last_window() {
     const GuardTarget& t = last_target_;
-    last_name_w_ = W(!t.domain.empty() ? t.domain : t.app_exe);
+    last_name_w_ = W(!t.domain.empty() ? t.domain : rule_match::activity_app(t));
     last_rule_w_.clear();
     if (last_name_w_.empty()) return;
     auto used = service_used_sec_;
@@ -98,6 +98,7 @@ void AppWindow::load_rules() {
     category_rules_ = db_.list_category_rules();
     rule_changes_ = db_.list_rule_changes();
     load_count_idle();
+    load_terminals();
     clash_key_.clear();
 }
 
@@ -113,6 +114,19 @@ void AppWindow::load_count_idle() {
 void AppWindow::set_count_idle(const categories::CountIdle& list) {
     db_.save_count_idle(list);
     load_count_idle();
+}
+
+void AppWindow::load_terminals() {
+    terminals_ = terminals::from_text(db_.load_app_state("terminals"));
+    activity_watcher_.set_terminals(terminals_.now);
+    MatchRules names;
+    names.exe = terminals_.edited().terminals;
+    terminal_names_ = W(categories::short_list(names));
+}
+
+void AppWindow::set_terminals(const terminals::Config& c) {
+    db_.save_app_state("terminals", terminals::to_text(c));
+    load_terminals();
 }
 
 const categories::RuleChange* AppWindow::waiting_change(const std::string& rule_id) const {
@@ -150,6 +164,7 @@ void AppWindow::apply_waiting_changes(int64_t now_s) {
         reclassify_and_refresh();
     }
     if (count_idle_.due_s > 0 && count_idle_.due_s <= now_s) set_count_idle({count_idle_.later, {}, 0});
+    if (terminals_.due_s > 0 && terminals_.due_s <= now_s) set_terminals({terminals_.later, {}, 0});
     if (session_is_strict(sched_.guarded())) return; // a strict block goes first
     const auto due = [&](int64_t AppSettings::* at) {
         return settings_.*at > 0 && settings_.*at <= now_s && std::exchange(settings_.*at, 0) > 0;

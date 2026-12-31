@@ -514,7 +514,7 @@ void AppWindow::show_tray_menu() {
         restore_from_tray();
     } else if (cmd == kCmdTrayQuick) {
         if (!sched_.session().active) open_plan(/*cover=*/false);
-        else if (sched_.session().running) pause_for(10); // no dialog from the tray: it asks again in 10 min
+        else if (sched_.session().running) pause_for(session_is_gentle(sched_.session()) ? 0 : 10); // no dialog from the tray: a strict block asks again in 10 min
         else toggle_pause();
         refresh_sightline();
         if (!in_tray_) request_redraw();
@@ -872,6 +872,8 @@ void AppWindow::open_modal(ModalKind m, bool keep_edit_state) {
         comp_off_duty_ = false;
         } else if (m == ModalKind::CountIdle) {
             set_rule_fields(count_idle_.edited());
+        } else if (m == ModalKind::Terminals) {
+            show_terminal_lists(terminals_.edited());
         } else if (m == ModalKind::ProgressGoals) {
             comp_goal_window_ = settings_.consistency_window_days;
             comp_goal_target_pct_ = settings_.consistency_target_pct;
@@ -909,7 +911,7 @@ void AppWindow::open_modal(ModalKind m, bool keep_edit_state) {
     rule_activity_loaded_ = false;
     rule_windows_.clear();
     rule_apps_.clear();
-    if (m == ModalKind::EditCategoryRule || m == ModalKind::CountIdle || (m == ModalKind::NewBlock && comp_more_open_)) load_rule_activity();
+    if (m == ModalKind::EditCategoryRule || m == ModalKind::CountIdle || m == ModalKind::Terminals || (m == ModalKind::NewBlock && comp_more_open_)) load_rule_activity();
     focused_btn_hash_ = 0;
     footer_btn_hashes_.clear();
     if (m == ModalKind::NewBlock || m == ModalKind::NewHabit) focused_field_ = TextFieldId::BlockTitle;
@@ -1170,6 +1172,8 @@ void AppWindow::on_one_second_tick() {
         sync_browser_guard_policy();
     }
 
+    if (!in_tray_ && modal_ == ModalKind::Terminals) request_redraw(); // its preview follows what is open
+
     // 3. Single batched WAL transaction every 60s ONLY when dirty (0 disk writes when idle!)
     if (++periodic_flush_sec_ >= 60) {
         periodic_flush_sec_ = 0;
@@ -1256,7 +1260,7 @@ void AppWindow::sample_activity_and_guard(bool from_win_event) {
         ActivitySample sample{};
         sample.now_epoch_s = now_s;
         sample.day_bucket = day_b;
-        sample.app_exe = live_snap_.app_exe;
+        sample.app_exe = rule_match::app_label(live_snap_.program, live_snap_.app_exe);
         sample.window_title = live_snap_.window_title;
         sample.domain = live_snap_.domain;
         sample.url = live_snap_.url;
@@ -1294,11 +1298,7 @@ void AppWindow::sample_activity_and_guard(bool from_win_event) {
         last_app_hwnd_ = front;
     }
 
-    GuardTarget tgt{};
-    tgt.app_exe = snap.app_exe;
-    tgt.window_title = snap.window_title;
-    tgt.domain = snap.domain;
-    tgt.url = snap.url;
+    const GuardTarget tgt = snap.target();
 
     const std::vector<CategoryRule> rules = rules_in_force();
     const auto matched_svc = snap.is_afk ? std::nullopt : GuardEngine::find_matching_service(rules, tgt);
@@ -1333,7 +1333,7 @@ void AppWindow::sample_activity_and_guard(bool from_win_event) {
     // that ended, watched until now.
     const auto idle = static_cast<int64_t>(PlatformWin::idle_seconds());
     auto finished_span = guard_engine_.tick_usage_span(
-        now_s, day_b, db_.device_id(), (checkin_mark > 0 || under_ours) ? std::nullopt : matched_svc, snap.app_exe,
+        now_s, day_b, db_.device_id(), (checkin_mark > 0 || under_ours) ? std::nullopt : matched_svc, rule_match::activity_app(tgt),
         snap.is_afk, /*contextual_exempt=*/false, idle <= settings_.afk_threshold_sec + 15 ? idle : 0);
     if (finished_span.has_value()) {
         db_.add_usage_span(*finished_span);
@@ -1379,6 +1379,7 @@ void AppWindow::sample_activity_and_guard(bool from_win_event) {
             GuardShieldEvent cev{};
             cev.blocked_hwnd = snap.fg_hwnd;
             cev.app_exe = snap.app_exe;
+            cev.program = snap.program;
             cev.domain = snap.domain;
             cev.url = snap.url;
             cev.window_title = snap.window_title;
@@ -1401,12 +1402,12 @@ void AppWindow::sample_activity_and_guard(bool from_win_event) {
         // Without the extension a browser's site is only guessed, so the card may name it but limits don't
         const std::string site = GuardEngine::enrich_target(tgt).domain;
         const std::string label = !dec.matched_service_name.empty() ? dec.matched_service_name
-                                : (!site.empty() ? site : snap.app_exe);
+                                : (!site.empty() ? site : tgt.app_exe);
         record_block(dec.cache_target + "|" + dec.source,
-                     BlockRecord{0, "", 0, snap.app_exe, label, snap.window_title, dec.source, dec.reason, ""});
+                     BlockRecord{0, "", 0, rule_match::activity_app(tgt), label, snap.window_title, dec.source, dec.reason, ""});
         const bool covered = guard_overlay_.is_visible() && !guard_overlay_.showing_checkin() &&
                              guard_overlay_.blocked_hwnd() == snap.fg_hwnd;
-        const std::string shield_key = snap.app_exe + "|" + snap.domain + "|" + dec.source;
+        const std::string shield_key = rule_match::activity_app(tgt) + "|" + snap.domain + "|" + dec.source;
         const bool cooldown_ok = (snap.fg_hwnd != last_shielded_hwnd_) ||
                                  (shield_key != last_shield_key_) ||
                                  (now_s - last_shield_epoch_s_ >= 10);
@@ -1428,6 +1429,7 @@ void AppWindow::sample_activity_and_guard(bool from_win_event) {
             GuardShieldEvent sev{};
             sev.blocked_hwnd = snap.fg_hwnd;
             sev.app_exe = snap.app_exe;
+            sev.program = snap.program;
             sev.domain = site;
             sev.url = snap.url;
             sev.window_title = snap.window_title;
@@ -1629,7 +1631,7 @@ void AppWindow::submit_guard_appeal() {
     const std::string description = sched_.guarded().description, step = sched_.guarded().tiny_action;
     const std::string target_desc = !ev.url.empty()
         ? (ev.url + (ev.window_title.empty() ? "" : (" (" + ev.window_title + ")")))
-        : (!ev.domain.empty() ? (ev.domain + " - " + ev.window_title) : (ev.app_exe + " - " + ev.window_title));
+        : (!ev.domain.empty() ? (ev.domain + " - " + ev.window_title) : (ev.target().app_exe + " - " + ev.window_title));
     const std::string rebuttal = "Target: " + target_desc + ". User reason: " + reason;
 
     HWND target_hwnd = hwnd_;
@@ -1714,11 +1716,7 @@ void AppWindow::dispatch_async_helium_exit_reflection(int64_t exit_row_id,
 LiveWindowSnapshot AppWindow::while_watching(LiveWindowSnapshot away, int64_t now_s) {
     if (!away.is_afk) return away;
     LiveWindowSnapshot seen = activity_watcher_.capture_snapshot(now_s, std::numeric_limits<int>::max());
-    GuardTarget t{};
-    t.app_exe = seen.app_exe;
-    t.window_title = seen.window_title;
-    t.domain = seen.domain;
-    t.url = seen.url;
+    const GuardTarget t = seen.target();
     if (seen.app_exe.empty()) return away;
     if (count_idle_.matches(t)) return seen;
     // Otherwise only a browser: music in an app is no sign of anyone there
@@ -1734,11 +1732,7 @@ std::vector<CategoryRule> AppWindow::rules_in_force() const {
 
 void AppWindow::approve_appeal(const PendingAppealResult& res) {
     const GuardShieldEvent& ev = res.event;
-    GuardTarget tgt{};
-    tgt.app_exe = ev.app_exe;
-    tgt.domain = ev.domain;
-    tgt.url = ev.url;
-    tgt.window_title = ev.window_title;
+    const GuardTarget tgt = ev.target();
     // For good, it joins the task's allowed apps and sites, the one place it is kept: taken out there, it is judged
     // again. Otherwise the app is pinned, whatever its window shows. Of a website, only this page either way.
     const bool web = GuardEngine::is_web_target(tgt), listed = res.always && db_.allow_for_task(ev.task_id, tgt);
@@ -1759,7 +1753,7 @@ void AppWindow::approve_appeal(const PendingAppealResult& res) {
         return;
     }
     leave_appeal();
-    show_toast(listed ? L"Always allowed: " + (web ? std::wstring(L"this page") : to_wide(ev.app_exe)) + L" was added to the block’s allowed apps and sites"
+    show_toast(listed ? L"Always allowed: " + (web ? std::wstring(L"this page") : to_wide(tgt.app_exe)) + L" was added to the block’s allowed apps and sites"
                : res.always ? std::wstring(L"Always allowed") : L"Allowed " + until);
 }
 

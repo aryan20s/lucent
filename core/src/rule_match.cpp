@@ -8,6 +8,7 @@
 #include <memory>
 #include <mutex>
 #include <regex>
+#include <tuple>
 #include <unordered_map>
 
 namespace lucent {
@@ -231,33 +232,77 @@ bool is_browser(const GuardTarget& t) {
     return t.app_exe == "browser" || ActivityTracker::is_browser_exe(t.app_exe);
 }
 
+// The app itself: its package on Android, else its exe, or that of the terminal it runs in.
+bool app_hit(const std::string& exe, const std::string& package, const GuardTarget& t, RuleMatch& m) {
+    if (!t.package.empty()) {
+        if (!search_field(package, t.package, &m.text)) return false;
+        m.kind = MatchKind::Package;
+        return true;
+    }
+    if (!is_set(exe)) return false;
+    const std::vector<std::string> names = rule_match::exe_names(exe);
+    for (const std::string* app : {&t.app_exe, &t.terminal}) {
+        if (app->empty() || std::find(names.begin(), names.end(), *app) == names.end()) continue;
+        m = {MatchKind::Exe, *app, app == &t.app_exe && !t.terminal.empty()};
+        return true;
+    }
+    return false;
+}
+
+bool title_hit(const std::string& title, const GuardTarget& t, std::string* matched) {
+    if (!is_set(title) || t.window_title.empty()) return false;
+    // Browser titles are judged without the browser's name ("WhatsApp — Zen Browser" -> "WhatsApp")
+    return search_field(title, is_browser(t) ? ActivityTracker::clean_browser_title(t.window_title) : t.window_title, matched);
+}
+
 // The strongest of four fields that matches `t`: app, then URL, then title.
 RuleMatch first_hit(const std::string& exe, const std::string& title, const std::string& url,
                     const std::string& package, const GuardTarget& t) {
     RuleMatch m;
-    if (t.package.empty()) {
-        if (!t.app_exe.empty() && is_set(exe)) {
-            for (const std::string& name : rule_match::exe_names(exe)) {
-                if (name == t.app_exe) return {MatchKind::Exe, name};
-            }
-        }
-    } else if (search_field(package, t.package, &m.text)) {
-        m.kind = MatchKind::Package;
-        return m;
-    }
+    if (app_hit(exe, package, t, m)) return m;
     if (search_field(url, t.url, &m.text)) {
         m.kind = MatchKind::Url;
         return m;
     }
-    if (is_set(title) && !t.window_title.empty()) {
-        // Browser titles are judged without the browser's name ("WhatsApp — Zen Browser" -> "WhatsApp")
-        const std::string shown = is_browser(t) ? ActivityTracker::clean_browser_title(t.window_title) : t.window_title;
-        if (search_field(title, shown, &m.text)) {
-            m.kind = MatchKind::Title;
-            return m;
-        }
+    if (title_hit(title, t, &m.text)) {
+        m.kind = MatchKind::Title;
+        return m;
     }
     return {};
+}
+
+bool has_app(const MatchAll& c) noexcept { return is_set(c.exe) || is_set(c.package); }
+int parts_of(const MatchAll& c) noexcept { return (has_app(c) ? 1 : 0) + (is_set(c.url) ? 1 : 0) + (is_set(c.title) ? 1 : 0); }
+bool is_empty(const MatchAll& c) noexcept { return parts_of(c) == 0; }
+
+RuleMatch all_hit(const MatchAll& c, const GuardTarget& t) {
+    if (parts_of(c) < 2) return {}; // not finished: it would match more than was meant
+    RuleMatch m;
+    if (has_app(c) && !app_hit(c.exe, c.package, t, m)) return {};
+    if (is_set(c.url)) {
+        if (!search_field(c.url, t.url, &m.text)) return {};
+        m.kind = MatchKind::Url;
+    }
+    if (is_set(c.title)) {
+        if (!title_hit(c.title, t, &m.text)) return {};
+        m.kind = MatchKind::Title;
+    }
+    return m;
+}
+
+// `first`, or the combination that matches when nothing did, or that names the program where `first` does not.
+RuleMatch or_all_hit(RuleMatch first, const MatchRules& r, const GuardTarget& t) {
+    if (first && (first.program || t.terminal.empty())) return first;
+    for (const MatchAll& c : r.all) {
+        RuleMatch m = all_hit(c, t);
+        if (m && (!first || m.program)) first = std::move(m);
+        if (first && (first.program || t.terminal.empty())) break;
+    }
+    return first;
+}
+
+RuleMatch any_hit(const MatchRules& r, const GuardTarget& t) {
+    return or_all_hit(first_hit(r.exe, r.title, r.url, r.package, t), r, t);
 }
 
 void sort_and_cap(std::vector<MatchPreviewRow>& rows, size_t max_rows) {
@@ -412,9 +457,20 @@ std::vector<std::string> plain_fields(const std::string& exe, const std::string&
     return out;
 }
 
-std::string join_plain(const std::vector<std::string>& v) {
+std::string join_plain(const std::vector<std::string>& v, const char* between = ", ") {
     std::string out;
-    for (const auto& s : v) out += (out.empty() ? "" : ", ") + s;
+    for (const auto& s : v) out += (out.empty() ? "" : between) + s;
+    return out;
+}
+
+// "javaw.exe with window title “Minecraft”", "youtube.com in chrome.exe with window title “Lecture”".
+std::string plain_all(const MatchAll& c) {
+    std::vector<std::string> apps = rule_match::exe_names(c.exe);
+    for (auto& s : plain_pattern(MatchKind::Package, c.package)) push_unique(apps, std::move(s));
+    const std::string app = join_plain(apps, " or "), title = join_plain(plain_pattern(MatchKind::Title, c.title), " or ");
+    std::string out = join_plain(plain_pattern(MatchKind::Url, c.url), " or ");
+    if (!app.empty()) out += (out.empty() ? "" : " in ") + app;
+    if (!title.empty()) out += (out.empty() ? "" : " with ") + title;
     return out;
 }
 
@@ -483,6 +539,20 @@ bool names_within(const std::string& few, const std::string& many) {
     return std::all_of(as.begin(), as.end(), [&](const std::string& x) { return std::find(bs.begin(), bs.end(), x) != bs.end(); });
 }
 
+bool app_within(const MatchAll& few, const std::string& exe, const std::string& package) {
+    return has_app(few) && names_within(few.exe, exe) && within(few.package, package);
+}
+
+// Whether all that `few` matches is matched by a field of `now`, or by a combination that asks for no more.
+bool all_within(const MatchAll& few, const MatchRules& now) {
+    const auto part = [](const std::string& a, const std::string& b) { return is_set(a) && within(a, b); };
+    if (app_within(few, now.exe, now.package) || part(few.url, now.url) || part(few.title, now.title)) return true;
+    return std::any_of(now.all.begin(), now.all.end(), [&](const MatchAll& c) {
+        return parts_of(c) >= 2 && (!has_app(c) || app_within(few, c.exe, c.package)) && (!is_set(c.url) || part(few.url, c.url)) &&
+               (!is_set(c.title) || part(few.title, c.title));
+    });
+}
+
 } // namespace
 
 std::string_view match_kind_key(MatchKind kind) noexcept {
@@ -523,8 +593,39 @@ bool looks_like_domain(std::string_view s) {
     return is_domain(text::to_lower_ascii(std::string(s)));
 }
 
+std::string all_to_text(const std::vector<MatchAll>& all) {
+    std::string out;
+    for (const MatchAll& c : all) {
+        if (!out.empty()) out += '\n';
+        bool first = true;
+        for (const std::string* f : {&c.exe, &c.title, &c.url, &c.package}) {
+            if (!first) out += '\x1F';
+            first = false;
+            for (const char ch : *f) out += ch == '\n' || ch == '\x1F' ? ' ' : ch;
+        }
+    }
+    return out;
+}
+
+std::vector<MatchAll> all_from_text(std::string_view text) {
+    std::vector<MatchAll> out;
+    while (!text.empty()) {
+        std::string_view line = text.substr(0, text.find('\n'));
+        text.remove_prefix(std::min(text.size(), line.size() + 1));
+        MatchAll c;
+        for (std::string* f : {&c.exe, &c.title, &c.url, &c.package}) {
+            const std::string_view part = line.substr(0, line.find('\x1F'));
+            *f = std::string(part);
+            line.remove_prefix(std::min(line.size(), part.size() + 1));
+        }
+        if (!is_empty(c)) out.push_back(std::move(c));
+    }
+    return out;
+}
+
 bool has_rules(const MatchRules& r) noexcept {
-    return is_set(r.exe) || is_set(r.title) || is_set(r.url) || is_set(r.package);
+    return is_set(r.exe) || is_set(r.title) || is_set(r.url) || is_set(r.package) ||
+           std::any_of(r.all.begin(), r.all.end(), [](const MatchAll& c) { return !is_empty(c); });
 }
 
 bool has_exclusions(const MatchRules& r) noexcept {
@@ -546,33 +647,46 @@ MatchRules tidy(const MatchRules& r) {
     t.not_title = text::trim_ascii(r.not_title);
     t.not_url = text::trim_ascii(r.not_url);
     t.not_package = text::trim_ascii(r.not_package);
+    for (const MatchAll& c : r.all) {
+        if (!is_empty(c)) t.all.push_back({exes(c.exe), text::trim_ascii(c.title), text::trim_ascii(c.url), text::trim_ascii(c.package)});
+    }
     return t;
 }
 
 RulesProblem problem(const MatchRules& r) {
-    struct Field { MatchKind kind; bool exclude; const std::string* value; };
-    const Field fields[] = {
+    struct Field { MatchKind kind; bool exclude; const std::string* value; int set = -1; };
+    std::vector<Field> fields = {
         {MatchKind::Exe, false, &r.exe}, {MatchKind::Exe, true, &r.not_exe},
         {MatchKind::Title, false, &r.title}, {MatchKind::Title, true, &r.not_title},
         {MatchKind::Url, false, &r.url}, {MatchKind::Url, true, &r.not_url},
         {MatchKind::Package, false, &r.package}, {MatchKind::Package, true, &r.not_package}};
+    for (size_t i = 0; i < r.all.size(); ++i) {
+        const MatchAll& c = r.all[i];
+        const int set = static_cast<int>(i);
+        fields.insert(fields.end(), {{MatchKind::Exe, false, &c.exe, set}, {MatchKind::Title, false, &c.title, set},
+                                     {MatchKind::Url, false, &c.url, set}, {MatchKind::Package, false, &c.package, set}});
+    }
     for (const Field& f : fields) {
         if (!is_set(*f.value)) continue;
         const std::string label = std::string(field_label(f.kind)) + (f.exclude ? ", except: " : ": ");
         if (f.kind == MatchKind::Exe) {
             for (const std::string& name : exe_names(*f.value)) {
                 if (!ends_with_exe_any_case(name) || name.find_first_of("\\/:*?\"<>|") != std::string::npos) {
-                    return {f.kind, f.exclude, label + "use full file names, such as WhatsApp.Root.exe."};
+                    return {f.kind, f.exclude, label + "use full file names, such as WhatsApp.Root.exe.", f.set};
                 }
             }
             continue;
         }
         const Compiled c = compile(*f.value);
-        if (!c.re) return {f.kind, f.exclude, label + c.error + "."};
+        if (!c.re) return {f.kind, f.exclude, label + c.error + ".", f.set};
         // A pattern that matches nothing at all ("", ".*", "a?") would count, or exclude, every window
         if (search(*c.re, std::string_view(), nullptr)) {
-            return {f.kind, f.exclude, label + "this pattern matches everything."};
+            return {f.kind, f.exclude, label + "this pattern matches everything.", f.set};
         }
+    }
+    for (size_t i = 0; i < r.all.size(); ++i) {
+        if (parts_of(r.all[i]) != 1) continue; // an empty one is dropped when it is saved
+        return {is_set(r.all[i].title) ? MatchKind::Exe : MatchKind::Title, false, "Combination: fill in at least two of these.", static_cast<int>(i)};
     }
     if (!has_rules(r)) return {MatchKind::None, false, "Fill in at least one rule to match."};
     return {};
@@ -595,7 +709,7 @@ RuleMatch excluded_by(const MatchRules& r, const GuardTarget& t) {
 }
 
 RuleMatch match(const MatchRules& r, const GuardTarget& t) {
-    RuleMatch m = first_hit(r.exe, r.title, r.url, r.package, t);
+    RuleMatch m = any_hit(r, t);
     if (m && has_exclusions(r) && excluded_by(r, t)) return {};
     return m;
 }
@@ -605,7 +719,8 @@ RuleMatch match_allowed(const MatchRules& r, const GuardTarget& t) {
     GuardTarget page = t;
     page.app_exe = "browser";
     page.package.clear();
-    return match(r, page);
+    // A combination asks for more than the browser, so it may name it
+    return or_all_hit(first_hit(r.exe, r.title, r.url, r.package, page), r, t);
 }
 
 bool lists_app(const MatchRules& r, const std::string& app) {
@@ -666,6 +781,7 @@ std::string sites_pattern(const std::vector<std::string>& sites) {
 
 bool covers(const MatchRules& now, const MatchRules& before) {
     return names_within(before.exe, now.exe) && within(before.title, now.title) && within(before.url, now.url) && within(before.package, now.package) &&
+           std::all_of(before.all.begin(), before.all.end(), [&](const MatchAll& c) { return parts_of(c) < 2 || all_within(c, now); }) &&
            names_within(now.not_exe, before.not_exe) && within(now.not_title, before.not_title) && within(now.not_url, before.not_url) &&
            within(now.not_package, before.not_package);
 }
@@ -695,24 +811,75 @@ std::vector<GuardTarget> samples(const MatchRules& r) {
         replace_all(pkg, kEllipsis, "");
         add(activity_target(pkg, "", ""));
     }
+    for (const MatchAll& c : r.all) {
+        std::vector<GuardTarget> apps;
+        for (const std::string& exe : exe_names(c.exe)) apps.push_back(activity_target(exe, "", ""));
+        for (std::string pkg : plain_pattern(MatchKind::Package, c.package)) {
+            replace_all(pkg, kEllipsis, "");
+            apps.push_back(activity_target(pkg, "", ""));
+        }
+        if (apps.empty()) apps.push_back(activity_target(is_set(c.url) ? "browser" : "", "", ""));
+        std::vector<std::string> titles, urls;
+        for (const std::string& name : plain_pattern(MatchKind::Title, c.title)) {
+            const size_t from = name.find(kOpenQuote), to = name.rfind(kCloseQuote);
+            if (from != std::string::npos && to != std::string::npos) titles.push_back(name.substr(from + 3, to - from - 3));
+        }
+        for (const std::string& site : plain_pattern(MatchKind::Url, c.url)) {
+            if (site.find(' ') != std::string::npos) continue;
+            for (const char* head : {"https://", "https://www.", "http://", "http://www."}) {
+                for (const char* tail : {"", "/"}) urls.push_back(head + site + tail);
+            }
+        }
+        if (titles.empty()) titles.emplace_back();
+        if (urls.empty()) urls.emplace_back();
+        for (const GuardTarget& app : apps) {
+            for (const std::string& title : titles) {
+                GuardTarget t = app;
+                t.window_title = title;
+                for (const std::string& url : urls) {
+                    t.url = url;
+                    if (add(t)) break;
+                }
+            }
+        }
+    }
     return out;
 }
 
 MatchRules rules_for_activity(const std::string& label, bool is_site) {
     MatchRules r;
     if (is_site) r.url = site_pattern(label);
-    else if (label.find('.') != std::string::npos) add_app(r, label);
+    else if (label.find('.') != std::string::npos) add_app(r, split_app(label).first);
     return r;
 }
 
 bool names_activity(const MatchRules& r, const std::string& label, bool is_site) {
-    if (!is_site) return lists_app(r, label);
+    if (!is_site) return lists_app(r, split_app(label).first);
     return match(r, activity_target("browser", "", "https://" + label + "/")).kind == MatchKind::Url;
+}
+
+namespace {
+constexpr std::string_view kInTerminal = ".exe in ";
+} // namespace
+
+std::string app_label(const std::string& program, const std::string& terminal) {
+    if (program.empty() || terminal.empty()) return program.empty() ? terminal : program;
+    return ends_with_exe_any_case(program) ? program + " in " + terminal : terminal; // else it could not be read back
+}
+
+std::pair<std::string, std::string> split_app(std::string_view app) {
+    const size_t at = text::to_lower_ascii(std::string(app)).rfind(kInTerminal);
+    if (at == std::string::npos || at == 0 || !ends_with_exe_any_case(app)) return {std::string(app), {}};
+    return {std::string(app.substr(0, at + 4)), std::string(app.substr(at + kInTerminal.size()))};
+}
+
+std::string activity_app(const GuardTarget& t) {
+    return !t.package.empty() ? t.package : app_label(t.app_exe, t.terminal);
 }
 
 GuardTarget activity_target(const std::string& app, const std::string& title, const std::string& url) {
     GuardTarget t{};
-    t.app_exe = app;
+    std::tie(t.app_exe, t.terminal) = split_app(app);
     t.window_title = title;
     t.url = url;
     // Android records package names, which are dotted and never end in .exe
@@ -720,14 +887,33 @@ GuardTarget activity_target(const std::string& app, const std::string& title, co
     return t;
 }
 
-std::optional<MatchedService> find(const std::vector<CategoryRule>& rules, const GuardTarget& t) {
+const CategoryRule* first_rule(const std::vector<CategoryRule>& rules, const GuardTarget& t, RuleMatch* matched) {
+    const CategoryRule* first = nullptr;
     for (const auto& r : rules) {
         RuleMatch m = match(r.rules, t);
-        if (!m) continue;
-        if (!r.has_limit()) return std::nullopt;
-        return MatchedService{r, std::move(m)};
+        if (!m || (first && !m.program)) continue;
+        first = &r;
+        const bool done = m.program || t.terminal.empty();
+        if (matched) *matched = std::move(m);
+        if (done) break;
     }
-    return std::nullopt;
+    return first;
+}
+
+std::optional<MatchedService> find(const std::vector<CategoryRule>& rules, const GuardTarget& t) {
+    RuleMatch m;
+    const CategoryRule* r = first_rule(rules, t, &m);
+    if (r && !r->has_limit() && m.program) { // what its terminal counts toward
+        r = nullptr;
+        for (const auto& x : rules) {
+            m = match(x.rules, t);
+            if (!m || m.program) continue;
+            r = &x;
+            break;
+        }
+    }
+    if (!r || !r->has_limit()) return std::nullopt;
+    return MatchedService{*r, std::move(m)};
 }
 
 std::vector<WindowTime> window_times(const std::vector<ActivityEvent>& events) {
@@ -754,9 +940,13 @@ std::vector<WindowTime> recent_apps(const std::vector<WindowTime>& windows) {
     std::unordered_map<std::string, size_t> at;
     for (const auto& w : windows) {
         if (w.app.find('.') == std::string::npos) continue; // "Windows", "browser": not an app a rule can name
-        auto [it, fresh] = at.try_emplace(w.app, out.size());
-        if (fresh) out.push_back(WindowTime{w.app, {}, {}, 0});
-        out[it->second].seconds += w.seconds;
+        const auto [program, terminal] = split_app(w.app); // a rule can name either
+        for (const std::string& app : {program, terminal}) {
+            if (app.empty()) continue;
+            auto [it, fresh] = at.try_emplace(app, out.size());
+            if (fresh) out.push_back(WindowTime{app, {}, {}, 0});
+            out[it->second].seconds += w.seconds;
+        }
     }
     std::stable_sort(out.begin(), out.end(), [](const WindowTime& a, const WindowTime& b) { return a.seconds > b.seconds; });
     return out;
@@ -774,7 +964,7 @@ MatchPreview preview(const MatchRules& r, const std::vector<WindowTime>& windows
     };
     for (const auto& w : windows) {
         const GuardTarget t = activity_target(w.app, w.title, w.url);
-        RuleMatch m = first_hit(r.exe, r.title, r.url, r.package, t);
+        RuleMatch m = any_hit(r, t);
         if (!m) continue;
         if (RuleMatch x = excluded_by(r, t)) {
             p.excluded_seconds += w.seconds;
@@ -874,7 +1064,7 @@ std::string describe(MatchKind kind, std::string_view app, std::string_view text
     }
     case MatchKind::Title: {
         std::string s = "Window title " + quoted(text);
-        if (!app.empty()) s += " in " + std::string(app);
+        if (!app.empty()) s += " in " + split_app(app).first;
         return s;
     }
     case MatchKind::None: break;
@@ -883,7 +1073,11 @@ std::string describe(MatchKind kind, std::string_view app, std::string_view text
 }
 
 std::vector<std::string> plain_matches(const MatchRules& r) {
-    return plain_fields(r.exe, r.title, r.url, r.package);
+    std::vector<std::string> out = plain_fields(r.exe, r.title, r.url, r.package);
+    for (const MatchAll& c : r.all) {
+        if (std::string s = plain_all(c); !s.empty()) push_unique(out, std::move(s));
+    }
+    return out;
 }
 
 std::string matches_summary(const MatchRules& r) {

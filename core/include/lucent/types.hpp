@@ -94,8 +94,19 @@ struct TaskException {
     int duration_minutes = 0;
 };
 
-// What recognizes an app, page or window (rule_match.hpp). Time matches when any filled match field
-// does and no filled exclude field does, whatever its kind. Every match is case-sensitive; titles,
+// A combination: matches only what all of its filled fields match. An exe and a package are the same app on
+// two systems, so either one will do.
+struct MatchAll {
+    std::string exe;
+    std::string title;
+    std::string url;
+    std::string package;
+
+    bool operator==(const MatchAll&) const = default;
+};
+
+// What recognizes an app, page or window (rule_match.hpp). Time matches when any filled match field or
+// combination does and no filled exclude field does, whatever its kind. Every match is case-sensitive; titles,
 // URLs and packages are ECMAScript regexes searched anywhere in their text.
 struct MatchRules {
     std::string exe;         // full Windows executable names, comma-separated ("WhatsApp.Root.exe")
@@ -106,6 +117,7 @@ struct MatchRules {
     std::string not_title;
     std::string not_url;
     std::string not_package;
+    std::vector<MatchAll> all{}; // each one matches on its own
 
     bool operator==(const MatchRules&) const = default;
 };

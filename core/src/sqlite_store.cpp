@@ -57,16 +57,17 @@ PadConfig pad_from_cols(sqlite3_stmt* st, int base_col) {
     return PadSynth::sanitized(p);
 }
 
-// The eight MatchRules columns of tasks and category_rules, always in this order.
+// The nine MatchRules columns of tasks and category_rules, always in this order.
 #define LUCENT_RULE_COLS \
-    "match_exe, match_title, match_url, match_package, except_exe, except_title, except_url, except_package"
-#define LUCENT_RULE_PARAMS "?,?,?,?,?,?,?,?"
+    "match_exe, match_title, match_url, match_package, except_exe, except_title, except_url, except_package, match_all"
+#define LUCENT_RULE_PARAMS "?,?,?,?,?,?,?,?,?"
 #define LUCENT_RULE_UPSERT \
     "match_exe=excluded.match_exe, match_title=excluded.match_title, match_url=excluded.match_url, " \
     "match_package=excluded.match_package, except_exe=excluded.except_exe, except_title=excluded.except_title, " \
-    "except_url=excluded.except_url, except_package=excluded.except_package"
-constexpr const char* kRuleColumns[8] = {"match_exe", "match_title", "match_url", "match_package",
-                                         "except_exe", "except_title", "except_url", "except_package"};
+    "except_url=excluded.except_url, except_package=excluded.except_package, match_all=excluded.match_all"
+constexpr int kRuleColumnCount = 9;
+constexpr const char* kRuleColumns[kRuleColumnCount] = {"match_exe", "match_title", "match_url", "match_package",
+                                                        "except_exe", "except_title", "except_url", "except_package", "match_all"};
 
 MatchRules rules_from_cols(sqlite3_stmt* st, int base_col) {
     MatchRules r;
@@ -78,12 +79,14 @@ MatchRules rules_from_cols(sqlite3_stmt* st, int base_col) {
     r.not_title = col_text(st, base_col + 5);
     r.not_url = col_text(st, base_col + 6);
     r.not_package = col_text(st, base_col + 7);
+    r.all = rule_match::all_from_text(col_text(st, base_col + 8));
     return r;
 }
 
 void bind_rules(sqlite3_stmt* st, int base_idx, const MatchRules& r) {
     const std::string* fields[8] = {&r.exe, &r.title, &r.url, &r.package, &r.not_exe, &r.not_title, &r.not_url, &r.not_package};
     for (int i = 0; i < 8; ++i) bind_text(st, base_idx + i, *fields[i]);
+    bind_text(st, base_idx + 8, rule_match::all_to_text(r.all));
 }
 
 // Ids 0 to 3 are what items were stored with when these four were the only lists.
@@ -532,7 +535,7 @@ bool SqliteStore::init_schema_locked() {
     exec_sql_locked("ALTER TABLE usage_spans ADD COLUMN match_kind TEXT NOT NULL DEFAULT '';");
     exec_sql_locked("ALTER TABLE usage_spans ADD COLUMN match_text TEXT NOT NULL DEFAULT '';");
     exec_sql_locked("ALTER TABLE usage_spans ADD COLUMN match_app TEXT NOT NULL DEFAULT '';");
-    for (const char* table : {"service_groups", "tasks", "category_rules"}) {
+    for (const char* table : {"service_groups", "tasks", "category_rules", "rule_changes", "count_idle"}) {
         for (const char* col : kRuleColumns) {
             const std::string add = std::string("ALTER TABLE ") + table + " ADD COLUMN " + col + " TEXT NOT NULL DEFAULT '';";
             exec_sql_locked(add.c_str());
@@ -634,14 +637,14 @@ void SqliteStore::migrate_match_rules_locked() {
 
         exec_sql_locked("BEGIN IMMEDIATE;");
         std::string upd = std::string("UPDATE ") + src.table + " SET ";
-        for (size_t i = 0; i < 8; ++i) upd += std::string(i ? ", " : "") + kRuleColumns[i] + "=?";
+        for (int i = 0; i < kRuleColumnCount; ++i) upd += std::string(i ? ", " : "") + kRuleColumns[i] + "=?";
         upd += " WHERE id=?;";
         bool ok = sqlite3_prepare_v2(db_, upd.c_str(), -1, &st, nullptr) == SQLITE_OK;
         if (ok) {
             for (const Row& r : rows) {
                 sqlite3_reset(st);
                 bind_rules(st, 1, src.convert(r.a, r.b, *seen));
-                bind_text(st, 9, r.id);
+                bind_text(st, 1 + kRuleColumnCount, r.id);
                 ok = ok && sqlite3_step(st) == SQLITE_DONE;
             }
             sqlite3_finalize(st);
@@ -982,8 +985,8 @@ std::vector<TaskBlock> SqliteStore::list_tasks() const {
         t.start_date = col_text(st, 31);
         if (!parse_rrule(col_text(st, 32), t.repeat)) t.repeat = RepeatRule{};
         t.allowed = rules_from_cols(st, 33);
-        t.due_day = col_text(st, 41);
-        t.steps = col_text(st, 42);
+        t.due_day = col_text(st, 33 + kRuleColumnCount);
+        t.steps = col_text(st, 34 + kRuleColumnCount);
         if (auto it = exceptions.find(t.id); it != exceptions.end()) t.exceptions = std::move(it->second);
         out.push_back(std::move(t));
     }
@@ -1068,8 +1071,8 @@ bool SqliteStore::upsert_task(const TaskBlock& task) {
     bind_text(st, 31, task.start_date);
     bind_text(st, 32, format_rrule(task.repeat, task_first_day(task)));
     bind_rules(st, 33, task.allowed);
-    bind_text(st, 41, task.due_day);
-    bind_text(st, 42, task.steps);
+    bind_text(st, 33 + kRuleColumnCount, task.due_day);
+    bind_text(st, 34 + kRuleColumnCount, task.steps);
 
     bool ok = sqlite3_step(st) == SQLITE_DONE;
     if (!ok) last_error_ = sqlite3_errmsg(db_);
@@ -1828,7 +1831,7 @@ std::vector<CategoryRule> SqliteStore::list_category_rules_locked() const {
         r.checkin_every_sec = std::max(0, sqlite3_column_int(st, 6));
         r.allow_off_duty = sqlite3_column_int(st, 7) != 0;
         r.rules = rules_from_cols(st, 8);
-        r.limit_since_s = sqlite3_column_int64(st, 16);
+        r.limit_since_s = sqlite3_column_int64(st, 8 + kRuleColumnCount);
         if (r.name.empty()) r.name = categories::default_name(r.rules); // saved before rules had names
         out.push_back(std::move(r));
     }
@@ -1864,7 +1867,7 @@ bool SqliteStore::upsert_category_rule_locked(const CategoryRule& rule) {
     sqlite3_bind_int(st, 7, std::max(0, rule.checkin_every_sec));
     sqlite3_bind_int(st, 8, rule.allow_off_duty && rule.has_limit() ? 1 : 0);
     bind_rules(st, 9, rule.rules);
-    sqlite3_bind_int64(st, 17, rule.has_limit() ? rule.limit_since_s : 0);
+    sqlite3_bind_int64(st, 9 + kRuleColumnCount, rule.has_limit() ? rule.limit_since_s : 0);
     const bool ok = sqlite3_step(st) == SQLITE_DONE;
     sqlite3_finalize(st);
     return ok;

@@ -92,17 +92,25 @@ object Dialogs {
             return
         }
         val dlg = LucentDialog(host, "Pause Block")
-        val note = LabeledField(host, "Next step, to pick this up again", "Solve problem 4", s.tinyAction.takeIf { it != "Start for 5 minutes" } ?: "")
+        val note = LabeledField(host, if (s.pauseLimited) "Next step, to pick this up again" else "Next step, to pick this up again (optional)", "Solve problem 4", s.tinyAction.takeIf { it != "Start for 5 minutes" } ?: "")
         dlg.add(note.view)
-        var minutes = 10
-        val choices = intArrayOf(5, 10, 15)
-        dlg.add(label(host, "For"))
-        dlg.add(gap(Segmented(host, choices.map { "$it min" }, 1) { minutes = choices[it] }, host, 6))
+        var minutes = if (s.pauseLimited) 10 else 0
+        val choices = if (s.pauseLimited) intArrayOf(5, 10, 15) else intArrayOf(0, 5, 15, 30, 60)
         val more = s.pausesLeft - 1
-        dlg.add(gap(Ui.text(host, if (more <= 0) "The last pause of this block."
-            else Ui.count(more, "more pause", "more pauses") + " after this one, once you have worked for as long as you paused.", TextType.Small, R.color.text_muted), host))
+        fun about() = when {
+            !s.pauseLimited -> if (minutes == 0) "Paused until you resume it." else "Asks you to resume when the time is over."
+            more <= 0 -> "The last pause of this block."
+            else -> Ui.count(more, "more pause", "more pauses") + " after this one, once you have worked for as long as you paused."
+        }
+        val aboutView = Ui.text(host, about(), TextType.Small, R.color.text_muted)
+        dlg.add(label(host, "For"))
+        dlg.add(gap(Segmented(host, choices.map { if (it == 0) "No Limit" else "$it min" }, choices.indexOf(minutes)) {
+            minutes = choices[it]
+            aboutView.text = about()
+        }, host, 6))
+        dlg.add(gap(aboutView, host))
         dlg.action("Pause", Btn.Primary) {
-            if (note.value.isEmpty()) {
+            if (s.pauseLimited && note.value.isEmpty()) {
                 note.error("Write where to pick this up again.")
                 note.edit.requestFocus()
                 return@action

@@ -12,6 +12,7 @@
 #include "lucent/loopback_http.hpp"
 #include "lucent/text_util.hpp"
 #include "platform_win.hpp"
+#include "terminals_win.hpp"
 
 #include <algorithm>
 #include <cctype>
@@ -274,6 +275,14 @@ LiveWindowSnapshot ActivityWatcherWin::capture_snapshot(int64_t now_epoch_s, int
     const ForegroundInfo fg = PlatformWin::window_info(snap.fg_hwnd);
     snap.app_exe = fg.exe_name;
     snap.window_title = fg.window_title;
+    if (terminals::lists_name(terminals_.terminals, snap.app_exe)) {
+        DWORD pid = 0;
+        GetWindowThreadProcessId(snap.fg_hwnd, &pid);
+        const ProcessKey key{pid, process_created(pid)};
+        const uint64_t ms = GetTickCount64();
+        if (!(key == in_terminal_.terminal) || ms - in_terminal_.looked_ms >= 2000) in_terminal_ = {key, ms, program_in_terminal(pid, terminals_)};
+        snap.program = in_terminal_.program;
+    }
     if (ActivityTracker::is_browser_exe(snap.app_exe)) {
         DWORD pid = 0;
         GetWindowThreadProcessId(snap.fg_hwnd, &pid);

@@ -17,6 +17,7 @@ if(WIN32)
         desktop/src/startup_win.cpp
         desktop/src/telemetry_win.cpp
         desktop/src/activity_watcher_win.cpp
+        desktop/src/terminals_win.cpp
         desktop/src/gemini_winhttp.cpp
         desktop/src/layered_overlay_win.cpp
         desktop/src/qa_capture_win.cpp

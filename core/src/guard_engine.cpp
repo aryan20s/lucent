@@ -87,7 +87,7 @@ bool is_launch_target(const std::string& launch_target, const GuardTarget& t) {
     if (!t.package.empty()) return want == text::to_lower_ascii(t.package);
     if (const size_t args = want.find(".exe "); args != std::string::npos) want.resize(args + 4);
     const std::string file = want.substr(want.find_last_of("\\/") + 1);
-    if (file.ends_with(".exe")) return !GuardEngine::is_browser_target(t) && file == text::to_lower_ascii(t.app_exe);
+    if (file.ends_with(".exe")) return !GuardEngine::is_browser_target(t) && (file == text::to_lower_ascii(t.app_exe) || file == text::to_lower_ascii(t.terminal));
     return file.size() > 4 && file.find('.') != std::string::npos && text::to_lower_ascii(t.window_title).find(file) != std::string::npos;
 }
 
@@ -203,12 +203,9 @@ std::optional<MatchedService> GuardEngine::find_matching_service(const std::vect
 }
 
 bool GuardEngine::decided_by_app_rule(const std::vector<CategoryRule>& rules, const GuardTarget& target) {
-    for (const auto& r : rules) {
-        if (const RuleMatch m = rule_match::match(r.rules, target)) {
-            return m.kind == MatchKind::Exe || m.kind == MatchKind::Package;
-        }
-    }
-    return false;
+    RuleMatch m;
+    rule_match::first_rule(rules, target, &m);
+    return m.kind == MatchKind::Exe || m.kind == MatchKind::Package;
 }
 
 bool GuardEngine::is_system_safe_app(const std::string& app_exe) {
@@ -427,7 +424,7 @@ GuardDecision GuardEngine::evaluate(const GuardTarget& target,
     }
 
     // The app as activity records it: the package on Android, where a browser's app_exe is "browser"
-    const ClassifiedActivity cls = ActivityTracker::classify(t.package.empty() ? t.app_exe : t.package, t.window_title, t.domain, t.url, false, rules);
+    const ClassifiedActivity cls = ActivityTracker::classify(rule_match::activity_app(t), t.window_title, t.domain, t.url, false, rules);
     if (!guarding) return decide(kAllow, "local-allow", "Allowed (" + cls.category + ", no matching limit or strict block)");
 
     if (is_launch_target(session.launch_target, t)) return decide(kAllow, "local-allow", "Allowed (opened by this block)");

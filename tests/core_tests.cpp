@@ -10,6 +10,7 @@
 #include "lucent/scheduler.hpp"
 #include "lucent/sqlite_store.hpp"
 #include "lucent/state_store.hpp"
+#include "lucent/terminals.hpp"
 #include "lucent/terrain.hpp"
 #include "lucent/text_edit.hpp"
 #include "lucent/text_util.hpp"
@@ -2461,7 +2462,7 @@ int main() {
         };
         SchedulerEngine s(sdb);
         for (const auto& [minutes, pauses] : std::vector<std::pair<int, int>>{{5, 1}, {10, 1}, {19, 1}, {25, 2}, {60, 6}}) {
-            CHECK(start(s, minutes, Strictness::L1_Gentle));
+            CHECK(start(s, minutes, Strictness::L2_Focused));
             CHECK(pause_state(s.session()).left == pauses && pause_state(s.session()).can);
         }
         CHECK(start(s, 30, Strictness::L2_Focused));
@@ -2490,6 +2491,31 @@ int main() {
         CHECK(again.session().running && again.session().remaining_seconds == 600 && again.session().pause_wait_sec == 60);
         CHECK(pause_label(pause_state(again.session())) == "Pause in 1 min"); // 20 minutes run and 10 left: one of 3 remains
         CHECK(start(s, 30, Strictness::L3_Lockdown) && !s.pause_for(5) && !pause_state(s.session()).can);
+
+        // A Gentle block pauses as often and as long as one likes, one right after another
+        CHECK(start(s, 5, Strictness::L1_Gentle));
+        for (int i = 0; i < 12; ++i) {
+            CHECK(pause_label(pause_state(s.session())) == "Pause" && pause_problem(s.session()).empty() && s.pause_for(90));
+            CHECK(session_on_pause(s.session()) && s.session().pause_left_sec == 5400 && !pause_state(s.session()).can);
+            s.tick(3000, t0 + 3000);
+            s.resume();
+            CHECK(s.session().running && s.session().pause_wait_sec == 0 && s.session().pauses_used == 0 && s.session().remaining_seconds == 300);
+        }
+        CHECK(s.pause_for(45));
+        s.tick(2700, t0 + 9000); // a time that was chosen still ends, so that it asks
+        CHECK(!session_on_pause(s.session()) && !s.session().running);
+        s.resume();
+        CHECK(s.pause_for(0));
+        s.tick(3 * 86400, t0 + 3 * 86400);
+        CHECK(session_on_pause(s.session()) && s.session().remaining_seconds == 300);
+        s.save_session(t0 + 3 * 86400, true);
+        SchedulerEngine later(sdb);
+        CHECK(later.restore_session(t0 + 3 * 86400 + 60) && session_on_pause(later.session()));
+        // Made stricter meanwhile: it is no way to an endless pause there
+        later.session().strictness = Strictness::L2_Focused;
+        CHECK(!session_on_pause(later.session()) && session_guards(later.session()));
+        later.resume();
+        CHECK(later.session().running && pause_state(later.session()).limited);
     }
 
     // A habit puts the block on hold and it goes on afterwards, its blocking on all along; Start Now ends any block
@@ -2833,6 +2859,199 @@ int main() {
         // The starting rules overlap on purpose: they can be edited, but take in nothing more
         for (const CategoryRule& r : rules) CHECK(hit(r.rules, r.id, seen).empty());
         CHECK(!hit(url(rule_match::sites_pattern({"youtube.com", "tiktok.com"})), "def_01_short_video").empty());
+    }
+
+    // Combinations: every filled field has to match
+    {
+        const auto window = [](const char* app, const char* title, const char* url = "") { return rule_match::activity_target(app, title, url); };
+        MatchRules mc;
+        mc.exe = "MinecraftLauncher.exe";
+        mc.all = {{"javaw.exe", "Minecraft", "", ""}};
+        CHECK(rule_match::has_rules(mc) && rule_match::problem(mc).message.empty());
+        const RuleMatch hit = rule_match::match(mc, window("javaw.exe", "Minecraft 1.21"));
+        CHECK(hit.kind == MatchKind::Title && hit.text == "Minecraft" && rule_match::describe(hit.kind, "javaw.exe", hit.text) == "Window title \xE2\x80\x9CMinecraft\xE2\x80\x9D in javaw.exe");
+        CHECK(!rule_match::match(mc, window("javaw.exe", "Eclipse")) && !rule_match::match(mc, window("chrome.exe", "Minecraft Wiki")));
+        CHECK(rule_match::match(mc, window("MinecraftLauncher.exe", "")).kind == MatchKind::Exe); // the other fields still match alone
+        CHECK(rule_match::matches_summary(mc) == "MinecraftLauncher.exe, javaw.exe with window title \xE2\x80\x9CMinecraft\xE2\x80\x9D");
+        MatchRules alone; alone.all = mc.all;
+        CHECK(categories::default_name(alone) == "Minecraft" && categories::default_name(mc) == "MinecraftLauncher");
+        mc.not_title = "Server";
+        CHECK(!rule_match::match(mc, window("javaw.exe", "Minecraft Server")) && rule_match::match(mc, window("javaw.exe", "Minecraft")));
+        mc.not_title.clear();
+
+        // An exe and a package are one app on two systems; a page and its title go together too
+        MatchRules more;
+        more.all = {{"javaw.exe", "Minecraft", "", "^com\\.mojang"}, {"", "Lecture", rule_match::site_pattern("youtube.com"), ""}};
+        CHECK(rule_match::match(more, window("com.mojang.minecraftpe", "Minecraft")) && !rule_match::match(more, window("com.discord", "Minecraft")));
+        CHECK(rule_match::match(more, window("browser", "Lecture 1", "https://www.youtube.com/watch?v=1")).kind == MatchKind::Title);
+        CHECK(!rule_match::match(more, window("browser", "Cats", "https://www.youtube.com/watch?v=2")) && !rule_match::match(more, window("browser", "Lecture 1", "https://x.com/")));
+        CHECK(rule_match::plain_matches(more).back() == "youtube.com with window title \xE2\x80\x9CLecture\xE2\x80\x9D");
+
+        // One field is not a combination: told, and never matched meanwhile
+        MatchRules half; half.all = {{"", "", "", ""}, {"javaw.exe", "", "", ""}};
+        CHECK(!rule_match::match(half, window("javaw.exe", "Eclipse")));
+        const RulesProblem p = rule_match::problem(half);
+        CHECK(p.set == 1 && p.field == MatchKind::Title && p.message == "Combination: fill in at least two of these.");
+        CHECK(rule_match::tidy(half).all.size() == 1 && !rule_match::has_rules(MatchRules{"", "", "", "", "", "", "", "", {{}}}));
+        half.all[1].title = "(";
+        CHECK(rule_match::problem(half).set == 1 && rule_match::problem(half).message == "Window titles: a parenthesis is not closed.");
+        half.all[1] = {"javaw", "Minecraft", "", ""};
+        CHECK(rule_match::problem(half).field == MatchKind::Exe && rule_match::problem(half).set == 1);
+
+        // A block may name a browser in one, which it may not on its own
+        MatchRules allowed; allowed.all = {{"chrome.exe", "Physics", "", ""}};
+        CHECK(rule_match::allowed_problem(allowed).message.empty());
+        CHECK(rule_match::match_allowed(allowed, window("chrome.exe", "Physics - Wikipedia")) && !rule_match::match_allowed(allowed, window("chrome.exe", "Cats")));
+
+        // Looser or not, for limits that wait
+        MatchRules wide = mc, narrow = mc, exe_only;
+        wide.all[0].title = "Minecraft|Eclipse";
+        narrow.all[0].url = "x";
+        exe_only.exe = "javaw.exe, MinecraftLauncher.exe";
+        CHECK(rule_match::covers(mc, mc) && rule_match::covers(wide, mc) && !rule_match::covers(mc, wide) && !rule_match::covers(narrow, mc));
+        CHECK(rule_match::covers(exe_only, mc) && !rule_match::covers(mc, exe_only) && !rule_match::covers(MatchRules{"MinecraftLauncher.exe"}, mc));
+
+        // Stored with rules, blocks, waiting changes, the idle list and the running session
+        CHECK(rule_match::all_from_text(rule_match::all_to_text(more.all)) == more.all && rule_match::all_from_text("").empty());
+        SqliteStore sdb;
+        CHECK(sdb.open(":memory:", /*seed_if_empty=*/false));
+        CategoryRule rule{"mc", mc, "Fun", LifeBucket::Fun, 1, "Minecraft", 3600};
+        rule.limit_since_s = 77;
+        CHECK(sdb.upsert_category_rule(rule) && sdb.list_category_rules().at(0).rules == mc && sdb.list_category_rules().at(0).limit_since_s == 77);
+        CHECK(sdb.set_rule_change({rule, false, 5}) && sdb.list_rule_changes().at(0).to.rules == mc);
+        CHECK(sdb.save_count_idle({more, {}, 0}) && sdb.load_count_idle().now == more);
+        TaskBlock t{};
+        t.id = "b"; t.title = "Essay"; t.allowed = allowed; t.due_day = "2027-01-02"; t.steps = "two";
+        CHECK(sdb.upsert_task(t));
+        const auto back = sdb.get_task("b");
+        CHECK(back && back->allowed == allowed && back->due_day == "2027-01-02" && back->steps == "two");
+        SchedulerEngine one(sdb);
+        CHECK(one.start_task("b", false, 1000000));
+        one.save_session(1000000, true);
+        SchedulerEngine two(sdb);
+        CHECK(two.restore_session(1000010) && two.session().allowed == allowed);
+
+        // Another rule may not take part of it
+        std::vector<CategoryRule> rules{rule};
+        MatchRules second; second.all = {{"javaw.exe", "Minecraft", "", ""}};
+        CHECK(categories::clash(rules, second, "", {}).rule && !categories::clash(rules, MatchRules{"javaw.exe"}, "mc", {}).rule);
+        second.all[0].title = "Eclipse";
+        CHECK(!categories::clash(rules, second, "", {}).rule);
+    }
+
+    // The program inside a terminal
+    {
+        using terminals::Process;
+        const std::string both = "claude.exe in alacritty.exe";
+        CHECK(rule_match::app_label("claude.exe", "alacritty.exe") == both && rule_match::app_label("claude.exe", "") == "claude.exe" && rule_match::app_label("", "alacritty.exe") == "alacritty.exe");
+        CHECK(rule_match::split_app(both) == (std::pair<std::string, std::string>{"claude.exe", "alacritty.exe"}));
+        CHECK(rule_match::split_app("Code.exe").second.empty() && rule_match::split_app("com.discord").first == "com.discord");
+        const GuardTarget claude = rule_match::activity_target(both, "Essay", ""), prompt = rule_match::activity_target("alacritty.exe", "pwsh", "");
+        CHECK(claude.app_exe == "claude.exe" && claude.terminal == "alacritty.exe" && claude.package.empty() && rule_match::activity_app(claude) == both);
+
+        // The terminal's rule is the default, whichever is newer; one that names the program is the exception
+        CategoryRule term{"term", MatchRules{"alacritty.exe"}, "System", LifeBucket::Work, 1, "Terminal"};
+        CategoryRule code{"code", MatchRules{"claude.exe"}, "Work", LifeBucket::Work, 2, "Claude Code"};
+        const std::vector<CategoryRule> rules{term, code};
+        const auto cat = [&](const std::vector<CategoryRule>& r, const std::string& app) { return ActivityTracker::classify(app, "", "", "", false, r).category; };
+        CHECK(cat(rules, both) == "Work" && cat(rules, "alacritty.exe") == "System" && cat(rules, "nvim.exe in alacritty.exe") == "System");
+        CHECK(cat({term}, both) == "System" && cat({code}, "alacritty.exe") == "Uncategorized");
+        CategoryRule except = term; except.rules.not_exe = "claude.exe";
+        CHECK(cat({except}, both) == "Uncategorized" && cat({except}, "alacritty.exe") == "System");
+        CategoryRule combo = code; combo.rules = {}; combo.rules.all = {{"claude.exe", "Essay", "", ""}};
+        CHECK(rule_match::first_rule({term, combo}, claude)->id == "code" && rule_match::first_rule({term, combo}, prompt)->id == "term");
+
+        // Limits: the exception does not get out of a limit on the terminal
+        term.daily_limit_sec = 600;
+        CHECK(rule_match::find({term, code}, claude)->service.id == "term" && rule_match::find({code, term}, claude)->service.id == "term");
+        code.daily_limit_sec = 1200;
+        CHECK(rule_match::find({term, code}, claude)->service.id == "code" && rule_match::find({term, code}, prompt)->service.id == "term");
+        const std::vector<WindowTime> seen{{both, "Essay", "", 900}, {"alacritty.exe", "pwsh", "", 60}};
+        CHECK(categories::clash({term}, code.rules, "", seen).rule);
+        term.daily_limit_sec = -1;
+        CHECK(!categories::clash({term}, code.rules, "", seen).rule && !categories::clash({code}, term.rules, "", seen).rule);
+        CHECK(categories::clash({term}, MatchRules{"alacritty.exe"}, "", seen).rule);
+
+        // Lists: both names are suggested, and a click names the program
+        const auto apps = rule_match::recent_apps(seen);
+        CHECK(apps.size() == 2 && apps[0].app == "alacritty.exe" && apps[0].seconds == 960 && apps[1].app == "claude.exe" && apps[1].seconds == 900);
+        CHECK(rule_match::rules_for_activity(both, false).exe == "claude.exe" && rule_match::names_activity(code.rules, both, false) && !rule_match::names_activity(term.rules, both, false));
+        CHECK(categories::coverage({term, code}, claude, {}).starts_with("counts toward Claude Code"));
+
+        // A block that allows or opened the terminal allows what runs in it
+        CHECK(rule_match::match_allowed(MatchRules{"alacritty.exe"}, claude) && rule_match::match_allowed(MatchRules{"claude.exe"}, claude) && !rule_match::match_allowed(MatchRules{"claude.exe"}, prompt));
+
+        SqliteStore sdb;
+        CHECK(sdb.open(":memory:", /*seed_if_empty=*/false) && sdb.upsert_category_rule(rules[0]) && sdb.upsert_category_rule(rules[1]));
+        const int64_t noon = local_epoch_at(local_day_of(static_cast<int64_t>(std::time(nullptr))), 12 * 60);
+        ActivityEvent ev{0, SqliteStore::compute_day_bucket(noon, 4), noon, noon + 600, both, "Essay", "", "", "Work", LifeBucket::Work, false};
+        CHECK(sdb.upsert_activity_event(ev));
+        const auto usage = categories::usage(sdb.list_window_totals({ev.day_bucket}), nullptr, sdb.list_category_rules());
+        CHECK(usage.seconds_by_rule.at("code") == 600 && usage.seconds_by_rule.count("term") == 0);
+
+        // Finding it: alacritty > pwsh > claude, with what claude itself started left alone
+        const terminals::Lists lists{"alacritty.exe, WindowsTerminal.exe", "pwsh.exe, cmd.exe"};
+        std::unordered_map<uint32_t, terminals::Facts> facts;
+        std::vector<Process> all;
+        const auto add = [&](uint32_t pid, uint32_t parent, const char* exe, int64_t started, bool console = true) {
+            all.push_back({pid, parent, exe});
+            facts[pid] = {started, console};
+        };
+        const auto look = [&](uint32_t pid) {
+            return terminals::sessions(all, pid, lists, [&](uint32_t p) { const auto it = facts.find(p); return it != facts.end() ? it->second : terminals::Facts{}; });
+        };
+        add(1, 0, "explorer.exe", 10, false);
+        add(2, 1, "alacritty.exe", 100, false);
+        add(3, 2, "conhost.exe", 100);
+        add(4, 2, "pwsh.exe", 101);
+        CHECK(look(2).size() == 1 && terminals::program_in_front(look(2), 900).empty() && terminals::preview(look(2)) == "No program running");
+        add(5, 4, "claude.exe", 200);
+        add(6, 5, "cmd.exe", 300);
+        add(7, 6, "git.exe", 301);
+        CHECK(terminals::program_in_front(look(2), 900) == "claude.exe" && terminals::preview(look(2)) == "claude.exe");
+        CHECK(terminals::program_in_front(look(2), 200 + terminals::kMinRunSec - 1).empty() && terminals::program_in_front(look(2), 200 + terminals::kMinRunSec) == "claude.exe");
+        add(8, 4, "Code.exe", 400, false);   // opened from the prompt, in a window of its own
+        add(9, 4, "stray.exe", 50);          // older than its parent: the id was used again
+        CHECK(terminals::program_in_front(look(2), 900) == "claude.exe");
+        CHECK(look(99).empty() && terminals::program_in_front({}, 900).empty());
+        // Tabs: only when all of them run the same
+        add(20, 1, "WindowsTerminal.exe", 100, false);
+        add(21, 20, "OpenConsole.exe", 100);
+        add(22, 20, "pwsh.exe", 101);
+        add(23, 22, "cmd.exe", 102);         // a shell started from a shell
+        add(24, 23, "claude.exe", 103);
+        CHECK(terminals::program_in_front(look(20), 900) == "claude.exe");
+        add(25, 20, "cmd.exe", 110);
+        CHECK(terminals::program_in_front(look(20), 900).empty() && terminals::preview(look(20)) == "claude.exe, cmd.exe");
+        add(26, 25, "claude.exe", 111);
+        CHECK(terminals::program_in_front(look(20), 900) == "claude.exe" && terminals::preview(look(20)) == "claude.exe");
+        add(27, 20, "nu.exe", 120);          // not listed as a shell: it shows by name
+        CHECK(terminals::preview(look(20)) == "claude.exe, nu.exe");
+
+        // The two lists, and changes to them that a limit holds back
+        CHECK(terminals::from_text("").now == terminals::Lists{} && terminals::lists_name("Alacritty.exe, x.exe", "alacritty.EXE") && !terminals::lists_name("x.exe", "ax.exe"));
+        CHECK(terminals::problem("alacritty").size() > 0 && terminals::problem("alacritty.exe, ").empty() && terminals::problem("").empty());
+        const terminals::Config start{{"alacritty.exe", "pwsh.exe"}, {}, 0};
+        const int64_t due = categories::looser_from(noon, 4);
+        std::string why;
+        code.daily_limit_sec = -1;
+        CHECK(terminals::edit(start, {"", "pwsh.exe"}, {code}, seen, noon, 4, &why).due_s == 0 && why.empty()); // no limit
+        code.daily_limit_sec = 1200;
+        const auto more = terminals::edit(start, {"alacritty.exe,WindowsTerminal.exe, ALACRITTY.exe", "pwsh.exe, nu.exe"}, {code}, seen, noon, 4, &why);
+        CHECK(more.due_s == 0 && why.empty() && more.now == (terminals::Lists{"alacritty.exe, WindowsTerminal.exe", "pwsh.exe, nu.exe"}));
+        const auto gone = terminals::edit(start, {"wezterm-gui.exe", "pwsh.exe"}, {code}, seen, noon, 4, &why);
+        CHECK(gone.due_s == due && why == "claude.exe" && gone.now.terminals == "alacritty.exe, wezterm-gui.exe" && gone.edited().terminals == "wezterm-gui.exe");
+        CHECK(terminals::edit(gone, gone.later, {code}, seen, noon + 86400, 4).due_s == due); // it does not wait anew
+        CHECK(terminals::edit(gone, start.now, {code}, seen, noon, 4).due_s == 0);            // taken back
+        CHECK(terminals::edit(start, {"alacritty.exe", ""}, {code}, seen, noon, 4).due_s == due);
+        const auto hidden = terminals::edit(start, {"alacritty.exe", "pwsh.exe, claude.exe, nu.exe"}, {code}, seen, noon, 4, &why);
+        CHECK(hidden.due_s == due && why == "claude.exe" && hidden.now.shells == "pwsh.exe, nu.exe");
+        CHECK(terminals::edit(start, {"", "pwsh.exe"}, {code}, {}, noon, 4).due_s == 0); // it never ran in there
+        for (const auto& c : {start, gone}) {
+            const auto again = terminals::from_text(terminals::to_text(c));
+            CHECK(again.now == c.now && again.due_s == c.due_s && (c.due_s == 0 || again.later == c.later));
+        }
+        CHECK(terminals::from_text(terminals::to_text({{"", ""}, {}, 0})).now == (terminals::Lists{"", ""})); // emptied stays empty
     }
 
     // Work needed for a free Park & Close is added up over the day

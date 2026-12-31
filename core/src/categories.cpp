@@ -6,7 +6,6 @@
 #include "lucent/text_util.hpp"
 
 #include <algorithm>
-#include <tuple>
 
 namespace lucent::categories {
 
@@ -158,6 +157,11 @@ std::string default_name(const MatchRules& rules) {
     const std::vector<std::string> entries = rule_match::plain_matches(rules);
     if (entries.empty()) return "Rule";
     std::string name = entries.front();
+    if (MatchRules fields = rules; !fields.all.empty()) { // a combination alone is named by its title: "Minecraft"
+        fields.all.clear();
+        const size_t from = name.find("\xE2\x80\x9C"), to = name.find("\xE2\x80\x9D");
+        if (!rule_match::has_rules(fields) && from != std::string::npos && to != std::string::npos) return name.substr(from + 3, to - from - 3);
+    }
     if (is_exe(text::to_lower_ascii(name))) name.resize(name.size() - 4);
     return name;
 }
@@ -236,8 +240,7 @@ bool same_rule(const CategoryRule& a, const CategoryRule& b) {
 }
 
 bool same_matches(const MatchRules& a, const MatchRules& b) {
-    const auto all = [](const MatchRules& r) { return std::tie(r.exe, r.title, r.url, r.package, r.not_exe, r.not_title, r.not_url, r.not_package); };
-    return all(a) == all(b);
+    return a == b;
 }
 
 bool CountIdle::matches(const GuardTarget& t) const {
@@ -305,7 +308,13 @@ Clash clash(const std::vector<CategoryRule>& rules, const MatchRules& edited, co
     for (const GuardTarget& t : tries) {
         const RuleMatch m = newly(t);
         if (!m) continue;
-        for (const CategoryRule& r : rules) if (r.id != id && rule_match::match(r.rules, t)) return found(r, t, m);
+        for (const CategoryRule& r : rules) {
+            const RuleMatch other = r.id != id ? rule_match::match(r.rules, t) : RuleMatch{};
+            if (!other) continue;
+            // A program in a terminal has its own rule beside the terminal's, but not to get out of a limit on it
+            if (m.program != other.program && (other.program || !r.has_limit())) continue;
+            return found(r, t, m);
+        }
     }
     for (const CategoryRule& r : rules) { // the edited rule may be the wider one: "youtube.com" over "youtube.com/shorts"
         if (r.id == id) continue;
@@ -323,7 +332,7 @@ std::string coverage(const std::vector<CategoryRule>& rules, const GuardTarget& 
         return "counts toward " + r.name + ", " + std::to_string((it != used.end() ? it->second : 0) / 60) + " of " +
                std::to_string(r.daily_limit_sec / 60) + " min today";
     }
-    const std::string& app = target.package.empty() ? target.app_exe : target.package;
+    const std::string app = rule_match::activity_app(target);
     const CategoryRule* r = ActivityTracker::find_rule(rules, app, target.window_title, target.domain, target.url);
     return r ? "is covered by " + r->name : "is not covered by a rule";
 }
@@ -393,7 +402,7 @@ View view(const std::vector<CategoryRule>& rules, const Usage& usage, const Quer
     const auto found = [&](const CategoryRule& r, int bucket) {
         // What the list shows, the patterns themselves as the editor shows them, or the page an address names
         return q.empty() || has(r.name) || has(r.category) || has(bucket_category(bucket)) ||
-               has(rule_match::rules_summary(r.rules)) || has(r.rules.url) || has(r.rules.title) || has(r.rules.package) ||
+               has(rule_match::rules_summary(r.rules)) || has(r.rules.url) || has(r.rules.title) || has(r.rules.package) || has(rule_match::all_to_text(r.rules.all)) ||
                (!address.url.empty() && rule_match::match(r.rules, address).kind == MatchKind::Url);
     };
     for (const CategoryRule& r : rules) {

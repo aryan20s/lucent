@@ -29,6 +29,7 @@ add_library(lucent_core STATIC
     src/activity.cpp
     src/guard_engine.cpp
     src/rule_match.cpp
+    src/terminals.cpp
     src/categories.cpp
     src/text_util.cpp
     src/loopback_http.cpp

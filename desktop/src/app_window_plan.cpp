@@ -742,7 +742,7 @@ void AppWindow::open_pause() {
     }
     if (in_tray_) restore_from_tray();
     open_modal(ModalKind::PauseBlock);
-    pause_minutes_ = 10;
+    pause_minutes_ = session_is_gentle(sched_.session()) ? 0 : 10;
     in_pause_note_ = to_wide(first_step(sched_.session().tiny_action));
     focused_field_ = TextFieldId::PauseNote;
     select_all_text();
@@ -1019,7 +1019,8 @@ void AppWindow::offer_prompts(int64_t now_s, uint32_t idle_s, int passed_s, bool
         const bool away = asleep || live_snap_.is_afk || (guard_overlay_.is_visible() && idle_s >= static_cast<uint32_t>(settings_.afk_threshold_sec));
         const auto doing = TimeCheck::doing(settings_.off_duty || !settings_.time_checks, sched_.guarded(), away, asking);
         std::string place = live_snap_.domain;
-        if (place.empty()) place = live_snap_.app_exe.substr(0, live_snap_.app_exe.rfind('.'));
+        const std::string app = live_snap_.target().app_exe;
+        if (place.empty()) place = app.substr(0, app.rfind('.'));
         if (text::to_lower_ascii(place) == "lucent") place.clear();
         time_check_due_ = time_check_.on_time(now_s, passed_s, doing, place) || (time_check_due_ && doing != TimeCheck::Doing::Rest && !time_check_.long_away());
         if (time_check_.long_away() && reminder_win_.is_visible() && reminder_win_.card().kind == "time") { // about time before the break

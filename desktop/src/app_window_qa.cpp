@@ -827,6 +827,14 @@ bool AppWindow::run_visual_qa(const std::wstring& out_dir) {
             settle_and_snap(L"12c_modal_edit_block_browser_allowed");
             modal_scroll_y_ = modal_scroll_target_ = 0.0f;
             modal_submit_attempted_ = false;
+            // In a combination a browser is fine too
+            in_rules_[0] = L"Code.exe";
+            in_rule_sets_ = {{L"chrome.exe", L"Physics", L"", L""}};
+            render(true);
+            modal_scroll_y_ = modal_scroll_target_ = std::max(0.0f, modal_content_h_ - modal_viewport_h_);
+            settle_and_snap(L"12c3_modal_edit_block_combination", /*reset_scroll=*/false);
+            in_rule_sets_.clear();
+            in_rules_[0] = L"zen.exe";
             // With an exclusion it is fine, and the message goes
             in_rules_[1] = L""; in_rules_[2] = L""; in_rules_[3] = L"YouTube"; rule_rows_ = 0b0011;
             render(true);
@@ -1201,6 +1209,34 @@ bool AppWindow::run_visual_qa(const std::wstring& out_dir) {
                 << "pause_over_asks_and_blocks=" << (asks ? "true" : "false") << "\n"
                 << "resume_goes_on_next_pause_waits=" << (goes_on && waits ? "true" : "false") << "\n";
             close_modal();
+            {   // A Gentle block pauses without a note, a count, a wait or an end
+                const ActiveSession strict = sched_.session();
+                sched_.session().strictness = Strictness::L1_Gentle;
+                sched_.session().running = true;
+                sched_.session().pause_wait_sec = 0;
+                toast_until_ms_ = 0; toast_msg_.clear();
+                open_pause();
+                in_pause_note_.clear();
+                settle_and_snap(L"11i3_modal_pause_gentle");
+                submit_active_modal();
+                const bool endless = modal_ == ModalKind::None && session_on_pause(sched_.session()) && sched_.session().pause_left_sec == kOpenPauseSec;
+                sched_.tick(7200, now_epoch());
+                offer_prompts(now_epoch(), 0);
+                const bool silent = !reminder_win_.is_visible();
+                sched_.resume();
+                pause_for(60);
+                const bool again = session_on_pause(sched_.session()) && sched_.session().pause_left_sec == 3600;
+                sched_.tick(3600, now_epoch());
+                offer_prompts(now_epoch(), 0);
+                const bool asked = reminder_win_.is_visible() && reminder_win_.card().kind == "paused";
+                reminder_win_.press(0);
+                rep << "gentle_pause_has_no_end=" << (endless && silent ? "true" : "false") << "\n"
+                    << "gentle_pauses_again_at_once=" << (again && asked && sched_.session().running ? "true" : "false") << "\n";
+                page_ = NavPage::Today;
+                settle_and_snap(L"11i4_today_gentle");
+                sched_.session() = strict;
+            }
+            pause_for(5); // told why not
             settle_and_snap(L"11i2_today_pause_waits");
             reminder_win_.hide_reminder(/*immediate=*/true);
             toast_until_ms_ = 0; toast_msg_.clear();
@@ -1471,6 +1507,146 @@ bool AppWindow::run_visual_qa(const std::wstring& out_dir) {
         modal_scroll_y_ = modal_scroll_target_;
         settle_and_snap(L"18c9_modal_custom_limit");
         close_modal();
+    }
+
+    // Combinations, and the programs in terminals
+    {
+        std::ofstream rep{std::filesystem::path(out_dir + L"\\qa_combine_check.txt")};
+        const auto say = [&](const char* what, bool ok) { rep << what << "=" << (ok ? "true" : "false") << "\n"; };
+        const auto no_toast = [&]() { toast_until_ms_ = 0; toast_msg_.clear(); };
+        const auto press = [&](const char* id) {
+            render(true);
+            for (const auto& b : buttons_) if (b.hash == hash_cstr(id)) { const auto click = b.on_click; click(); return true; }
+            return false;
+        };
+        const auto part = [](int i) { return static_cast<TextFieldId>(static_cast<int>(TextFieldId::RuleSet0) + i); };
+        const std::vector<CategoryRule> before = category_rules_;
+        const NavPage page = page_;
+        const int mode = stats_mode_;
+        page_ = NavPage::Stats;
+        stats_mode_ = 2;
+        const int64_t now_s = now_epoch();
+        const std::string day = sched_.day_bucket(now_s);
+        const auto event = [&](const char* app, const char* title, int64_t from, int64_t secs) {
+            ActivityEvent ev{0, day, now_s - from, now_s - from + secs, app, title, "", "", "Uncategorized", LifeBucket::Rest, false};
+            db_.upsert_activity_event(ev);
+            return ev;
+        };
+        std::vector<ActivityEvent> events{event("javaw.exe", "Minecraft 1.21", 30000, 4800), event("javaw.exe", "Eclipse", 25000, 600),
+                                          event("claude.exe in alacritty.exe", "Lucent", 24000, 7200), event("nvim.exe in alacritty.exe", "notes.md", 16000, 900)};
+
+        open_modal(ModalKind::EditCategoryRule);
+        in_cat_rule_name_ = L"Minecraft";
+        rule_rows_ = 0b0001;
+        rule_field_buffer(TextFieldId::RuleExe)->assign(L"MinecraftLauncher.exe");
+        in_rule_sets_ = {{L"javaw.exe", L"", L"", L""}};
+        settle_and_snap(L"23a_modal_combination_one_field");
+        const bool refused = !rules_problem_.message.empty() && rules_problem_.set == 0;
+        submit_active_modal();
+        say("combination_needs_two", refused && modal_ == ModalKind::EditCategoryRule && focused_field_ == part(1));
+        for (const wchar_t c : std::wstring(L"Minecraft")) on_char(c);
+        say("combination_typed", in_rule_sets_[0][1] == L"Minecraft" && rule_fields_problem().message.empty());
+        focused_field_ = TextFieldId::None;
+        modal_submit_attempted_ = false;
+        settle_and_snap(L"23b_modal_combination");
+        say("combination_preview", rules_preview_.total_seconds == 4800 && rules_preview_.rows.size() == 1);
+        modal_scroll_y_ = modal_scroll_target_ = std::max(0.0f, modal_content_h_ - modal_viewport_h_);
+        modal_scroll_y_ = modal_scroll_target_ = std::min(modal_scroll_target_, 330.0f);
+        settle_and_snap(L"23b2_modal_combination_preview", /*reset_scroll=*/false);
+        submit_active_modal();
+        no_toast();
+        const auto saved = std::find_if(category_rules_.begin(), category_rules_.end(), [](const CategoryRule& r) { return r.name == "Minecraft"; });
+        say("combination_saved", saved != category_rules_.end() && saved->rules.all.size() == 1 && saved->rules.all[0].title == "Minecraft" && saved->rules.exe == "MinecraftLauncher.exe");
+        if (saved != category_rules_.end()) {
+            const CategoryRule again = *saved;
+            open_edit_category_rule(again);
+            render(true);
+            say("combination_opens", in_rule_sets_.size() == 1 && in_rule_sets_[0][0] == L"javaw.exe" && rule_fields() == again.rules);
+            press("mr_s0");
+            say("combination_removed", in_rule_sets_.empty());
+            close_modal();
+        }
+        settle_and_snap(L"23c_categories_combination");
+
+        // Claude Code in a terminal: a click on it makes the exception, beside the terminal's own rule
+        CategoryRule term{};
+        term.id = "qa_term"; term.name = "Terminal"; term.category = "System"; term.rules.exe = "alacritty.exe";
+        for (const auto& r : before) if (r.rules.exe.find("alacritty.exe") != std::string::npos) db_.delete_category_rule(r.id);
+        db_.upsert_category_rule(term);
+        reclassify_and_refresh();
+        stats_mode_ = 1;
+        refresh_activity_summary();
+        const auto cat = [&](const char* app) {
+            const auto it = std::find_if(activity_summary_.top_apps.begin(), activity_summary_.top_apps.end(), [&](const ActivityItemTotal& t) { return t.label == app; });
+            return it != activity_summary_.top_apps.end() ? it->category : std::string();
+        };
+        say("terminal_rule_is_the_default", cat("claude.exe in alacritty.exe") == "System");
+        open_quick_categorize("claude.exe in alacritty.exe", false, "System", LifeBucket::Work);
+        in_cat_name_ = L"Work";
+        in_cat_rule_name_ = L"Claude Code";
+        settle_and_snap(L"23d_modal_program_rule");
+        submit_active_modal();
+        no_toast();
+        refresh_activity_summary();
+        say("program_rule_is_the_exception", modal_ == ModalKind::None && cat("claude.exe in alacritty.exe") == "Work" && cat("nvim.exe in alacritty.exe") == "System");
+        render(true);
+        scroll_y_ = scroll_target_ = std::max(0.0f, content_height_ - viewport_height_);
+        settle_and_snap(L"23e_top_apps_programs", /*reset_scroll=*/false);
+        LiveWindowSnapshot live{};
+        live.app_exe = "alacritty.exe"; live.program = "claude.exe"; live.window_title = "Lucent";
+        last_target_ = live.target();
+        stats_mode_ = 2;
+        refresh_category_usage();
+        settle_and_snap(L"23e2_categories_program_last_used");
+
+        // Settings: which apps are terminals and shells
+        qa_terminals_ = {{"alacritty.exe", {{"claude.exe", "pwsh.exe", 1}}}, {"alacritty.exe", {{"", "pwsh.exe", 0}}},
+                         {"WindowsTerminal.exe", {{"claude.exe", "pwsh.exe", 1}, {"nvim.exe", "bash.exe", 1}, {"", "pwsh.exe", 0}}}};
+        page_ = NavPage::Settings;
+        render(true);
+        scroll_y_ = scroll_target_ = std::max(0.0f, content_height_ - viewport_height_);
+        settle_and_snap(L"23f_settings_terminals", /*reset_scroll=*/false);
+        say("terminals_opens", press("st_term") && modal_ == ModalKind::Terminals);
+        settle_and_snap(L"23g_modal_terminals", /*reset_scroll=*/false);
+        say("terminals_start_with_alacritty", in_terminals_[0] == L"alacritty.exe" && terminal_rows_.size() == 2 && terminal_rows_[1].second == L"No program running");
+        in_terminals_[0] = L"alacritty.exe, WindowsTerminal.exe";
+        settle_and_snap(L"23g2_modal_terminals_tabs", /*reset_scroll=*/false);
+        say("terminals_preview_follows", terminal_rows_.size() == 3 && terminal_rows_[2].second == L"claude.exe, nvim.exe, pwsh.exe");
+        submit_active_modal();
+        say("terminals_saved", modal_ == ModalKind::None && terminals_.due_s == 0 && terminals_.now.terminals == "alacritty.exe, WindowsTerminal.exe" && !terminal_names_.empty());
+        open_modal(ModalKind::Terminals);
+        in_terminals_[1] = L"pwsh";
+        submit_active_modal();
+        settle_and_snap(L"23g3_modal_terminals_bad_name", /*reset_scroll=*/false);
+        say("terminals_bad_name_refused", modal_ == ModalKind::Terminals && focused_field_ == TextFieldId::TerminalShells);
+        close_modal();
+        // A limit on what runs there: taking the terminal out waits
+        for (CategoryRule r : category_rules_) if (r.name == "Claude Code") { r.daily_limit_sec = 14400; db_.upsert_category_rule(r); }
+        load_rules();
+        open_modal(ModalKind::Terminals);
+        in_terminals_[0] = L"WindowsTerminal.exe";
+        settle_and_snap(L"23h_modal_terminals_limit", /*reset_scroll=*/false);
+        submit_active_modal();
+        no_toast();
+        say("terminal_taken_out_later", terminals_.due_s > now_epoch() && terminals::lists_name(terminals_.now.terminals, "alacritty.exe") && terminals_.later.terminals == "WindowsTerminal.exe");
+        settle_and_snap(L"23h2_settings_terminals_wait", /*reset_scroll=*/false);
+        open_modal(ModalKind::Terminals);
+        settle_and_snap(L"23h3_modal_terminals_waits", /*reset_scroll=*/false);
+        close_modal();
+        apply_waiting_changes(terminals_.due_s);
+        say("terminals_start_when_due", terminals_.due_s == 0 && terminals_.now.terminals == "WindowsTerminal.exe");
+        set_terminals({});
+        qa_terminals_.reset();
+
+        // As it was
+        for (ActivityEvent& ev : events) { ev.end_epoch_s = ev.start_epoch_s; db_.upsert_activity_event(ev); }
+        for (const auto& r : db_.list_category_rules()) if (std::none_of(before.begin(), before.end(), [&](const CategoryRule& b) { return b.id == r.id; })) db_.delete_category_rule(r.id);
+        for (const auto& r : before) db_.upsert_category_rule(r);
+        scroll_y_ = scroll_target_ = 0.0f;
+        reclassify_and_refresh();
+        page_ = page;
+        stats_mode_ = mode;
+        no_toast();
     }
 
     // A looser limit waits, a stricter one does not, and a second rule for the same thing is refused

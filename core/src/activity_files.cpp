@@ -1,5 +1,6 @@
 #include "lucent/activity_files.hpp"
 #include "lucent/activity.hpp"
+#include "lucent/rule_match.hpp"
 #include "lucent/text_util.hpp"
 
 #include "sqlite3.h"
@@ -1038,7 +1039,12 @@ std::vector<std::string> ActivityFiles::seen_apps() {
     std::vector<std::string> out;
     if (!totals_) return out;
     Stmt all(totals_, "SELECT DISTINCT app FROM items WHERE away=0 AND app LIKE '%.%' ORDER BY app;");
-    while (all.row()) out.push_back(all.text(0));
+    while (all.row()) {
+        const auto [program, terminal] = rule_match::split_app(all.text(0));
+        for (const std::string& app : {program, terminal}) {
+            if (!app.empty() && std::find(out.begin(), out.end(), app) == out.end()) out.push_back(app);
+        }
+    }
     return out;
 }
 

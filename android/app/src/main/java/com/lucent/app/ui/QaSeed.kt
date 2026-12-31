@@ -1,6 +1,7 @@
 package com.lucent.app.ui
 
 import com.lucent.app.LucentCore
+import com.lucent.app.MatchAll
 import com.lucent.app.MatchRules
 import com.lucent.app.RepeatRule
 import org.json.JSONObject
@@ -42,6 +43,9 @@ object QaSeed {
             .put("rules", MatchRules(url = "^https://(www\\.)?(x|instagram)\\.com/", pkg = "^com\\.(twitter\\.android|instagram\\.android)$",
                 notUrl = "/direct/").toJson()).put("bucket", 3).put("limit_min", 30).toString())
         LucentCore.nSaveCategoryRule(JSONObject().put("rules", MatchRules(title = "Blender").toJson()).put("name", "Blender").put("bucket", 1).put("category", "3D Art").toString())
+
+        LucentCore.nSaveCategoryRule(JSONObject().put("rules", MatchRules(all = listOf(MatchAll(title = "Lecture", pkg = "^com\\.google\\.android\\.youtube$"))).toJson())
+            .put("name", "Lectures").put("bucket", 0).toString())
 
         // Yesterday's activity, for the app suggestions and the limit preview
         var at = System.currentTimeMillis() / 1000 - 86400

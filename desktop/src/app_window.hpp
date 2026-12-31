@@ -16,6 +16,7 @@
 #include "platform_win.hpp"
 #include "reopen_win.hpp"
 #include "startup_win.hpp"
+#include "terminals_win.hpp"
 #include "reminder_overlay_win.hpp"
 #include "sightline_pill_win.hpp"
 #include "telemetry_win.hpp"
@@ -67,6 +68,7 @@ enum class ModalKind : int {
     ConfirmClearData = 10,
     EditCategoryRule = 12,
     CountIdle = 16, // what counts without input
+    Terminals = 17, // which apps are terminals, and which programs in them are shells
     ProgressGoals = 13,
     GuardAppeal = 14,
     QuitLucent = 15
@@ -126,6 +128,10 @@ enum class TextFieldId : int {
     RuleNotUrl,
     RulePackage,
     RuleNotPackage,
+    // Combinations, consecutive: exe, title, URL and package of each
+    RuleSet0 = 900,
+    TerminalApps = 960,
+    TerminalShells,
     // The steps of a task being written, consecutive (app_window_steps.cpp)
     Step0 = 1000
 };
@@ -558,6 +564,11 @@ private:
     bool has_limits() const;
     void load_count_idle();
     void set_count_idle(const categories::CountIdle& list);
+    void load_terminals();
+    void set_terminals(const terminals::Config& c);
+    void show_terminal_lists(const terminals::Lists& l); // in the dialog's fields
+    terminals::Lists typed_terminals() const;
+    void refresh_terminal_preview();
     float draw_stats_input(D2D1_RECT_F view, float y);
     // Progress statistics, one function per card (each returns the y below it)
     float draw_progress_kpis(D2D1_RECT_F view, float y);
@@ -612,6 +623,7 @@ private:
     DialogSpec dialog_confirm_clear();
     DialogSpec dialog_category_rule();
     DialogSpec dialog_count_idle();
+    DialogSpec dialog_terminals();
     DialogSpec dialog_progress_goals();
     DialogSpec dialog_guard_appeal();
     RowButton cancel_button(const char* id);
@@ -660,6 +672,7 @@ private:
     void load_rule_activity();
     void refresh_rules_state();                        // problem and preview, when a field changed
     float draw_rules_editor(float l, float y, float r);
+    float draw_rule_sets(float l, float y, float r, bool& first);
     float draw_rules_preview(float l, float y, float r);
     void draw_rule_input(D2D1_RECT_F r, TextFieldId id, const wchar_t* placeholder);
     void show_add_rule_menu(D2D1_RECT_F anchor);
@@ -946,6 +959,15 @@ private:
     std::vector<categories::RuleChange> rule_changes_;
     categories::CountIdle count_idle_;
     std::wstring count_idle_names_ = L"None";
+    terminals::Config terminals_;
+    std::wstring terminal_names_;
+    std::array<std::wstring, 2> in_terminals_{}; // the dialog: terminals, shells
+    std::string terminals_key_;                  // what the preview was made for, and when
+    uint64_t terminals_ms_ = 0;
+    std::vector<std::pair<std::wstring, std::wstring>> terminal_rows_; // an open terminal, and what runs in it
+    terminals::Config terminals_after_;          // as saving would leave it
+    std::string terminals_because_;
+    std::optional<std::vector<OpenTerminal>> qa_terminals_;
     std::vector<EmergencyExitRecord> exits_;
     std::unordered_map<std::string, int64_t> service_used_sec_;
     ActivitySummary activity_summary_{};
@@ -1283,6 +1305,7 @@ private:
     bool reveal_limit_ = false;          // a limit was just chosen: scroll its fields into view
     // Match rules of the open dialog: match and except per kind; a kind shows once added
     std::array<std::wstring, 8> in_rules_{};
+    std::vector<std::array<std::wstring, 4>> in_rule_sets_; // combinations: exe, title, URL, package
     uint8_t rule_rows_ = 0;                 // shown kinds: bit 0 exe, 1 title, 2 URL, 3 package
     bool rule_activity_loaded_ = false;
     std::vector<WindowTime> rule_windows_;  // the last 7 days, loaded when the dialog opened

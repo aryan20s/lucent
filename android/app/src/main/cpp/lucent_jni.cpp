@@ -289,15 +289,18 @@ std::string date_at(int64_t day, int start_min, int64_t today) {
            ", " + hhmm_of(start_min);
 }
 
-// Match rules travel as one object: {"exe", "title", "url", "package", "not_exe", …}
+// Match rules travel as one object: {"exe", "title", "url", "package", "not_exe", …, "all"}, the combinations
+// as rule_match::all_to_text() writes them
 void write_match(JW& w, const MatchRules& r) {
     w.o().ks("exe", r.exe).ks("title", r.title).ks("url", r.url).ks("package", r.package)
-        .ks("not_exe", r.not_exe).ks("not_title", r.not_title).ks("not_url", r.not_url).ks("not_package", r.not_package).c();
+        .ks("not_exe", r.not_exe).ks("not_title", r.not_title).ks("not_url", r.not_url).ks("not_package", r.not_package)
+        .ks("all", rule_match::all_to_text(r.all)).c();
 }
 
 MatchRules read_match(const std::string& obj) {
     return rule_match::tidy(MatchRules{jstr(obj, "exe"), jstr(obj, "title"), jstr(obj, "url"), jstr(obj, "package"),
-                                       jstr(obj, "not_exe"), jstr(obj, "not_title"), jstr(obj, "not_url"), jstr(obj, "not_package")});
+                                       jstr(obj, "not_exe"), jstr(obj, "not_title"), jstr(obj, "not_url"), jstr(obj, "not_package"),
+                                       rule_match::all_from_text(jstr(obj, "all"))});
 }
 
 // All steps of a task or item, the first 5-minute one first
@@ -377,7 +380,7 @@ void write_session(JW& w, const ActiveSession& s) {
         .kn("started", s.started_epoch_s).kn("ended", s.ended_epoch_s).ks("used_start", s.used_start).kb("can_cancel", session_can_cancel(s))
         .kn("pauses_used", s.pauses_used).kn("paused_sec", s.paused_sec).kn("pause_left", s.pause_left_sec).kn("pause_wait", s.pause_wait_sec);
     const PauseState pause = pause_state(s);
-    w.ks("pause_label", pause_label(pause)).ks("pause_problem", pause_problem(s)).kn("pauses_left", pause.left);
+    w.ks("pause_label", pause_label(pause)).ks("pause_problem", pause_problem(s)).kn("pauses_left", pause.left).kb("pause_limited", pause.limited);
     // The block on hold for this habit, and how strict the one is whose blocking is on (0: not strict)
     const ActiveSession& g = g_sched->guarded();
     w.ks("held_title", g_sched->held() ? g_sched->held()->title : std::string()).ks("held_task", g_sched->held() ? g_sched->held()->task_id : std::string()).kn("guard_strict", session_is_strict(g) ? static_cast<int>(g.strictness) : 0);
@@ -1366,7 +1369,7 @@ Java_com_lucent_app_LucentCore_nAdvanceShelf(JNIEnv* env, jclass, jstring jid) {
 }
 
 // Match rules while they are edited: the first problem ({"field": "exe"|"title"|"url"|"package"|"",
-// "exclude", "message"}) and, with "preview", what they would have counted and left out over the last
+// "exclude", "set": the combination or -1, "message"}) and, with "preview", what they would have counted and left out over the last
 // 7 days. With "whitelist", judged as a block's whitelist; "browsers" lists this phone's browser packages.
 JNIEXPORT jstring JNICALL
 Java_com_lucent_app_LucentCore_nCheckRules(JNIEnv* env, jclass, jstring jjson) {
@@ -1381,7 +1384,7 @@ Java_com_lucent_app_LucentCore_nCheckRules(JNIEnv* env, jclass, jstring jjson) {
         }
     }
     JW w;
-    w.o().ks("field", std::string(match_kind_key(prob.field))).kb("exclude", prob.exclude).ks("message", prob.message);
+    w.o().ks("field", std::string(match_kind_key(prob.field))).kb("exclude", prob.exclude).kn("set", prob.set).ks("message", prob.message);
     if (prob.message.empty() && jbool(j, "preview", false)) {
         const MatchPreview p = rule_match::preview(rules, recent_windows_locked(), 4);
         const auto rows = [&](const char* key, const std::vector<MatchPreviewRow>& list) {

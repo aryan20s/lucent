@@ -3,6 +3,7 @@
 #include "lucent/decision_cache.hpp"
 #include "lucent/guard_engine.hpp"
 #include "lucent/scheduler.hpp"
+#include "lucent/terminals.hpp"
 #include "lucent/types.hpp"
 
 #include <windows.h>
@@ -23,12 +24,16 @@ namespace lucent::win {
 struct LiveWindowSnapshot {
     HWND fg_hwnd = nullptr;
     std::string app_exe;
+    std::string program;          // what runs in it, when it is a terminal: "claude.exe"
     std::string window_title;
     std::string domain;
     std::string url;
     bool is_afk = false;
     int tab_audible = -1;         // whether the tab at `url` plays sound; -1 when its extension does not say
     bool ext_browser = false;     // a browser whose extension reports to Lucent, whatever tab it shows
+
+    // What is judged: a program goes before the terminal it runs in.
+    GuardTarget target() const { return {program.empty() ? app_exe : program, window_title, domain, url, {}, program.empty() ? std::string() : app_exe}; }
 };
 
 struct BrowserGuardPolicy {
@@ -105,6 +110,9 @@ public:
     // foreground window when null. Call it on the UI thread.
     LiveWindowSnapshot capture_snapshot(int64_t now_epoch_s, int afk_threshold_sec, HWND window = nullptr) const;
 
+    // The apps whose windows are looked into for the program running there. UI thread.
+    void set_terminals(terminals::Lists lists) { terminals_ = std::move(lists); in_terminal_ = {}; }
+
     // For unit/QA injection or direct browser heartbeat update
     void ingest_browser_heartbeat(const std::string& url, const std::string& title, int64_t now_epoch_s, int audible = -1);
 
@@ -140,6 +148,14 @@ private:
     UINT action_msg_ = 0;
     HWINEVENTHOOK hook_fg_ = nullptr;
     HWINEVENTHOOK hook_name_ = nullptr;
+
+    terminals::Lists terminals_{};
+    struct InTerminal {
+        ProcessKey terminal{};
+        uint64_t looked_ms = 0;
+        std::string program;
+    };
+    mutable InTerminal in_terminal_{}; // UI thread: looked up again every 2 s, not for every change of title
 
     std::atomic<bool> running_{false};
     std::atomic<bool> stop_listener_{false};
