@@ -97,18 +97,12 @@ object Dialogs {
         var minutes = if (s.pauseLimited) 10 else 0
         val choices = if (s.pauseLimited) intArrayOf(5, 10, 15) else intArrayOf(0, 5, 15, 30, 60)
         val more = s.pausesLeft - 1
-        fun about() = when {
-            !s.pauseLimited -> if (minutes == 0) "Paused until you resume it." else "Asks you to resume when the time is over."
-            more <= 0 -> "The last pause of this block."
-            else -> Ui.count(more, "more pause", "more pauses") + " after this one, once you have worked for as long as you paused."
-        }
-        val aboutView = Ui.text(host, about(), TextType.Small, R.color.text_muted)
         dlg.add(label(host, "For"))
         dlg.add(gap(Segmented(host, choices.map { if (it == 0) "No Limit" else "$it min" }, choices.indexOf(minutes)) {
             minutes = choices[it]
-            aboutView.text = about()
-        }, host, 6))
-        dlg.add(gap(aboutView, host))
+        }, host, if (s.pauseLimited) 6 else 14))
+        if (s.pauseLimited) dlg.add(gap(Ui.text(host, if (more <= 0) "The last pause of this block."
+            else Ui.count(more, "more pause", "more pauses") + " after this one, once you have worked for as long as you paused.", TextType.Small, R.color.text_muted), host))
         dlg.action("Pause", Btn.Primary) {
             if (s.pauseLimited && note.value.isEmpty()) {
                 note.error("Write where to pick this up again.")

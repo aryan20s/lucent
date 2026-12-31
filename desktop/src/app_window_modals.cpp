@@ -86,7 +86,7 @@ void AppWindow::draw_modal(float w, float h) {
 
     constexpr float kPad = 28.0f, kUnderTitle = 8.0f; // the body scrolls up to 8 below the title
     const float gap = d.brief ? 18.0f : kGapPart, tail = d.brief ? 12.0f : 16.0f;
-    const float mw = std::floor(std::min(d.brief ? 440.0f : 600.0f, w - 36.0f)), l = std::floor((w - mw) * 0.5f) + kPad, r = l + mw - kPad * 2.0f;
+    const float mw = std::floor(std::min(d.brief || d.narrow ? 440.0f : 600.0f, w - 36.0f)), l = std::floor((w - mw) * 0.5f) + kPad, r = l + mw - kPad * 2.0f;
     const bool footer = !d.left.empty() || !d.right.empty();
     const float footer_h = footer ? button_row(l, 0.0f, r, d.left, d.right, /*draw=*/false) : 0.0f;
 
@@ -861,15 +861,21 @@ float AppWindow::draw_shelf_item_form(float l, float y, float r) {
 AppWindow::DialogSpec AppWindow::dialog_pause() {
     static constexpr int kPauses[3] = {5, 10, 15}, kGentlePauses[5] = {0, 5, 15, 30, 60};
     DialogSpec d{L"Pause Block", "pb_x"};
+    d.narrow = true;
     d.body = [this](float l, float y, float r) {
-        if (session_is_gentle(sched_.session())) {
-            y = form_field(l, y, r, L"Next step, to pick this up again (optional)", TextFieldId::PauseNote, in_pause_note_, L"Solve problem 4");
-            y = form_choice(l, y + kGapCard, r, L"For", {L"No Limit", L"5 min", L"15 min", L"30 min", L"60 min"}, index_of(kGentlePauses, pause_minutes_), "pb_m", [this](int i) { pause_minutes_ = kGentlePauses[i]; });
-            return form_note(l, y, r, pause_minutes_ == 0 ? L"Paused until you resume it." : L"Asks you to resume when the time is over.");
+        constexpr float kLabelMore = 4.0f; // with so little in the dialog, labels stand a little freer
+        const bool gentle = session_is_gentle(sched_.session());
+        y = form_label(l, y, r, gentle ? L"Next step, to pick this up again (optional)" : L"Next step, to pick this up again") + kLabelMore;
+        draw_text_input(D2D1::RectF(l, y, r, y + kButtonH), TextFieldId::PauseNote, in_pause_note_, L"Solve problem 4");
+        y = form_error(l, y + kButtonH, r, dialog_err_);
+        y = form_label(l, y + kGapCard, r, L"For") + kLabelMore;
+        const D2D1_RECT_F choices = D2D1::RectF(l, y, r, y + kButtonH);
+        y += kButtonH;
+        if (gentle) {
+            draw_segmented(choices, {L"No Limit", L"5 min", L"15 min", L"30 min", L"60 min"}, index_of(kGentlePauses, pause_minutes_), "pb_m", [this](int i) { pause_minutes_ = kGentlePauses[i]; });
+            return y;
         }
-        y = form_field(l, y, r, L"Next step, to pick this up again", TextFieldId::PauseNote, in_pause_note_, L"Solve problem 4");
-        y = form_error(l, y, r, dialog_err_);
-        y = form_choice(l, y + kGapCard, r, L"For", {L"5 min", L"10 min", L"15 min"}, index_of(kPauses, pause_minutes_), "pb_m", [this](int i) { pause_minutes_ = kPauses[i]; });
+        draw_segmented(choices, {L"5 min", L"10 min", L"15 min"}, index_of(kPauses, pause_minutes_), "pb_m", [this](int i) { pause_minutes_ = kPauses[i]; });
         const int more = pause_state(sched_.session()).left - 1;
         return form_note(l, y, r, more <= 0 ? std::wstring(L"The last pause of this block.")
                                             : std::to_wstring(more) + (more == 1 ? L" more pause" : L" more pauses") + L" after this one, once you have worked for as long as you paused.");

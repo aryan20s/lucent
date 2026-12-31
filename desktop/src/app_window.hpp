@@ -600,6 +600,7 @@ private:
         std::function<void()> on_close = {};                // default: close_modal()
         std::function<float(float l, float y, float r)> body = {}; // draws from y down, and returns its bottom
         std::vector<RowButton> left = {}, right = {};       // at the bottom: right holds the main action, then Cancel
+        bool narrow = false;                                // as narrow as a brief one, with the gaps of a form
     };
     struct FormOption {
         std::wstring name, details, button;
