@@ -284,21 +284,54 @@ void AppWindow::draw_button(D2D1_RECT_F r, std::wstring_view label, const char* 
     if (hr.right > hr.left) buttons_.push_back(HitButton{hr, hk, std::move(on_click), enabled});
 }
 
-// The × that ends a row, or closes a dialog: its cross ends at `right`.
-void AppWindow::draw_remove(float right, float mid, const std::string& id, std::function<void()> on_click) {
+D2D1_COLOR_F AppWindow::icon_button(D2D1_RECT_F r, const std::string& id, std::function<void()> on_click) {
     const uint64_t hk = hash_cstr(id.c_str());
-    const float h = hover_amount(hk), cx = right - 5.0f;
-    const D2D1_RECT_F r = D2D1::RectF(cx - 14.0f, mid - 16.0f, cx + 14.0f, mid + 16.0f);
+    const float h = hover_amount(hk);
     if (h > 0.01f) fill_rrect(r, kCtlRadius, rgba(255, 255, 255, 0.08f * h));
-    brush_->SetColor(lerp_col(kTextSecondary, kTextPrimary, h));
-    dc_->DrawLine(D2D1::Point2F(cx - 4.5f, mid - 4.5f), D2D1::Point2F(cx + 4.5f, mid + 4.5f), brush_.Get(), 1.4f);
-    dc_->DrawLine(D2D1::Point2F(cx + 4.5f, mid - 4.5f), D2D1::Point2F(cx - 4.5f, mid + 4.5f), brush_.Get(), 1.4f);
     if (focused_btn_hash_ != 0 && focused_btn_hash_ == hk) {
         brush_->SetColor(kFocusRing);
         dc_->DrawRoundedRectangle(inset_rrect(r, kCtlRadius, 2.0f), brush_.Get(), 2.0f);
     }
     const D2D1_RECT_F hr = clip_hit_rect(r);
     if (hr.right > hr.left) buttons_.push_back(HitButton{hr, hk, std::move(on_click), true});
+    return lerp_col(kTextSecondary, kTextPrimary, h);
+}
+
+// The × that ends a row, or closes a dialog: its cross ends at `right`.
+void AppWindow::draw_remove(float right, float mid, const std::string& id, std::function<void()> on_click) {
+    const float cx = right - 5.0f;
+    brush_->SetColor(icon_button(D2D1::RectF(cx - 14.0f, mid - 16.0f, cx + 14.0f, mid + 16.0f), id, std::move(on_click)));
+    dc_->DrawLine(D2D1::Point2F(cx - 4.5f, mid - 4.5f), D2D1::Point2F(cx + 4.5f, mid + 4.5f), brush_.Get(), 1.4f);
+    dc_->DrawLine(D2D1::Point2F(cx + 4.5f, mid - 4.5f), D2D1::Point2F(cx - 4.5f, mid + 4.5f), brush_.Get(), 1.4f);
+}
+
+// The arrow that takes something back: it ends at `right`.
+void AppWindow::draw_undo(float right, float mid, const std::string& id, std::function<void()> on_click) {
+    const float cx = right - 7.0f;
+    const D2D1_COLOR_F col = icon_button(D2D1::RectF(cx - 15.0f, mid - 16.0f, cx + 15.0f, mid + 16.0f), id, std::move(on_click));
+    if (!undo_arrow_) { // drawn around 0, 0: the head at the left, and a bow over to the right and back
+        Microsoft::WRL::ComPtr<ID2D1GeometrySink> s;
+        if (FAILED(d2d_factory_->CreatePathGeometry(undo_arrow_.GetAddressOf())) || FAILED(undo_arrow_->Open(s.GetAddressOf()))) {
+            undo_arrow_.Reset();
+            return;
+        }
+        s->BeginFigure(D2D1::Point2F(-2.7f, -6.3f), D2D1_FIGURE_BEGIN_HOLLOW);
+        s->AddLine(D2D1::Point2F(-6.3f, -2.7f));
+        s->AddLine(D2D1::Point2F(-2.7f, 0.9f));
+        s->EndFigure(D2D1_FIGURE_END_OPEN);
+        s->BeginFigure(D2D1::Point2F(-6.3f, -2.7f), D2D1_FIGURE_BEGIN_HOLLOW);
+        s->AddLine(D2D1::Point2F(2.3f, -2.7f));
+        s->AddArc(D2D1::ArcSegment(D2D1::Point2F(2.3f, 5.5f), D2D1::SizeF(4.1f, 4.1f), 0.0f, D2D1_SWEEP_DIRECTION_CLOCKWISE, D2D1_ARC_SIZE_SMALL));
+        s->AddLine(D2D1::Point2F(-1.8f, 5.5f));
+        s->EndFigure(D2D1_FIGURE_END_OPEN);
+        s->Close();
+    }
+    brush_->SetColor(col);
+    D2D1_MATRIX_3X2_F was{};
+    dc_->GetTransform(&was);
+    dc_->SetTransform(D2D1::Matrix3x2F::Translation(cx, mid) * *D2D1::Matrix3x2F::ReinterpretBaseType(&was));
+    dc_->DrawGeometry(undo_arrow_.Get(), brush_.Get(), 1.4f);
+    dc_->SetTransform(was);
 }
 
 // Buttons at the two ends of a line; when they do not fit side by side, they flow from the left onto more lines.

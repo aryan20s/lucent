@@ -1345,7 +1345,7 @@ void AppWindow::sample_activity_and_guard(bool from_win_event) {
     // cannot show is covered here: private windows it may not run in, and rules that name the browser's own .exe.
     const bool in_tabs = snap.ext_browser;
     const bool by_app_rule = in_tabs && (dec.source == "quota" || dec.source == "tier0-drift" || checkin_mark > 0) &&
-                             GuardEngine::decided_by_app_rule(rules, tgt);
+                             GuardEngine::decided_by_app_rule(dec, rules, tgt);
     const bool shown_in_tab = in_tabs && !by_app_rule;
 
     // Trigger optional async Gemini Decision-2 check for ambiguous targets during Focused/Lockdown blocks.

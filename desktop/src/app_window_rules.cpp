@@ -192,7 +192,7 @@ void AppWindow::refresh_rules_state() {
     rules_key_ = key;
     rules_problem_ = rule_fields_problem();
     rules_preview_ = ((modal_ == ModalKind::EditCategoryRule || modal_ == ModalKind::CountIdle) && rules_problem_.message.empty())
-        ? rule_match::preview(rule_fields(), rule_windows_, 4) : MatchPreview{};
+        ? rule_match::preview(rule_fields(), modal_ == ModalKind::EditCategoryRule ? categories::left_to(category_rules_, rule_fields(), editing_id_, rule_windows_) : rule_windows_, 4) : MatchPreview{};
 }
 
 // One field per kind of match, each with its exceptions. Returns the bottom of the last.

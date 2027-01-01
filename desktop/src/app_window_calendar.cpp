@@ -1153,16 +1153,16 @@ float AppWindow::draw_cal_details_card(D2D1_RECT_F r, const CalItem& it, int64_t
     const bool active = sess.active && sess.task_id == t.id && it.o.day == today;
     const float l = r.left + kGapCard, rr = r.right - kGapCard;
 
-    struct Row { const wchar_t* key; std::wstring value; bool restore = false; };
+    struct Row { const wchar_t* key; std::wstring value; const wchar_t* button = nullptr; bool undo = false; }; // a button under it, or an arrow beside it, takes it back
     std::vector<Row> rows;
     const int64_t off = it.o.day - today;
     const std::string when = off == 0 ? "Today" : off == 1 ? "Tomorrow" : off == -1 ? "Yesterday" : short_date(it.o.day, today);
     rows.push_back({L"When", W(when + ", " + span_text(it.o.start_min, it.o.duration_min))});
-    if (it.done) rows.push_back({L"Status", L"Completed ✓"});
+    if (it.done) rows.push_back({L"Status", L"Done", nullptr, !active});
     if (it.o.moved) {
         const int usual = std::max(0, minute_of_day(t.start_time));
-        if (it.o.series_day == it.o.day) rows.push_back({L"Usually", W(span_text(usual, t.duration_minutes)), true});
-        else rows.push_back({L"Moved from", W(short_date(it.o.series_day, today) + ", " + hhmm_of(usual)), true});
+        if (it.o.series_day == it.o.day) rows.push_back({L"Usually", W(span_text(usual, t.duration_minutes)), L"Restore"});
+        else rows.push_back({L"Moved from", W(short_date(it.o.series_day, today) + ", " + hhmm_of(usual)), L"Restore"});
     }
     rows.push_back({L"Repeats", W(repeat_rule_label(t.repeat, task_first_day(t), today))});
     rows.push_back({L"Life bucket", W(bucket_label(t.bucket))});
@@ -1179,7 +1179,7 @@ float AppWindow::draw_cal_details_card(D2D1_RECT_F r, const CalItem& it, int64_t
     std::vector<float> heights;
     float body_h = -kStep;
     for (const Row& row : rows) {
-        heights.push_back(std::round(wrapped_cap_h(row.value, rr - l - kKeyW, fmt_wrap_body_.Get())) + (row.restore ? kGapItem + kButtonH : 0.0f));
+        heights.push_back(std::round(wrapped_cap_h(row.value, rr - l - kKeyW, fmt_wrap_body_.Get())) + (row.button ? kGapItem + kButtonH : 0.0f));
         body_h += heights.back() + kStep;
     }
     const bool can_start = !it.done && !active && it.o.day == today;
@@ -1192,9 +1192,13 @@ float AppWindow::draw_cal_details_card(D2D1_RECT_F r, const CalItem& it, int64_t
     for (size_t i = 0; i < rows.size(); ++i) {
         draw_cap(rows[i].key, l, y + kCap14 - kCap12, l + kKeyW, fmt_fine_.Get(), kTextSecondary);
         draw_wrapped_cap(rows[i].value, l + kKeyW, y, rr, fmt_wrap_body_.Get(), kTextPrimary);
-        if (rows[i].restore) {
+        if (rows[i].undo) {
+            draw_undo(l + kKeyW + std::ceil(measure_text_w(rows[i].value, fmt_body_.Get())) + kGapItem + 14.0f, y + kCap14 * 0.5f, "cal_d_undone",
+                      [this, t, o = it.o]() { mark_not_done(t, sched_.day_bucket(o.start_epoch_s)); });
+        }
+        if (rows[i].button) {
             const float by = y + heights[i] - kButtonH;
-            draw_button(D2D1::RectF(l + kKeyW, by, l + kKeyW + button_w(L"Restore"), by + kButtonH), L"Restore", "cal_d_rst", kBtn, [this, t, o = it.o]() {
+            draw_button(D2D1::RectF(l + kKeyW, by, l + kKeyW + button_w(rows[i].button), by + kButtonH), rows[i].button, "cal_d_rst", kBtn, [this, t, o = it.o]() {
                 cal_set_exception(t, o, o.series_day, std::max(0, minute_of_day(t.start_time)), t.duration_minutes, L"");
                 cal_reveal_min_ = std::max(0, minute_of_day(t.start_time));
             });

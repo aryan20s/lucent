@@ -202,9 +202,9 @@ std::optional<MatchedService> GuardEngine::find_matching_service(const std::vect
     return rule_match::find(rules, target);
 }
 
-bool GuardEngine::decided_by_app_rule(const std::vector<CategoryRule>& rules, const GuardTarget& target) {
-    RuleMatch m;
-    rule_match::first_rule(rules, target, &m);
+bool GuardEngine::decided_by_app_rule(const GuardDecision& dec, const std::vector<CategoryRule>& rules, const GuardTarget& target) {
+    RuleMatch m = dec.service_match; // a limit on the browser may count a page that has a rule of its own
+    if (dec.source == "tier0-drift" || !m) rule_match::first_rule(rules, target, &m);
     return m.kind == MatchKind::Exe || m.kind == MatchKind::Package;
 }
 
@@ -440,13 +440,19 @@ GuardDecision GuardEngine::evaluate(const GuardTarget& target,
 
     // A limit names a whole site and matches before the drift rules, so those are looked at on their own
     const bool drift = cls.category == categories::kDrift || (service && std::any_of(rules.begin(), rules.end(), [&](const CategoryRule& r) {
-        return r.category == categories::kDrift && rule_match::match(r.rules, t);
+        if (r.category != categories::kDrift) return false;
+        const RuleMatch m = rule_match::match(r.rules, t);
+        return m && (m.inner || !service->match.inner); // not the browser's own rule, for a page that has one
     }));
     if (drift) return decide(kBlock, "tier0-drift", "Mindless Drift blocked during " + session.title + " (" + strictness_label(session.strictness) + ")");
 
+    // A rule for the browser itself says nothing about the page in it, so that is checked like any other
+    RuleMatch by;
+    rule_match::first_rule(rules, t, &by);
+    const bool whole_browser = is_browser_target(t) && by && !by.inner;
     // A rule of the block's own kind allows what it names, whole sites included, unless it has a limit
     const bool own_kind = session.bucket == LifeBucket::Work ? cls.category == "Work" : (cls.category != "Uncategorized" && cls.bucket == session.bucket);
-    if (cls.category == "System" || (own_kind && !service)) return decide(kAllow, "local-allow", "Allowed (" + cls.category + ")");
+    if (!whole_browser && (cls.category == "System" || (own_kind && !service))) return decide(kAllow, "local-allow", "Allowed (" + cls.category + ")");
 
     out.needs_ai_check = true; // while blocked too, so the first check that succeeds lifts it
     if (offline_blocked && offline_blocked->count(DecisionCache::normalize_key(ctx, out.cache_target)) > 0) {

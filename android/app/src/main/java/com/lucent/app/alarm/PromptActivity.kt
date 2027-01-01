@@ -71,6 +71,11 @@ class PromptActivity : Activity() {
         head.addView(Ui.pill(ctx, c.optString("badge"), col(R.color.accent_cyan)))
         head.addView(Ui.line(ctx, c.optString("meta"), TextType.Small, R.color.text_secondary),
             Ui.lp(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply { marginStart = px(10) })
+        if (c.optBoolean("undo")) head.addView(Ui.button(ctx, "Undo") {
+            handler.removeCallbacks(chime)
+            Prompts.act(applicationContext, JSONObject().put("act", "undo"))
+            finish()
+        }, Ui.lp(ViewGroup.LayoutParams.WRAP_CONTENT))
         body.addView(head)
         body.addView(Ui.text(ctx, c.optString("title"), TextType.H1).apply { setPadding(0, px(10), 0, px(4)) })
         for (key in listOf("line", "line2")) {

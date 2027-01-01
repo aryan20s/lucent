@@ -296,8 +296,12 @@ void AppWindow::draw_blocks_card(D2D1_RECT_F c) {
             place(64.0f, L"Start", "tg_" + t.id, kBtn, [start]() { start(false); });
             place(52.0f, L"5 min", "t5_" + t.id, kBtnQuiet, [start]() { start(true); });
         }
-        if (t.active || done) { // its state stands where Start would
-            draw_mid(t.active ? L"Active" : L"Done", x - 64.0f, mid, x, (t.active ? fmt_fine_bold_mid_ : fmt_fine_mid_).Get(), t.active ? kDue : kTextMuted);
+        if (t.active) { // its state stands where Start would
+            draw_mid(L"Active", x - 64.0f, mid, x, fmt_fine_bold_mid_.Get(), kDue);
+            x -= 68.0f;
+        } else if (done) {
+            draw_undo(x, mid, "td_" + t.id, [this, ti]() { if (ti < tasks_.size()) mark_not_done(TaskBlock(tasks_[ti]), today_cache_bucket_); });
+            draw_mid(L"Done", x - 60.0f, mid, x - 24.0f, fmt_fine_.Get(), kTextSecondary);
             x -= 68.0f;
         }
         place(52.0f, L"Edit…", "te_" + t.id, kBtnQuiet, edit);

@@ -44,6 +44,9 @@ public:
     bool delete_task(const std::string& id);
     bool set_task_completed(const std::string& id, bool completed);
     bool mark_task_completed_for_day(const std::string& id, const std::string& day_bucket);
+    // Takes that back: the block is to do again, and its completed sessions of that day count as stopped ones do.
+    // `changed` gets those sessions as they were, for add_session_log().
+    bool unmark_task_completed_for_day(const std::string& id, const std::string& day_bucket, std::vector<SessionLog>* changed = nullptr);
     // Completed (task id, day bucket) pairs in [from_bucket, to_bucket], as "id|YYYY-MM-DD".
     std::unordered_set<std::string> list_task_completions(const std::string& from_bucket,
                                                           const std::string& to_bucket) const;
@@ -131,7 +134,9 @@ public:
     int reclassify_activity_events(const std::vector<CategoryRule>& user_rules);
 
     // Real Completed & Partial Focus Sessions (for Productivity & Progress statistics)
-    bool add_session_log(const SessionLog& log);
+    // Returns its id, or 0 when it was not saved. One that has an id takes the place of the one saved under it.
+    int64_t add_session_log(const SessionLog& log);
+    bool delete_session_log(int64_t id);
     // Counting starts on the first day this is asked. A day off is no working day, whatever is done on it. A working
     // day needs a completed Work block; one stopped early counted too until the 'work_done_since' of app_state.
     DaysOff days_off(const std::string& today_bucket);

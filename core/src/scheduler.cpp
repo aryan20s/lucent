@@ -589,7 +589,8 @@ SessionLog SchedulerEngine::log_active_session(int64_t ended_s, int64_t dur_s, b
     log.completed = completed;
     log.source_kind = session_.source_kind.empty() ? "block" : session_.source_kind;
     log.extended_from_tiny = session_.extended_from_tiny || (session_.tiny_mode && dur_s >= 360);
-    store_.add_session_log(log);
+    log.task_id = session_.task_id;
+    log.id = store_.add_session_log(log);
     return log;
 }
 
@@ -607,6 +608,7 @@ void SchedulerEngine::end_session() noexcept {
 
 bool SchedulerEngine::complete_active(int64_t now_epoch_s) {
     if (session_is_locked(session_)) return false;
+    done_.reset();
     if (session_.active) {
         const int64_t ended_s = (now_epoch_s > 0) ? now_epoch_s : static_cast<int64_t>(std::time(nullptr));
         // Done for the day it was started on: one finished just after the daily reset leaves the new day's block to do
@@ -616,18 +618,77 @@ bool SchedulerEngine::complete_active(int64_t now_epoch_s) {
             store_.add_milestone_event(MilestoneEvent{
                 0, log.day_bucket, ended_s, "habit_done", log.title, session_.habit_anchor
             });
+        } else {
+            done_ = Completed{session_, log};
         }
     }
     end_session();
     return true;
 }
 
+bool SchedulerEngine::undo_complete(int64_t now_epoch_s) {
+    if (!done_) return false;
+    Completed last = std::move(*done_);
+    done_.reset();
+    const std::string& id = last.session.task_id;
+    const bool stands_alone = id.empty();
+    if (session_.active) {
+        if (!stands_alone) return mark_not_done(id, last.log.day_bucket, now_epoch_s).has_value();
+        store_.delete_session_log(last.log.id);
+        last.log.completed = false;
+        if (last.log.duration_sec >= kPartialSessionSec) store_.add_session_log(last.log);
+        return true;
+    }
+    if (!stands_alone && !store_.unmark_task_completed_for_day(id, last.log.day_bucket)) return false; // deleted since
+    store_.delete_session_log(last.log.id); // it is logged when it ends
+    if (!stands_alone) store_.set_active_task(id, last.session.tiny_mode);
+    session_ = std::move(last.session);
+    return true;
+}
+
+std::string SchedulerEngine::give_back_start(const TaskBlock& t, int64_t now_epoch_s, const std::string& only) {
+    const auto occ = occurrence_for_day(t, now_epoch_s);
+    // One that has passed stays used, or it would be reported as missed
+    if (!occ || occ->start_epoch_s <= now_epoch_s) return {};
+    const std::string key = occurrence_key(t, *occ);
+    if (!only.empty() && key != only) return {};
+    store_.unmark_reminder_fired(key);
+    fired_clock_keys_.erase(key);
+    return key;
+}
+
+std::optional<DoneMark> SchedulerEngine::mark_not_done(const std::string& task_id, const std::string& day, int64_t now_epoch_s) {
+    const auto t = store_.get_task(task_id);
+    if (!t) return std::nullopt;
+    DoneMark m{};
+    m.task_id = task_id;
+    // A one-off block is done once, maybe on another day than its own
+    m.day = task_is_repeating(*t) || t->last_completed_day.empty() ? day : t->last_completed_day;
+    if (!store_.unmark_task_completed_for_day(task_id, m.day, &m.logs)) return std::nullopt;
+    if (m.day == day_bucket(now_epoch_s) && !is_session_task(task_id)) m.start = give_back_start(*t, now_epoch_s);
+    return m;
+}
+
+bool SchedulerEngine::mark_done_again(const DoneMark& mark, int64_t now_epoch_s) {
+    const bool runs = is_session_task(mark.task_id);
+    if (runs && mark.day == day_bucket(now_epoch_s)) return false;
+    store_.mark_task_completed_for_day(mark.task_id, mark.day);
+    if (runs) store_.set_active_task(mark.task_id, guarded().tiny_mode);
+    for (const auto& l : mark.logs) store_.add_session_log(l);
+    if (!mark.start.empty()) {
+        store_.mark_reminder_fired(mark.start, now_epoch_s);
+        fired_clock_keys_.insert(mark.start);
+    }
+    return true;
+}
+
 void SchedulerEngine::stop_active(int64_t now_epoch_s, bool log_partial) {
     // Credit real partial focus effort (>= 3 min) so early stops or Park & Close never erase progress
-    if (log_partial && session_.active && session_.elapsed_seconds >= 180) {
+    if (log_partial && session_.active && session_.elapsed_seconds >= kPartialSessionSec) {
         const int64_t ended_s = (now_epoch_s > 0) ? now_epoch_s : static_cast<int64_t>(std::time(nullptr));
         log_active_session(ended_s, static_cast<int64_t>(session_.elapsed_seconds), /*completed=*/false);
     }
+    if (session_.active) done_.reset(); // this one is the last block now
     // Otherwise the stopped block would be restored as active on the next launch
     if (session_.active && !session_.task_id.empty()) {
         store_.set_active_task("");
@@ -643,13 +704,7 @@ void SchedulerEngine::stop_all(int64_t now_epoch_s, bool log_partial) {
 bool SchedulerEngine::cancel_active(int64_t now_epoch_s) {
     if (!session_can_cancel(session_)) return false;
     if (!session_.used_start.empty()) {
-        const auto t = store_.get_task(session_.task_id);
-        const auto occ = t ? occurrence_for_day(*t, now_epoch_s) : std::nullopt;
-        // One that has passed stays used, or it would be reported as missed
-        if (occ && occ->start_epoch_s > now_epoch_s && occurrence_key(*t, *occ) == session_.used_start) {
-            store_.unmark_reminder_fired(session_.used_start);
-            fired_clock_keys_.erase(session_.used_start);
-        }
+        if (const auto t = store_.get_task(session_.task_id)) give_back_start(*t, now_epoch_s, session_.used_start);
     }
     stop_active(now_epoch_s, /*log_partial=*/true);
     return true;

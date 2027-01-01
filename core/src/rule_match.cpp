@@ -232,6 +232,10 @@ bool is_browser(const GuardTarget& t) {
     return t.app_exe == "browser" || ActivityTracker::is_browser_exe(t.app_exe);
 }
 
+// Whether a rule for the app is only the default for what is in it. An address tells a browser on Android, where
+// activity records its package.
+bool has_inner(const GuardTarget& t) { return !t.terminal.empty() || !t.url.empty() || is_browser(t); }
+
 // The app itself: its package on Android, else its exe, or that of the terminal it runs in.
 bool app_hit(const std::string& exe, const std::string& package, const GuardTarget& t, RuleMatch& m) {
     if (!t.package.empty()) {
@@ -258,8 +262,12 @@ bool title_hit(const std::string& title, const GuardTarget& t, std::string* matc
 // The strongest of four fields that matches `t`: app, then URL, then title.
 RuleMatch first_hit(const std::string& exe, const std::string& title, const std::string& url,
                     const std::string& package, const GuardTarget& t) {
+    RuleMatch app;
+    const bool in_app = app_hit(exe, package, t, app);
+    const bool page = t.terminal.empty() && has_inner(t);
+    if (in_app && !page) return app;
     RuleMatch m;
-    if (app_hit(exe, package, t, m)) return m;
+    m.inner = page;
     if (search_field(url, t.url, &m.text)) {
         m.kind = MatchKind::Url;
         return m;
@@ -268,7 +276,7 @@ RuleMatch first_hit(const std::string& exe, const std::string& title, const std:
         m.kind = MatchKind::Title;
         return m;
     }
-    return {};
+    return app;
 }
 
 bool has_app(const MatchAll& c) noexcept { return is_set(c.exe) || is_set(c.package); }
@@ -287,16 +295,17 @@ RuleMatch all_hit(const MatchAll& c, const GuardTarget& t) {
         if (!title_hit(c.title, t, &m.text)) return {};
         m.kind = MatchKind::Title;
     }
+    if (t.terminal.empty() && has_inner(t)) m.inner = is_set(c.url) || is_set(c.title);
     return m;
 }
 
-// `first`, or the combination that matches when nothing did, or that names the program where `first` does not.
+// `first`, or the combination that matches when nothing did, or that names what is in the app where `first` does not.
 RuleMatch or_all_hit(RuleMatch first, const MatchRules& r, const GuardTarget& t) {
-    if (first && (first.program || t.terminal.empty())) return first;
+    if (first && (first.inner || !has_inner(t))) return first;
     for (const MatchAll& c : r.all) {
         RuleMatch m = all_hit(c, t);
-        if (m && (!first || m.program)) first = std::move(m);
-        if (first && (first.program || t.terminal.empty())) break;
+        if (m && (!first || m.inner)) first = std::move(m);
+        if (first && (first.inner || !has_inner(t))) break;
     }
     return first;
 }
@@ -891,9 +900,9 @@ const CategoryRule* first_rule(const std::vector<CategoryRule>& rules, const Gua
     const CategoryRule* first = nullptr;
     for (const auto& r : rules) {
         RuleMatch m = match(r.rules, t);
-        if (!m || (first && !m.program)) continue;
+        if (!m || (first && !m.inner)) continue;
         first = &r;
-        const bool done = m.program || t.terminal.empty();
+        const bool done = m.inner || !has_inner(t);
         if (matched) *matched = std::move(m);
         if (done) break;
     }
@@ -903,11 +912,11 @@ const CategoryRule* first_rule(const std::vector<CategoryRule>& rules, const Gua
 std::optional<MatchedService> find(const std::vector<CategoryRule>& rules, const GuardTarget& t) {
     RuleMatch m;
     const CategoryRule* r = first_rule(rules, t, &m);
-    if (r && !r->has_limit() && m.program) { // what its terminal counts toward
+    if (r && !r->has_limit() && m.inner) { // what its terminal or browser counts toward
         r = nullptr;
         for (const auto& x : rules) {
             m = match(x.rules, t);
-            if (!m || m.program) continue;
+            if (!m || m.inner) continue;
             r = &x;
             break;
         }

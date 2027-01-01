@@ -99,6 +99,9 @@ struct Clash {
 };
 Clash clash(const std::vector<CategoryRule>& rules, const MatchRules& edited, const std::string& id, const std::vector<WindowTime>& windows);
 
+// `windows` without those that other rules take from `edited`: pages in its browser, programs in its terminal.
+std::vector<WindowTime> left_to(const std::vector<CategoryRule>& rules, const MatchRules& edited, const std::string& id, std::vector<WindowTime> windows);
+
 struct Uncategorized {
     std::string label; // an exe, a package or a site
     bool is_site = false;

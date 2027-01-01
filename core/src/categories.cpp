@@ -303,6 +303,10 @@ Clash clash(const std::vector<CategoryRule>& rules, const MatchRules& edited, co
     const auto found = [](const CategoryRule& r, const GuardTarget& t, const RuleMatch& m) {
         return Clash{&r, rule_match::describe(m.kind, t.app_exe, m.text), m.kind};
     };
+    // A program in a terminal or a page in a browser has its own rule beside theirs, but not to get out of a limit on it
+    const auto beside = [](const CategoryRule& r, const RuleMatch& m, const RuleMatch& other) {
+        return m.inner != other.inner && (other.inner || !r.has_limit());
+    };
     std::vector<GuardTarget> tries = rule_match::samples(edited);
     for (const WindowTime& w : windows) tries.push_back(rule_match::activity_target(w.app, w.title, w.url));
     for (const GuardTarget& t : tries) {
@@ -311,16 +315,26 @@ Clash clash(const std::vector<CategoryRule>& rules, const MatchRules& edited, co
         for (const CategoryRule& r : rules) {
             const RuleMatch other = r.id != id ? rule_match::match(r.rules, t) : RuleMatch{};
             if (!other) continue;
-            // A program in a terminal has its own rule beside the terminal's, but not to get out of a limit on it
-            if (m.program != other.program && (other.program || !r.has_limit())) continue;
+            if (beside(r, m, other)) continue;
             return found(r, t, m);
         }
     }
     for (const CategoryRule& r : rules) { // the edited rule may be the wider one: "youtube.com" over "youtube.com/shorts"
         if (r.id == id) continue;
-        for (const GuardTarget& t : rule_match::samples(r.rules)) if (const RuleMatch m = newly(t)) return found(r, t, m);
+        for (const GuardTarget& t : rule_match::samples(r.rules)) {
+            if (const RuleMatch m = newly(t); m && !beside(r, m, rule_match::match(r.rules, t))) return found(r, t, m);
+        }
     }
     return {};
+}
+
+std::vector<WindowTime> left_to(const std::vector<CategoryRule>& rules, const MatchRules& edited, const std::string& id, std::vector<WindowTime> windows) {
+    std::erase_if(windows, [&](const WindowTime& w) {
+        const GuardTarget t = rule_match::activity_target(w.app, w.title, w.url);
+        const RuleMatch m = rule_match::match(edited, t);
+        return m && !m.inner && std::any_of(rules.begin(), rules.end(), [&](const CategoryRule& r) { return r.id != id && rule_match::match(r.rules, t).inner; });
+    });
+    return windows;
 }
 
 std::string coverage(const std::vector<CategoryRule>& rules, const GuardTarget& target,

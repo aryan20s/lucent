@@ -595,6 +595,7 @@ void AppWindow::play_pad_preview(const PadConfig& cfg) {
 void AppWindow::show_toast(const std::wstring& msg, bool with_undo) {
     toast_msg_ = msg;
     toast_has_undo_ = with_undo;
+    toast_finish_ = false;
     toast_until_ms_ = GetTickCount64() + (with_undo ? 5500ULL : 2600ULL);
     request_redraw();
 }

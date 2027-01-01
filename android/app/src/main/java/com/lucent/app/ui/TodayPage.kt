@@ -241,7 +241,10 @@ class TodayPage(host: MainActivity) : Page(host) {
             val trailing = mutableListOf<View>()
             when {
                 active -> trailing.add(Ui.pill(ctx, "Active", ctx.col(R.color.accent_cyan)))
-                done -> trailing.add(Ui.text(ctx, "✓", TextType.BodyBold, R.color.accent_mint).apply { setPadding(ctx.px(8), 0, ctx.px(8), 0) })
+                done -> {
+                    trailing.add(Ui.text(ctx, "Done", TextType.Small, R.color.text_muted))
+                    trailing.add(Ui.undo(ctx, "Mark ${t.title} as Not Done") { Dialogs.markNotDone(host, t.id, t.title) })
+                }
                 else -> {
                     trailing.add(Ui.button(ctx, "5 min") { startTask(t.id, true, t.launch) })
                     trailing.add(Ui.button(ctx, "Start") { startTask(t.id, false, t.launch) })
@@ -309,8 +312,10 @@ class TodayPage(host: MainActivity) : Page(host) {
 
         /** Completes the block and shows any After Block habit it triggers. */
         fun completeBlock(host: MainActivity) {
+            val s = LucentCore.session()
             val after = LucentCore.nComplete()
             host.changed()
+            if (s.active && s.source != "habit") host.toast("${s.title} completed") { if (LucentCore.nUndo()) host.changed() }
             Reminders.dispatch(host, com.lucent.app.ReminderData.list(after))
         }
 

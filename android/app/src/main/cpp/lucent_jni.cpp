@@ -1386,7 +1386,7 @@ Java_com_lucent_app_LucentCore_nCheckRules(JNIEnv* env, jclass, jstring jjson) {
     JW w;
     w.o().ks("field", std::string(match_kind_key(prob.field))).kb("exclude", prob.exclude).kn("set", prob.set).ks("message", prob.message);
     if (prob.message.empty() && jbool(j, "preview", false)) {
-        const MatchPreview p = rule_match::preview(rules, recent_windows_locked(), 4);
+        const MatchPreview p = rule_match::preview(rules, categories::left_to(g_db.list_category_rules(), rules, {}, recent_windows_locked()), 4);
         const auto rows = [&](const char* key, const std::vector<MatchPreviewRow>& list) {
             w.k(key).a();
             for (const auto& r : list) w.o().ks("text", rule_match::describe(r.kind, r.app, r.text)).kn("sec", r.seconds).c();
@@ -1657,7 +1657,17 @@ Java_com_lucent_app_LucentCore_nShrink(JNIEnv*, jclass, jint secs) {
     save_state_locked();
 }
 
-// Completes the block and returns the After Block habits it triggers.
+namespace {
+// The block completed last goes on from where it was, and nothing asks what is next.
+bool undo_complete_locked(int64_t now) {
+    if (!g_sched->undo_complete(now)) return false;
+    g_ask_next = false;
+    save_state_locked();
+    return true;
+}
+} // namespace
+
+// Completes the block and returns the After Block habits it triggers. nUndo() takes it back, unless it was a habit.
 JNIEXPORT jstring JNICALL
 Java_com_lucent_app_LucentCore_nComplete(JNIEnv* env, jclass) {
     std::lock_guard<std::mutex> lock(g_mu);
@@ -1666,8 +1676,30 @@ Java_com_lucent_app_LucentCore_nComplete(JNIEnv* env, jclass) {
     wall_tick_locked(now);
     g_ask_next = g_ask_next || (g_sched->session().active && !session_is_locked(g_sched->session()) && g_sched->session().source_kind != "habit");
     const auto after = g_sched->complete_block(now);
+    g_undo = nullptr;
+    if (g_sched->can_undo_complete()) {
+        g_undo = []() {
+            const int64_t at = now_epoch();
+            wall_tick_locked(at); // the time since then is not the block's
+            undo_complete_locked(at);
+        };
+    }
     save_state_locked();
     return to_j(env, hand_out_locked(after));
+}
+
+// The block is to do again on the day this start of it falls on; an empty `jday` is today. nUndo() ticks it again.
+JNIEXPORT jboolean JNICALL
+Java_com_lucent_app_LucentCore_nMarkNotDone(JNIEnv* env, jclass, jstring jid, jstring jday, jint start) {
+    std::lock_guard<std::mutex> lock(g_mu);
+    ensure_sched_locked();
+    const int64_t now = now_epoch();
+    int64_t day = 0;
+    const std::string logical = parse_day_key(from_j(env, jday), day) ? day_b(local_epoch_at(day, start)) : day_b(now);
+    const auto mark = g_sched->mark_not_done(from_j(env, jid), logical, now);
+    if (!mark) return JNI_FALSE;
+    g_undo = [m = *mark]() { g_sched->mark_done_again(m, now_epoch()); };
+    return JNI_TRUE;
 }
 
 JNIEXPORT void JNICALL

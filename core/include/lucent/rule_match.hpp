@@ -35,7 +35,9 @@ MatchKind match_kind_from_key(std::string_view key) noexcept;
 struct RuleMatch {
     MatchKind kind = MatchKind::None;
     std::string text; // the exe name, or the part of the package, URL or title the regex found
-    bool program = false; // it names the program in a terminal: such a rule goes before the terminal's own
+    // It says more than the app around it: the program in a terminal, or a page in a browser. Such a rule goes
+    // before the one for the terminal or the browser itself.
+    bool inner = false;
     explicit operator bool() const noexcept { return kind != MatchKind::None; }
 };
 
@@ -160,12 +162,13 @@ std::string activity_app(const GuardTarget& t);
 // The target of a recorded activity event: `app` is an exe, an Android package, or an app_label().
 GuardTarget activity_target(const std::string& app, const std::string& title, const std::string& url);
 
-// The rule `t` falls under: the first that names the program in a terminal, else the first that matches.
+// The rule `t` falls under: the first that names the program in a terminal or the page in a browser, else the
+// first that matches.
 const CategoryRule* first_rule(const std::vector<CategoryRule>& rules, const GuardTarget& t, RuleMatch* match = nullptr);
 
 // The limit `t` counts toward. The first rule that matches decides, as it does for the category (the
 // newest rule is first), so a rule without a limit keeps its windows out of older rules' limits. A limit on
-// a terminal is the exception: it also counts the programs in it that have rules without one.
+// a terminal or a browser is the exception: it also counts what is in it under a rule without one.
 std::optional<MatchedService> find(const std::vector<CategoryRule>& rules, const GuardTarget& t);
 
 // Activity events (AFK ones skipped) summed per distinct window, for preview().

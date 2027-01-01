@@ -278,7 +278,8 @@ bool AppWindow::run_visual_qa(const std::wstring& out_dir) {
         qa_t1.title = "Study Physics, Ch.4 Dynamics"; qa_t1.tiny_action = "Write Problem 1 variables";
         qa_t1.steps = "Read section 4.1\nCopy the three formulas\nDo problems 1 to 5\nCheck the answers";
         qa_t1.launch_target = "https://ocw.mit.edu"; qa_t1.bucket = LifeBucket::Work; qa_t1.strictness = Strictness::L2_Focused;
-        qa_t1.repeat = RepeatRule::weekly(0x3Eu); // Weekdays
+        // Weekdays, and the day it is now: the app's and the calendar's, which differ until the daily reset
+        qa_t1.repeat = RepeatRule::weekly(static_cast<uint8_t>(0x3Eu | (1u << weekday_of(local_day_of(now_epoch()))) | (1u << weekday_of(logical_today(now_epoch())))));
         qa_t1.allowed.exe = "Code.exe, Obsidian.exe";
         qa_t1.pad = settings_.default_pad;
         db_.upsert_task(qa_t1);
@@ -455,6 +456,54 @@ bool AppWindow::run_visual_qa(const std::wstring& out_dir) {
             fn();
             return true;
         };
+        {   // Completed by accident: undone on the card, in the toast, and later by its tick
+            std::ofstream rep{std::filesystem::path(out_dir + L"\\qa_undo_check.txt")};
+            rep << std::boolalpha;
+            const ActiveSession before = sched_.session();
+            const int shipped = telemetry_.shipped_blocks_total;
+            const auto is_done = [&]() { return task_completed_for_day(*db_.get_task("qa_t1"), sched_.day_bucket(now_epoch())); };
+            const auto goes_on = [&]() {
+                return sched_.session().active && sched_.session().task_id == "qa_t1" && sched_.session().remaining_seconds == before.remaining_seconds &&
+                       !is_done() && telemetry_.shipped_blocks_total == shipped && !ask_next_ && !toast_has_undo_;
+            };
+            rep << "completed=" << (press("t_done") && !sched_.session().active && is_done() && toast_has_undo_) << "\n";
+            settle_and_snap(L"11a2_today_completed");
+            prompt_what_next();
+            DwmFlush();
+            Sleep(80);
+            const float sc = reminder_win_.dpi_scale();
+            const D2D1_RECT_F p = reminder_win_.panel_rect_dip();
+            reminder_win_.save_last_frame_png(out_dir + L"\\11a3_block_over_undo.png",
+                RECT{static_cast<LONG>(p.left * sc) - 10, static_cast<LONG>(p.top * sc) - 10, static_cast<LONG>(p.right * sc) + 10, static_cast<LONG>(p.bottom * sc) + 10});
+            reminder_win_.press(static_cast<int>(reminder_win_.card().buttons.size()) - 1);
+            rep << "undone_on_card=" << (goes_on() && !reminder_win_.is_visible()) << "\n";
+            press("t_done");
+            prompt_what_next();
+            rep << "undone_in_toast=" << (press("tst_undo") && goes_on() && !reminder_win_.is_visible()) << "\n";
+            press("t_done");
+            ask_next_ = false;
+            toast_until_ms_ = 0; toast_msg_.clear(); toast_has_undo_ = false;
+            rep << "unticked=" << (press("td_qa_t1") && !is_done() && !sched_.session().active && telemetry_.shipped_blocks_total == shipped) << "\n";
+            settle_and_snap(L"11a4_today_not_done");
+            rep << "ticked_again=" << (press("tst_undo") && is_done() && telemetry_.shipped_blocks_total == shipped + 1) << "\n";
+            page_ = NavPage::Schedule;
+            cal_anchor_ = logical_today(now_epoch()); // the day it was completed for, maybe in last week's view
+            cal_select("qa_t1", cal_anchor_, cal_anchor_);
+            toast_until_ms_ = 0; toast_msg_.clear(); toast_has_undo_ = false;
+            settle_and_snap(L"11a5_schedule_done");
+            rep << "undone_in_schedule=" << (press("cal_d_undone") && !is_done()) << "\n";
+            settle_and_snap(L"11a6_schedule_not_done");
+            rep << "done_again_in_schedule=" << (press("tst_undo") && is_done()) << "\n";
+            cal_go_today();
+            page_ = NavPage::Today;
+            sched_.stop_active(now_epoch(), false);
+            sched_.mark_not_done("qa_t1", sched_.day_bucket(now_epoch()), now_epoch());
+            count_shipped(-1);
+            rep << "no_undo_for_a_stopped_one=" << (sched_.start_task("qa_t1", false, now_epoch()) && (sched_.stop_active(now_epoch(), false), !sched_.can_undo_complete())) << "\n";
+            sched_.start_task("qa_t1", false, now_epoch());
+            sched_.session() = before;
+            reload_cache();
+        }
         const auto show_suggestion = [&](const wchar_t* name) {
             render(true);
             scroll_y_ = scroll_target_ = std::max(0.0f, content_height_ - viewport_height_);

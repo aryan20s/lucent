@@ -456,6 +456,7 @@ object LucentCore {
     @JvmStatic external fun nExtend(mins: Int)
     @JvmStatic external fun nShrink(secs: Int)
     @JvmStatic external fun nComplete(): String
+    @JvmStatic external fun nMarkNotDone(id: String, day: String, start: Int): Boolean
     @JvmStatic external fun nStop(logPartial: Boolean)
     @JvmStatic external fun nCancel(): Int
     @JvmStatic external fun nParkCount(): Int

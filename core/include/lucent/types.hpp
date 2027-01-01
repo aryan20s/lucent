@@ -381,7 +381,10 @@ struct SessionLog {
     bool completed = true;
     std::string source_kind = "block"; // block | habit | shelf | ad_hoc
     bool extended_from_tiny = false;   // Started via 5-min floor and continued/extended
+    std::string task_id;               // empty for one without a block, and for those logged before 2026-12-31
 };
+// A session that was not completed counts from this length on.
+inline constexpr int kPartialSessionSec = 180;
 
 struct MilestoneEvent {
     int64_t id = 0;

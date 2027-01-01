@@ -36,6 +36,7 @@ struct PromptCard {
     std::wstring line;             // detail
     std::wstring line2;            // second detail, in the accent colour
     std::vector<std::wstring> buttons; // the first is the primary one
+    bool last_in_corner = false;   // the last one stands at the top right: it takes back what led here
     PadConfig pad{};
     int repeat_sec = 0;            // plays its sound again this often; 0 = once
 };

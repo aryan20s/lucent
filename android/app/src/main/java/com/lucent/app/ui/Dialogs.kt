@@ -3,6 +3,7 @@ package com.lucent.app.ui
 import android.text.Editable
 import android.text.InputType
 import android.text.TextWatcher
+import android.view.Gravity
 import android.view.LayoutInflater
 import android.view.View
 import android.view.ViewGroup
@@ -763,6 +764,13 @@ object Dialogs {
 
     // ---- Schedule ----------------------------------------------------------------------------------
 
+    /** A done block is to do again on that day; without one, today. */
+    fun markNotDone(host: MainActivity, id: String, title: String, day: String = "", start: Int = 0) {
+        if (!LucentCore.nMarkNotDone(id, day, start)) return
+        host.changed()
+        host.toast("$title marked as not done") { if (LucentCore.nUndo()) host.changed() }
+    }
+
     /** The desktop calendar's details card for one occurrence: what, when, and what to do with it. */
     fun occurrence(host: MainActivity, a: AgendaItem) {
         val t = LucentCore.task(a.taskId) ?: return
@@ -774,6 +782,15 @@ object Dialogs {
             layoutParams = Ui.lp(ViewGroup.LayoutParams.WRAP_CONTENT)
         }, host))
         dlg.add(Ui.keyValue(host, "When", LucentCore.nDayLabel(a.day) + ", " + Ui.span(a.start, a.dur)))
+        if (a.done) {
+            val status = Ui.keyValue(host, "Status", "Done").apply { gravity = Gravity.CENTER_VERTICAL }
+            status.getChildAt(1).layoutParams = Ui.lp(ViewGroup.LayoutParams.WRAP_CONTENT) // the arrow right after it
+            if (!active) status.addView(Ui.undo(host, "Mark as Not Done") {
+                dlg.dismiss()
+                markNotDone(host, t.id, t.title, a.day, a.start)
+            })
+            dlg.add(status)
+        }
         if (a.moved) {
             val usual = Ui.parseHhmm(t.startTime).coerceAtLeast(0)
             val (k, v) = if (a.seriesDay == a.day) "Usually" to Ui.span(usual, t.dur)
@@ -798,7 +815,6 @@ object Dialogs {
             .apply { layoutParams = Ui.lp(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f) })
         sound.addView(Ui.button(host, "♪", Btn.Neutral, ButtonSize.Icon) { PadAudioPlayer.play(t.pad) }.apply { contentDescription = "Play sound" })
         dlg.add(sound)
-        if (a.done) dlg.add(Ui.text(host, "Completed ✓", TextType.SmallBold, R.color.accent_mint).apply { setPadding(0, host.px(8), 0, 0) })
 
         val actions = mutableListOf<View>()
         if (!a.done && !active && a.day == today) {

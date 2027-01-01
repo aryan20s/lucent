@@ -40,7 +40,7 @@ std::vector<std::string> missing_from(const std::string& list, const std::string
 // The limit a program has by its own name, not by its terminal's.
 bool has_own_limit(const std::vector<CategoryRule>& rules, const GuardTarget& t) {
     const auto hit = rule_match::find(rules, t);
-    return hit && (hit->match.program || t.terminal.empty());
+    return hit && (hit->match.inner || t.terminal.empty());
 }
 
 } // namespace

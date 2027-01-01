@@ -146,6 +146,34 @@ object Ui {
         setOnClickListener { onClick() }
     }
 
+    /** The arrow that takes something back, drawn as on the desktop. */
+    fun undo(ctx: Context, description: String, onClick: () -> Unit): View = object : View(ctx) {
+        private val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            style = Paint.Style.STROKE
+            strokeWidth = ctx.pxf(1.6f)
+            color = ctx.col(R.color.text_secondary)
+        }
+        private val arrow = Path().apply {
+            val u = ctx.pxf(1.2f)
+            moveTo(-2.7f * u, -6.3f * u); lineTo(-6.3f * u, -2.7f * u); lineTo(-2.7f * u, 0.9f * u)
+            moveTo(-6.3f * u, -2.7f * u); lineTo(2.3f * u, -2.7f * u)
+            arcTo(RectF(-1.8f * u, -2.7f * u, 6.4f * u, 5.5f * u), -90f, 180f)
+            lineTo(-1.8f * u, 5.5f * u)
+        }
+
+        override fun onMeasure(w: Int, h: Int) = ctx.px(ButtonSize.Icon.minHDp).let { setMeasuredDimension(it, it) }
+
+        override fun onDraw(canvas: Canvas) {
+            canvas.translate(width / 2f, height / 2f)
+            canvas.drawPath(arrow, paint)
+        }
+    }.apply {
+        background = ripple(ctx, null)
+        contentDescription = description
+        isFocusable = true
+        setOnClickListener { onClick() }
+    }
+
     fun setEnabled(v: View, enabled: Boolean) {
         v.isEnabled = enabled
         v.alpha = if (enabled) 1f else 0.45f

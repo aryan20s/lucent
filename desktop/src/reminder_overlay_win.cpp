@@ -368,7 +368,15 @@ void ReminderOverlayWindow::draw_panel(ID2D1RenderTarget* rt) {
     rt->FillRoundedRectangle(D2D1::RoundedRect(badge, kCtlRadius, kCtlRadius), brush_.Get());
     brush_->SetColor(kAccent);
     rt->DrawTextW(card_.badge.c_str(), static_cast<UINT32>(card_.badge.size()), fmt_small_center_.Get(), badge, brush_.Get());
-    overlay_cap(rt, brush_.Get(), card_.meta, badge.right + kGapTight, y + (kPillH - kCap13) * 0.5f, r, fmt_small_.Get(), kTextSecondary);
+    const size_t in_row = card_.buttons.size() - (card_.last_in_corner ? 1 : 0);
+    float meta_r = r;
+    if (card_.last_in_corner) {
+        constexpr float kCornerH = 30.0f;
+        const float left = r - overlay_text_w(dwrite_, fmt_small_center_.Get(), card_.buttons.back()) - 28.0f, mid = y + kPillH * 0.5f;
+        draw_btn(D2D1::RectF(left, mid - kCornerH * 0.5f, r, mid + kCornerH * 0.5f), card_.buttons.back(), false, [this, in_row]() { press(static_cast<int>(in_row)); });
+        meta_r = left - kGapTight;
+    }
+    overlay_cap(rt, brush_.Get(), card_.meta, badge.right + kGapTight, y + (kPillH - kCap13) * 0.5f, meta_r, fmt_small_.Get(), kTextSecondary);
     y += kPillH + kGapPart;
     y = overlay_cap(rt, brush_.Get(), card_.title, l, y, r, fmt_h1_.Get(), kTextPrimary) + kUnderTitle;
     const std::wstring& first = card_.line.empty() ? card_.line2 : card_.line;
@@ -376,11 +384,11 @@ void ReminderOverlayWindow::draw_panel(ID2D1RenderTarget* rt) {
     if (!card_.line.empty()) overlay_cap(rt, brush_.Get(), card_.line2, l, y, r, fmt_small_.Get(), kTextSecondary);
 
     // Equal buttons over the whole width
-    const float n = static_cast<float>(std::max<size_t>(1, card_.buttons.size())), by = pr.bottom - kPad - kButtonH;
+    const float n = static_cast<float>(std::max<size_t>(1, in_row)), by = pr.bottom - kPad - kButtonH;
     const float bw = std::floor((r - l - kGapTight * (n - 1.0f)) / n);
     float x = l;
-    for (size_t i = 0; i < card_.buttons.size(); ++i) {
-        const float right = i + 1 == card_.buttons.size() ? r : x + bw;
+    for (size_t i = 0; i < in_row; ++i) {
+        const float right = i + 1 == in_row ? r : x + bw;
         draw_btn(D2D1::RectF(x, by, right, by + kButtonH), card_.buttons[i], i == 0, [this, i]() { press(static_cast<int>(i)); });
         x += bw + kGapTight;
     }

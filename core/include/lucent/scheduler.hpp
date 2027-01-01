@@ -159,6 +159,14 @@ void add_once(std::vector<ReminderEvent>& list, ReminderEvent ev);
 // Reminders nobody has answered yet, as text for SqliteStore::save_app_state. SchedulerEngine::reminders_from_text reads them.
 std::string reminders_to_text(const std::vector<ReminderEvent>& list);
 
+// What mark_not_done() took back, so it can be put there again.
+struct DoneMark {
+    std::string task_id;
+    std::string day;              // the day it had been done for
+    std::string start;            // a start still to come that reminds again
+    std::vector<SessionLog> logs; // its sessions, as they were
+};
+
 // Cross-platform Phase 1 Scheduler, Active Timer, Event-Anchored Habit Triggers,
 // Ambient Sightline Cue Builder, and Free-Time Suggestion Picker.
 class SchedulerEngine {
@@ -224,6 +232,13 @@ public:
     // complete_active(), then the After Block habits. Every completed block sets them off, however soon
     // after the last one; completing a habit does not.
     std::vector<ReminderEvent> complete_block(int64_t now_epoch_s);
+    // Completed by accident: the last block completed goes on from where it was, as if nothing had happened. When
+    // something else runs by now it is only marked as not done. A habit's end is not taken back.
+    bool can_undo_complete() const noexcept { return done_.has_value(); }
+    bool undo_complete(int64_t now_epoch_s);
+    // A block that is done for `day` is to do again. Its time still counts, as for one that was stopped.
+    std::optional<DoneMark> mark_not_done(const std::string& task_id, const std::string& day, int64_t now_epoch_s);
+    bool mark_done_again(const DoneMark& mark, int64_t now_epoch_s); // false: it was started again since
     void stop_active(int64_t now_epoch_s = 0, bool log_partial = true); // a block on hold goes on
     void stop_all(int64_t now_epoch_s = 0, bool log_partial = true);    // and that one ends too
     // Ends a block that was not meant to run: not completed, and a start still to come today reminds again.
@@ -300,6 +315,8 @@ private:
     // Today's starts of a Work block that is not done today, passed or still to come.
     std::vector<Occurrence> unfinished_today(const TaskBlock& t, int64_t now_epoch_s) const;
     SessionLog log_active_session(int64_t ended_s, int64_t dur_s, bool completed);
+    // A start of today still to come reminds again. Returns its key; `only` leaves any other one alone.
+    std::string give_back_start(const TaskBlock& t, int64_t now_epoch_s, const std::string& only = {});
     void end_session() noexcept; // and goes on with the block on hold
     void end_pause() noexcept;   // the next pause opens after as long again
     bool advance_session(int dt_sec, int64_t now_epoch_s, int awake_sec) noexcept; // true when its time ran out
@@ -309,6 +326,8 @@ private:
     int reset_hour_ = 4;
     ActiveSession session_{};
     std::optional<ActiveSession> held_; // see held()
+    struct Completed { ActiveSession session; SessionLog log; };
+    std::optional<Completed> done_;     // the last one, for undo_complete()
     std::string saved_session_key_; // what save_session() last wrote, without its clock
     std::unordered_set<std::string> fired_clock_keys_;
 };

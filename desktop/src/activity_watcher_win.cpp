@@ -88,7 +88,7 @@ uint64_t ActivityWatcherWin::process_created(DWORD pid) {
 
 // Browsers run many processes: the one that owns a socket is not always the one that owns the window.
 // Both lead up to the same first process of that executable.
-ActivityWatcherWin::ProcessKey ActivityWatcherWin::browser_root(DWORD pid) {
+ProcessKey ActivityWatcherWin::browser_root(DWORD pid) {
     ProcessKey key{pid, process_created(pid)};
     if (key.created == 0) return {};
     HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
@@ -119,9 +119,12 @@ ActivityWatcherWin::ProcessKey ActivityWatcherWin::browser_root(DWORD pid) {
 
 void ActivityWatcherWin::remember_extension_browser(DWORD pid) {
     const ProcessKey self{pid, process_created(pid)};
-    if (self.created == 0 || self == sender_) return;
-    const ProcessKey root = browser_root(pid);
-    if (root.pid == 0) return;
+    if (self.created != 0 && self == sender_) return;
+    const ProcessKey root = self.created != 0 ? browser_root(pid) : ProcessKey{};
+    if (root.pid == 0) { // not found out: its report is no other browser's
+        sender_ = sender_root_ = ProcessKey{};
+        return;
+    }
     sender_ = self;
     sender_root_ = root;
     std::lock_guard<std::mutex> lock(browser_mu_);
@@ -132,20 +135,27 @@ void ActivityWatcherWin::remember_extension_browser(DWORD pid) {
 
 void ActivityWatcherWin::remember_private_access(bool allowed) {
     std::lock_guard<std::mutex> lock(browser_mu_);
+    if (sender_root_.pid == 0) return;
     std::erase(private_browsers_, sender_root_);
-    if (allowed && sender_root_.pid != 0) private_browsers_.push_back(sender_root_);
+    if (allowed) private_browsers_.push_back(sender_root_);
 }
 
-bool ActivityWatcherWin::is_extension_browser(DWORD window_pid, bool private_window) const {
+const ProcessKey& ActivityWatcherWin::browser_of_window(DWORD window_pid) const {
     const ProcessKey self{window_pid, process_created(window_pid)};
-    if (self.created == 0) return false;
-    if (!(self == window_process_)) {
+    if (self.created == 0) {
+        window_process_ = window_root_ = ProcessKey{};
+    } else if (!(self == window_process_)) {
         window_process_ = self;
         window_root_ = browser_root(window_pid);
     }
+    return window_root_;
+}
+
+bool ActivityWatcherWin::is_extension_browser(const ProcessKey& browser, bool private_window) const {
+    if (browser.pid == 0) return false;
     std::lock_guard<std::mutex> lock(browser_mu_);
     const auto& known = private_window ? private_browsers_ : ext_browsers_;
-    return std::find(known.begin(), known.end(), window_root_) != known.end();
+    return std::find(known.begin(), known.end(), browser) != known.end();
 }
 
 ActivityWatcherWin::~ActivityWatcherWin() {
@@ -201,7 +211,7 @@ void ActivityWatcherWin::stop() {
         std::lock_guard<std::mutex> lock(browser_mu_);
         ext_browsers_.clear();
         private_browsers_.clear();
-        browser_seen_epoch_s_ = 0;
+        tabs_.clear();
     }
     sender_ = ProcessKey{};
     sender_root_ = ProcessKey{};
@@ -243,11 +253,7 @@ void ActivityWatcherWin::ingest_browser_heartbeat(const std::string& url,
                                                   int audible) {
     {
         std::lock_guard<std::mutex> lock(browser_mu_);
-        browser_seen_epoch_s_ = now_epoch_s;
-        browser_url_ = url;
-        browser_domain_ = ActivityTracker::extract_domain_from_url(url);
-        browser_title_ = title;
-        browser_audible_ = audible;
+        tabs_.add(sender_root_, {url, ActivityTracker::extract_domain_from_url(url), title, now_epoch_s, audible});
     }
     if (notify_hwnd_ && running_.load()) {
         PostMessageW(notify_hwnd_, notify_msg_, 2, 0);
@@ -256,7 +262,7 @@ void ActivityWatcherWin::ingest_browser_heartbeat(const std::string& url,
 
 bool ActivityWatcherWin::browser_extension_seen_recently(int64_t now_epoch_s) const {
     std::lock_guard<std::mutex> lock(browser_mu_);
-    return browser_seen_epoch_s_ > 0 && (now_epoch_s - browser_seen_epoch_s_) <= kReportFreshSec;
+    return tabs_.any(now_epoch_s);
 }
 
 LiveWindowSnapshot ActivityWatcherWin::capture_snapshot(int64_t now_epoch_s, int afk_threshold_sec,
@@ -286,22 +292,17 @@ LiveWindowSnapshot ActivityWatcherWin::capture_snapshot(int64_t now_epoch_s, int
     if (ActivityTracker::is_browser_exe(snap.app_exe)) {
         DWORD pid = 0;
         GetWindowThreadProcessId(snap.fg_hwnd, &pid);
-        snap.ext_browser = is_extension_browser(pid, ActivityTracker::is_private_browser_title(snap.window_title));
-    }
+        const ProcessKey& browser = browser_of_window(pid);
+        snap.ext_browser = is_extension_browser(browser, ActivityTracker::is_private_browser_title(snap.window_title));
 
-    if (ActivityTracker::is_browser_exe(snap.app_exe)) {
+        // A window whose tab was not reported is judged by its own title
         std::lock_guard<std::mutex> lock(browser_mu_);
-        if (browser_seen_epoch_s_ > 0 && (now_epoch_s - browser_seen_epoch_s_) <= kReportFreshSec && !browser_domain_.empty()) {
-            // The extension only reports http(s) tabs, so its last URL goes stale on internal pages
-            // (add-ons, new tab) or tabs it can't see. Pair URL and title only when the focused
-            // window is showing that same tab; otherwise judge the window by its own title.
-            if (ActivityTracker::same_page_title(snap.window_title, browser_title_)) {
-                snap.domain = browser_domain_;
-                snap.url = browser_url_;
-                snap.tab_audible = browser_audible_;
-                // Use the tab's own title so the desktop and extension compute the same cache key
-                if (!browser_title_.empty()) snap.window_title = browser_title_;
-            }
+        if (const TabReport* tab = tabs_.shown(browser, snap.window_title, now_epoch_s)) {
+            snap.domain = tab->domain;
+            snap.url = tab->url;
+            snap.tab_audible = tab->audible;
+            // Use the tab's own title so the desktop and extension compute the same cache key
+            if (!tab->title.empty()) snap.window_title = tab->title;
         }
     }
 

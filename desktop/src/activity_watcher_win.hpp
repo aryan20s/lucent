@@ -3,6 +3,7 @@
 #include "lucent/decision_cache.hpp"
 #include "lucent/guard_engine.hpp"
 #include "lucent/scheduler.hpp"
+#include "lucent/tab_reports.hpp"
 #include "lucent/terminals.hpp"
 #include "lucent/types.hpp"
 
@@ -113,27 +114,20 @@ public:
     // The apps whose windows are looked into for the program running there. UI thread.
     void set_terminals(terminals::Lists lists) { terminals_ = std::move(lists); in_terminal_ = {}; }
 
-    // For unit/QA injection or direct browser heartbeat update
-    void ingest_browser_heartbeat(const std::string& url, const std::string& title, int64_t now_epoch_s, int audible = -1);
-
 private:
     static void CALLBACK win_event_proc(HWINEVENTHOOK hook, DWORD event, HWND hwnd,
                                         LONG idObject, LONG idChild, DWORD dwEventThread, DWORD dwmsEventTime);
-    // A browser is known by its first process, for as long as that runs.
-    struct ProcessKey {
-        DWORD pid = 0;
-        uint64_t created = 0;
-        bool operator==(const ProcessKey&) const = default;
-    };
     static uint64_t process_created(DWORD pid);
-    static ProcessKey browser_root(DWORD pid);
+    static ProcessKey browser_root(DWORD pid); // a browser is known by its first process
 
     void listener_thread_main();
     void serve_client(uintptr_t client_socket);
     void remember_extension_browser(DWORD pid);
     void remember_private_access(bool allowed);
     // Whether the extension reports this browser's tabs: its private ones only once the user allowed that.
-    bool is_extension_browser(DWORD window_pid, bool private_window) const;
+    bool is_extension_browser(const ProcessKey& browser, bool private_window) const;
+    const ProcessKey& browser_of_window(DWORD window_pid) const;
+    void ingest_browser_heartbeat(const std::string& url, const std::string& title, int64_t now_epoch_s, int audible);
     void queue_action(BrowserActionRequest act);
     std::string handle_api_request(const std::string& path, const std::string& body);
     // The extension's answer for one tab. `dec` receives the decision behind it, and `label` the blocked
@@ -163,11 +157,7 @@ private:
     std::thread listener_thread_;
 
     mutable std::mutex browser_mu_;
-    std::string browser_url_;
-    std::string browser_domain_;
-    std::string browser_title_;
-    int64_t browser_seen_epoch_s_ = 0;
-    int browser_audible_ = -1; // see LiveWindowSnapshot::tab_audible
+    TabReports tabs_{kReportFreshSec};
     std::vector<ProcessKey> ext_browsers_;
     std::vector<ProcessKey> private_browsers_; // those whose private tabs are reported too
 

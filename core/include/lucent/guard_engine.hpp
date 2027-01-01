@@ -139,8 +139,8 @@ public:
     static bool allowed_within_limit(const GuardDecision& dec) noexcept {
         return dec.verdict == GuardVerdict::Allow && !dec.matched_service_id.empty();
     }
-    // Whether the rule deciding for `target` names its app (exe or package) rather than a page or title.
-    static bool decided_by_app_rule(const std::vector<CategoryRule>& rules, const GuardTarget& target);
+    // Whether the rule behind `dec` names the app of `target` (exe or package) rather than a page or title.
+    static bool decided_by_app_rule(const GuardDecision& dec, const std::vector<CategoryRule>& rules, const GuardTarget& target);
 
     // Card text for a usage check-in at `used_sec`.
     static GuardPrompt checkin_prompt(const CategoryRule& svc, int64_t used_sec);

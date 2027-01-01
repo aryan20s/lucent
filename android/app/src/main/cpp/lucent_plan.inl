@@ -75,6 +75,7 @@ struct Card {
     std::string kind, badge, meta, title, line, line2;
     int repeat = 0;
     std::vector<std::pair<std::string, std::string>> buttons; // label, action (JSON)
+    bool undo = false; // it follows a block that was completed, which can be taken back
 };
 
 std::string act(const char* name) { return JW().o().ks("act", name).c().str(); }
@@ -86,7 +87,7 @@ std::string act_item(const PlanItem& i, bool timed, bool tiny) {
 std::string card_json(const Card& c) {
     JW w;
     w.o().ks("kind", c.kind).ks("badge", c.badge).ks("meta", c.meta).ks("title", c.title).ks("line", c.line).ks("line2", c.line2)
-        .kn("repeat", c.repeat).k("buttons").a();
+        .kn("repeat", c.repeat).kb("undo", c.undo).k("buttons").a();
     for (const auto& [label, action] : c.buttons) w.o().ks("label", label).k("do").raw(action).c();
     w.ca().c();
     return w.str();
@@ -125,6 +126,7 @@ Card card_what_next(int64_t now) {
     else c.buttons.emplace_back("Choose Next\u2026", act("plan"));
     if (idea) c.buttons.emplace_back("Create Block\u2026", JW().o().ks("act", "shelf").ks("id", idea->id).c().str());
     c.buttons.emplace_back("Free Time", act("free"));
+    c.undo = g_sched->can_undo_complete();
     return c;
 }
 
@@ -414,6 +416,8 @@ Java_com_lucent_app_LucentCore_nAct(JNIEnv* env, jclass, jstring jjson) {
         if (s.active && s.soft_ended) after = finish_block_locked(true, now); // never ends one that was started since
     } else if (a == "enough") {
         if (s.active && s.soft_ended) finish_block_locked(false, now);
+    } else if (a == "undo") {
+        ok = undo_complete_locked(now);
     } else if (a == "extend") {
         if (s.active) g_sched->extend_minutes(15);
     } else if (a == "resume") {

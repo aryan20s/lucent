@@ -14,6 +14,7 @@
 #include <cstdio>
 #include <cstring>
 #include <ctime>
+#include <functional>
 #include <random>
 #include <sstream>
 #include <unordered_map>
@@ -58,6 +59,27 @@ PadConfig pad_from_cols(sqlite3_stmt* st, int base_col) {
 }
 
 // The nine MatchRules columns of tasks and category_rules, always in this order.
+#define LUCENT_LOG_COLS "id, day_bucket, started_epoch_s, ended_epoch_s, duration_sec, title, bucket, strictness, tiny_mode, completed, source_kind, extended_from_tiny, task_id"
+
+SessionLog session_log_from_row(sqlite3_stmt* st) {
+    SessionLog l{};
+    l.id = sqlite3_column_int64(st, 0);
+    l.day_bucket = col_text(st, 1);
+    l.started_epoch_s = sqlite3_column_int64(st, 2);
+    l.ended_epoch_s = sqlite3_column_int64(st, 3);
+    l.duration_sec = sqlite3_column_int64(st, 4);
+    l.title = col_text(st, 5);
+    l.bucket = static_cast<LifeBucket>(sqlite3_column_int(st, 6));
+    l.strictness = static_cast<Strictness>(sqlite3_column_int(st, 7));
+    l.tiny_mode = sqlite3_column_int(st, 8) != 0;
+    l.completed = sqlite3_column_int(st, 9) != 0;
+    l.source_kind = col_text(st, 10);
+    if (l.source_kind.empty()) l.source_kind = "block";
+    l.extended_from_tiny = sqlite3_column_int(st, 11) != 0;
+    l.task_id = col_text(st, 12);
+    return l;
+}
+
 #define LUCENT_RULE_COLS \
     "match_exe, match_title, match_url, match_package, except_exe, except_title, except_url, except_package, match_all"
 #define LUCENT_RULE_PARAMS "?,?,?,?,?,?,?,?,?"
@@ -500,6 +522,7 @@ bool SqliteStore::init_schema_locked() {
     exec_sql_locked("ALTER TABLE app_settings ADD COLUMN daily_baseline_minutes INTEGER NOT NULL DEFAULT 15;");
     exec_sql_locked("ALTER TABLE session_logs ADD COLUMN source_kind TEXT NOT NULL DEFAULT 'block';");
     exec_sql_locked("ALTER TABLE session_logs ADD COLUMN extended_from_tiny INTEGER NOT NULL DEFAULT 0;");
+    exec_sql_locked("ALTER TABLE session_logs ADD COLUMN task_id TEXT NOT NULL DEFAULT '';");
     exec_sql_locked("ALTER TABLE telemetry_state ADD COLUMN move_grid_blob BLOB;");
     exec_sql_locked("ALTER TABLE telemetry_state ADD COLUMN click_grid_blob BLOB;");
     // All-time clicks were never stored: start from the click heatmap, which holds every click with a
@@ -1160,7 +1183,7 @@ bool SqliteStore::mark_task_completed_for_day(const std::string& id, const std::
         "completed = CASE WHEN repeat_rule != '' THEN 0 ELSE 1 END, "
         "active = 0, "
         "status = CASE WHEN repeat_rule != '' THEN 'scheduled' ELSE 'completed' END, "
-        "last_completed_day = ? "
+        "last_completed_day = MAX(last_completed_day, ?) " // an earlier day ticked again leaves the last one
         "WHERE id = ?;";
     if (sqlite3_prepare_v2(db_, sql, -1, &st, nullptr) != SQLITE_OK) return false;
     bind_text(st, 1, day_bucket);
@@ -1175,6 +1198,38 @@ bool SqliteStore::mark_task_completed_for_day(const std::string& id, const std::
         sqlite3_step(st);
         sqlite3_finalize(st);
     }
+    return ok;
+}
+
+bool SqliteStore::unmark_task_completed_for_day(const std::string& id, const std::string& day_bucket, std::vector<SessionLog>* changed) {
+    std::lock_guard<std::mutex> lock(mu_);
+    if (!db_ || id.empty() || !exec_sql_locked("BEGIN IMMEDIATE;")) return false;
+    // ?1 the block, ?2 the day
+    const auto run = [&](const std::string& sql, const std::function<void(sqlite3_stmt*)>& row = {}) {
+        sqlite3_stmt* st = nullptr;
+        if (sqlite3_prepare_v2(db_, sql.c_str(), -1, &st, nullptr) != SQLITE_OK) return false;
+        bind_text(st, 1, id);
+        if (sqlite3_bind_parameter_count(st) > 1) bind_text(st, 2, day_bucket);
+        int rc = SQLITE_ROW;
+        while ((rc = sqlite3_step(st)) == SQLITE_ROW) if (row) row(st);
+        sqlite3_finalize(st);
+        return rc == SQLITE_DONE;
+    };
+    // Sessions from before they named their block go by its title
+    const std::string of_block = " FROM session_logs WHERE day_bucket=?2 AND completed=1 AND source_kind='block' AND "
+                                 "(task_id=?1 OR (task_id='' AND title IN (SELECT title FROM tasks WHERE id=?1 UNION SELECT title || ' (5 min)' FROM tasks WHERE id=?1)))";
+    std::vector<SessionLog> logs;
+    bool ok = run("DELETE FROM task_completions WHERE task_id=?1 AND day_bucket=?2;") &&
+              run("UPDATE tasks SET completed=0, status=CASE WHEN active=1 THEN status ELSE 'scheduled' END, last_completed_day=CASE WHEN last_completed_day=?2 "
+                  "THEN COALESCE((SELECT MAX(day_bucket) FROM task_completions WHERE task_id=?1), '') ELSE last_completed_day END WHERE id=?1;");
+    ok = ok && sqlite3_changes(db_) == 1;
+    ok = ok && run("SELECT " LUCENT_LOG_COLS + of_block + ";", [&](sqlite3_stmt* st) { logs.push_back(session_log_from_row(st)); });
+    for (const auto& l : logs) {
+        ok = ok && exec_sql_locked(((l.duration_sec >= kPartialSessionSec ? "UPDATE session_logs SET completed=0 WHERE id=" : "DELETE FROM session_logs WHERE id=") +
+                                    std::to_string(l.id) + ";").c_str());
+    }
+    exec_sql_locked(ok ? "COMMIT;" : "ROLLBACK;");
+    if (ok && changed) *changed = std::move(logs);
     return ok;
 }
 
@@ -2020,14 +2075,14 @@ int SqliteStore::reclassify_activity_events(const std::vector<CategoryRule>& use
     return files_.reclassify(user_rules);
 }
 
-bool SqliteStore::add_session_log(const SessionLog& log) {
+int64_t SqliteStore::add_session_log(const SessionLog& log) {
     std::lock_guard<std::mutex> lock(mu_);
-    if (!db_ || log.duration_sec < 0 || (log.duration_sec == 0 && !log.completed)) return false;
+    if (!db_ || log.duration_sec < 0 || (log.duration_sec == 0 && !log.completed)) return 0;
     const char* sql =
-        "INSERT INTO session_logs (day_bucket, started_epoch_s, ended_epoch_s, duration_sec, title, bucket, strictness, tiny_mode, completed, source_kind, extended_from_tiny) "
-        "VALUES (?,?,?,?,?,?,?,?,?,?,?);";
+        "INSERT OR REPLACE INTO session_logs (day_bucket, started_epoch_s, ended_epoch_s, duration_sec, title, bucket, strictness, tiny_mode, completed, source_kind, extended_from_tiny, task_id, id) "
+        "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,NULLIF(?,0));";
     sqlite3_stmt* st = nullptr;
-    if (sqlite3_prepare_v2(db_, sql, -1, &st, nullptr) != SQLITE_OK) return false;
+    if (sqlite3_prepare_v2(db_, sql, -1, &st, nullptr) != SQLITE_OK) return 0;
     bind_text(st, 1, log.day_bucket);
     sqlite3_bind_int64(st, 2, log.started_epoch_s);
     sqlite3_bind_int64(st, 3, log.ended_epoch_s);
@@ -2039,9 +2094,16 @@ bool SqliteStore::add_session_log(const SessionLog& log) {
     sqlite3_bind_int(st, 9, log.completed ? 1 : 0);
     bind_text(st, 10, log.source_kind.empty() ? "block" : log.source_kind);
     sqlite3_bind_int(st, 11, log.extended_from_tiny ? 1 : 0);
+    bind_text(st, 12, log.task_id);
+    sqlite3_bind_int64(st, 13, log.id);
     const bool ok = sqlite3_step(st) == SQLITE_DONE;
     sqlite3_finalize(st);
-    return ok;
+    return ok ? sqlite3_last_insert_rowid(db_) : 0;
+}
+
+bool SqliteStore::delete_session_log(int64_t id) {
+    std::lock_guard<std::mutex> lock(mu_);
+    return db_ && exec_sql_locked(("DELETE FROM session_logs WHERE id=" + std::to_string(id) + ";").c_str());
 }
 
 std::vector<SessionLog> SqliteStore::list_session_logs(const std::vector<std::string>& day_buckets) const {
@@ -2050,8 +2112,7 @@ std::vector<SessionLog> SqliteStore::list_session_logs(const std::vector<std::st
     if (!db_) return out;
 
     std::ostringstream sql;
-    sql << "SELECT id, day_bucket, started_epoch_s, ended_epoch_s, duration_sec, title, bucket, strictness, tiny_mode, completed, source_kind, extended_from_tiny "
-        << "FROM session_logs";
+    sql << "SELECT " LUCENT_LOG_COLS " FROM session_logs";
     if (!day_buckets.empty()) {
         sql << " WHERE day_bucket IN (";
         for (size_t i = 0; i < day_buckets.size(); ++i) {
@@ -2069,21 +2130,7 @@ std::vector<SessionLog> SqliteStore::list_session_logs(const std::vector<std::st
         bind_text(st, static_cast<int>(i + 1), day_buckets[i]);
     }
     while (sqlite3_step(st) == SQLITE_ROW) {
-        SessionLog l{};
-        l.id = sqlite3_column_int64(st, 0);
-        l.day_bucket = col_text(st, 1);
-        l.started_epoch_s = sqlite3_column_int64(st, 2);
-        l.ended_epoch_s = sqlite3_column_int64(st, 3);
-        l.duration_sec = sqlite3_column_int64(st, 4);
-        l.title = col_text(st, 5);
-        l.bucket = static_cast<LifeBucket>(sqlite3_column_int(st, 6));
-        l.strictness = static_cast<Strictness>(sqlite3_column_int(st, 7));
-        l.tiny_mode = sqlite3_column_int(st, 8) != 0;
-        l.completed = sqlite3_column_int(st, 9) != 0;
-        l.source_kind = col_text(st, 10);
-        if (l.source_kind.empty()) l.source_kind = "block";
-        l.extended_from_tiny = sqlite3_column_int(st, 11) != 0;
-        out.push_back(std::move(l));
+        out.push_back(session_log_from_row(st));
     }
     sqlite3_finalize(st);
     return out;
@@ -2094,27 +2141,12 @@ std::vector<SessionLog> SqliteStore::list_recent_session_logs(size_t limit) cons
     std::vector<SessionLog> out;
     if (!db_) return out;
     const char* sql =
-        "SELECT id, day_bucket, started_epoch_s, ended_epoch_s, duration_sec, title, bucket, strictness, tiny_mode, completed, source_kind, extended_from_tiny "
-        "FROM session_logs ORDER BY ended_epoch_s DESC LIMIT ?;";
+        "SELECT " LUCENT_LOG_COLS " FROM session_logs ORDER BY ended_epoch_s DESC LIMIT ?;";
     sqlite3_stmt* st = nullptr;
     if (sqlite3_prepare_v2(db_, sql, -1, &st, nullptr) != SQLITE_OK) return out;
     sqlite3_bind_int(st, 1, static_cast<int>(limit));
     while (sqlite3_step(st) == SQLITE_ROW) {
-        SessionLog l{};
-        l.id = sqlite3_column_int64(st, 0);
-        l.day_bucket = col_text(st, 1);
-        l.started_epoch_s = sqlite3_column_int64(st, 2);
-        l.ended_epoch_s = sqlite3_column_int64(st, 3);
-        l.duration_sec = sqlite3_column_int64(st, 4);
-        l.title = col_text(st, 5);
-        l.bucket = static_cast<LifeBucket>(sqlite3_column_int(st, 6));
-        l.strictness = static_cast<Strictness>(sqlite3_column_int(st, 7));
-        l.tiny_mode = sqlite3_column_int(st, 8) != 0;
-        l.completed = sqlite3_column_int(st, 9) != 0;
-        l.source_kind = col_text(st, 10);
-        if (l.source_kind.empty()) l.source_kind = "block";
-        l.extended_from_tiny = sqlite3_column_int(st, 11) != 0;
-        out.push_back(std::move(l));
+        out.push_back(session_log_from_row(st));
     }
     sqlite3_finalize(st);
     return out;

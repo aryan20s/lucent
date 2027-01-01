@@ -10,6 +10,7 @@
 #include "lucent/scheduler.hpp"
 #include "lucent/sqlite_store.hpp"
 #include "lucent/state_store.hpp"
+#include "lucent/tab_reports.hpp"
 #include "lucent/terminals.hpp"
 #include "lucent/terrain.hpp"
 #include "lucent/text_edit.hpp"
@@ -2939,6 +2940,88 @@ int main() {
         CHECK(!categories::clash(rules, second, "", {}).rule);
     }
 
+    // A rule for a browser itself takes what no rule for a page does
+    {
+        const auto page = [](const char* title, const char* url) { return rule_match::activity_target("zen.exe", title, url); };
+        const GuardTarget x = page("Home / X", "https://x.com/home"), wiki = page("Heat", "https://en.wikipedia.org/wiki/Heat"), tab = page("Zen Browser", "");
+        CategoryRule zen{"zen", MatchRules{"zen.exe"}, "Hobby", LifeBucket::Hobby, 1, "Zen"};
+        CategoryRule xs{"x", {}, categories::kDrift, LifeBucket::Fun, 2, "X", 900};
+        xs.rules.url = rule_match::site_pattern("x.com");
+        CategoryRule lectures{"lec", {}, "Work", LifeBucket::Work, 3, "Lectures"};
+        lectures.rules.title = "Lecture";
+        for (const auto& rules : {std::vector<CategoryRule>{zen, xs, lectures}, std::vector<CategoryRule>{xs, lectures, zen}}) {
+            CHECK(rule_match::first_rule(rules, x)->id == "x" && rule_match::first_rule(rules, wiki)->id == "zen" && rule_match::first_rule(rules, tab)->id == "zen");
+            CHECK(rule_match::first_rule(rules, page("Lecture 2", "https://ocw.mit.edu/2"))->id == "lec" && rule_match::first_rule(rules, page("Lecture 2 \xE2\x80\x94 Zen Browser", ""))->id == "lec");
+            CHECK(rule_match::find(rules, x)->service.id == "x" && !rule_match::find(rules, wiki));
+            CHECK(ActivityTracker::classify("zen.exe", "Heat", "en.wikipedia.org", "", false, rules).category == "Hobby");
+        }
+        // Both can be made, in either order, but no second rule for the browser or the site
+        const std::vector<WindowTime> seen{{"zen.exe", "Home / X", "https://x.com/home", 600}, {"zen.exe", "Heat", "https://en.wikipedia.org/wiki/Heat", 300}};
+        CHECK(!categories::clash({xs}, zen.rules, "", seen).rule && !categories::clash({zen}, xs.rules, "", seen).rule);
+        CHECK(categories::clash({zen}, MatchRules{"zen.exe"}, "", seen).rule && categories::clash({xs, zen}, xs.rules, "", seen).rule);
+        MatchRules named; named.all = {{"zen.exe", "Heat", "", ""}};
+        CategoryRule heat{"heat", named, "Work", LifeBucket::Work, 4, "Heat"};
+        CHECK(!categories::clash({heat}, zen.rules, "", seen).rule && rule_match::first_rule({zen, heat}, wiki)->id == "heat");
+        // What its preview counts
+        CHECK(rule_match::preview(zen.rules, categories::left_to({xs, zen}, zen.rules, "zen", seen), 4).total_seconds == 300);
+        CHECK(rule_match::preview(xs.rules, categories::left_to({xs, zen}, xs.rules, "x", seen), 4).total_seconds == 600);
+        // A rule that names both the browser and a site is about the site there
+        MatchRules both{"zen.exe"}; both.url = xs.rules.url;
+        CHECK(rule_match::match(both, x).kind == MatchKind::Url && rule_match::match(both, wiki).kind == MatchKind::Exe);
+        // Other apps: still the first rule that matches
+        const CategoryRule code{"code", MatchRules{"Code.exe"}, "Work", LifeBucket::Work, 1, "Code"};
+        CHECK(rule_match::first_rule({code, lectures}, rule_match::activity_target("Code.exe", "Lecture.md", ""))->id == "code");
+        // Android records the browser as its package
+        MatchRules pkg; pkg.package = "^app\\.zen$";
+        const CategoryRule phone{"phone", pkg, "Fun", LifeBucket::Fun, 1, "Phone browser"};
+        CHECK(rule_match::first_rule({phone, xs}, rule_match::activity_target("app.zen", "Home / X", "https://x.com/home"))->id == "x");
+        CHECK(rule_match::first_rule({phone, xs}, GuardTarget{"browser", "Home / X", "x.com", "https://x.com/home", "app.zen"})->id == "x");
+
+        // A limit on the browser also counts pages whose rule has none, and is no way around for new ones
+        zen.daily_limit_sec = 1200;
+        CHECK(rule_match::find({lectures, zen}, page("Lecture 2", "https://ocw.mit.edu/2"))->service.id == "zen" && rule_match::find({zen, xs}, x)->service.id == "x");
+        CHECK(categories::clash({zen}, xs.rules, "", seen).rule);
+        const auto judged = [&](const std::vector<CategoryRule>& rules, const GuardTarget& t, const ActiveSession& s, int64_t zen_used) {
+            return GuardEngine::evaluate(t, s, rules, {{"zen", zen_used}}, DecisionCache{}, false, nullptr);
+        };
+        const GuardTarget lecture = page("Lecture 2", "https://ocw.mit.edu/2");
+        const auto over = judged({lectures, zen}, lecture, {}, 1200);
+        CHECK(over.verdict == GuardVerdict::Block && GuardEngine::decided_by_app_rule(over, {lectures, zen}, lecture)); // no tab can show it
+
+        // In a block: no whole browser is let through or blocked for a page with its own rule
+        ActiveSession focus{};
+        focus.active = focus.running = true;
+        focus.task_id = "t"; focus.title = "Essay"; focus.strictness = Strictness::L2_Focused; focus.bucket = LifeBucket::Work;
+        zen.daily_limit_sec = -1;
+        for (const char* kind : {"Work", "System"}) {
+            zen.category = kind; zen.bucket = LifeBucket::Work;
+            CHECK(judged({zen}, wiki, focus, 0).needs_ai_check && !judged({zen, lectures}, lecture, focus, 0).needs_ai_check);
+        }
+        zen.category = categories::kDrift;
+        CHECK(judged({zen, lectures}, wiki, focus, 0).source == "tier0-drift" && judged({zen, lectures}, lecture, focus, 0).verdict == GuardVerdict::Allow);
+        lectures.daily_limit_sec = 3600;
+        CHECK(judged({zen, lectures}, lecture, focus, 0).source != "tier0-drift");
+    }
+
+    // Two browsers that report at once
+    {
+        const ProcessKey zen{10, 1}, edge{20, 2};
+        TabReports tabs(45);
+        tabs.add(zen, {"https://x.com/home", "x.com", "Home / X", 100, 0});
+        tabs.add(edge, {"http://127.0.0.1:56111/", "127.0.0.1", "Test page", 101, -1});
+        const TabReport* t = tabs.shown(zen, "(1) Home / X \xE2\x80\x94 Zen Browser", 104);
+        CHECK(t && t->domain == "x.com" && t->audible == 0);
+        CHECK(!tabs.shown(edge, "Home / X - Microsoft Edge", 104) && tabs.shown(edge, "Test page - Microsoft Edge", 104));
+        CHECK(!tabs.shown(zen, "Add-ons Manager \xE2\x80\x94 Zen Browser", 104) && !tabs.shown(ProcessKey{10, 9}, "Home / X", 104)); // its id used again
+        CHECK(tabs.shown(zen, "Home / X", 145) && !tabs.shown(zen, "Home / X", 146) && tabs.any(146) && !tabs.any(147));
+        tabs.add(zen, {"https://claude.ai/new", "claude.ai", "New chat", 110, 0}); // another tab in front
+        CHECK(!tabs.shown(zen, "Home / X", 110) && tabs.shown(zen, "New chat", 110));
+        tabs.add({}, {"https://github.com/", "github.com", "GitHub", 111, -1}); // the sender was not found out
+        CHECK(tabs.shown(zen, "GitHub", 111) && tabs.shown(zen, "New chat", 111));
+        tabs.clear();
+        CHECK(!tabs.any(111));
+    }
+
     // The program inside a terminal
     {
         using terminals::Process;
@@ -3943,6 +4026,104 @@ int main() {
         CHECK(d.upsert_task(daily("night", "03:30")) && s.start_task("night", false, at(mon + 1, 3, 40)));
         CHECK(s.complete_active(at(mon + 1, 4, 10)));
         CHECK(task_completed_for_day(*d.get_task("night"), day_key(mon)) && !task_completed_for_day(*d.get_task("night"), day_key(mon + 1)));
+    }
+
+    // A block completed by accident goes on as if nothing had happened; one that is done can be marked as not done later
+    {
+        SqliteStore d;
+        CHECK(d.open(":memory:", /*seed_if_empty=*/false));
+        const int64_t mon = days_from_civil(2026, 12, 28);
+        const std::string today = day_key(mon);
+        const auto at = [&](int64_t day, int h, int m = 0) { return local_epoch_at(day, h * 60 + m); };
+        const auto add = [&](const char* id, const char* start, bool daily) {
+            TaskBlock t{};
+            t.id = id; t.title = id; t.start_time = start; t.start_date = day_key(mon); t.duration_minutes = 60;
+            t.tiny_action = "one"; t.steps = "two"; t.strictness = Strictness::L2_Focused;
+            if (daily) t.repeat = RepeatRule::daily();
+            return d.upsert_task(t);
+        };
+        const auto done = [&](const char* id, const std::string& day) { return task_completed_for_day(*d.get_task(id), day); };
+        CHECK(add("daily", "12:00", true) && add("once", "15:00", false));
+        SchedulerEngine s(d);
+        CHECK(!s.can_undo_complete() && !s.undo_complete(at(mon, 9)));
+
+        // Undone at once: the same clock, steps, pauses and start, and nothing of it in the statistics
+        CHECK(s.start_task("daily", false, at(mon, 10)));
+        s.tick(600, at(mon, 10, 10));
+        s.toggle_step(0);
+        CHECK(s.pause_for(5) && s.complete_active(at(mon, 10, 10)) && done("daily", today) && d.list_session_logs({}).size() == 1);
+        CHECK(d.list_session_logs({})[0].task_id == "daily");
+        CHECK(s.undo_complete(at(mon, 10, 11)) && !s.can_undo_complete() && !done("daily", today) && d.list_session_logs({}).empty());
+        CHECK(d.get_task("daily")->active && d.list_task_completions(today, today).empty());
+        CHECK(s.session().active && !s.session().running && s.session().remaining_seconds == 3000 && s.session().elapsed_seconds == 600 && s.session().pauses_used == 1);
+        CHECK(s.session().checklist[0].done && s.session().started_epoch_s == at(mon, 10));
+        {   // and a restart goes on with it
+            s.save_session(at(mon, 10, 11), true);
+            SchedulerEngine later(d);
+            CHECK(later.restore_session(at(mon, 10, 11)) && later.session().task_id == "daily");
+        }
+        // Completed instead of cancelled: after Undo it can be cancelled, and its start reminds as if it had never run
+        s.stop_active(at(mon, 10, 12), false);
+        CHECK(s.start_task("once", false, at(mon, 10, 20)));
+        s.tick(5, at(mon, 10, 20));
+        CHECK(s.complete_active(at(mon, 10, 20)) && d.get_task("once")->completed && s.upcoming_clock_reminders(at(mon, 10, 21)).size() == 1);
+        CHECK(s.undo_complete(at(mon, 10, 21)) && s.cancel_active(at(mon, 10, 21)) && !s.session().active && !d.get_task("once")->completed);
+        CHECK(s.tick(1, at(mon, 15)).fired_reminders.size() == 1 && d.list_session_logs({}).empty());
+
+        // A block whose time was up asks again; one without a schedule comes back too; a habit does not
+        CHECK(s.start_ad_hoc("Tidy", "", "", LifeBucket::Hobby, Strictness::L1_Gentle, 5, PadConfig{}, false, at(mon, 16)));
+        CHECK(s.tick(300, at(mon, 16, 5)).soft_block_ended && s.complete_active(at(mon, 16, 6)) && s.undo_complete(at(mon, 16, 6)));
+        CHECK(s.session().soft_ended && s.session().title == "Tidy" && d.list_session_logs({}).empty());
+        CHECK(s.complete_active(at(mon, 16, 7)));
+        CHECK(s.start_ad_hoc("Water", "", "", LifeBucket::Rest, Strictness::L1_Gentle, 5, PadConfig{}, false, at(mon, 16, 8), "habit"));
+        CHECK(s.complete_active(at(mon, 16, 9)) && !s.can_undo_complete());
+
+        // Something else runs by now: it keeps running, and the time spent counts as for a stopped block
+        CHECK(s.start_task("once", false, at(mon, 17)));
+        s.tick(400, at(mon, 17, 7));
+        CHECK(s.complete_active(at(mon, 17, 7)) && s.start_task("daily", false, at(mon, 17, 8)));
+        CHECK(s.undo_complete(at(mon, 17, 8)) && s.session().task_id == "daily" && s.session().active && !d.get_task("once")->completed);
+        const auto kept = d.list_recent_session_logs(1)[0];
+        CHECK(kept.title == "once" && !kept.completed && kept.duration_sec == 400);
+        s.stop_active(at(mon, 17, 9), false);
+
+        // Later, by its day. A short session is gone, as one stopped that early is; both come back as they were
+        for (const int day : {0, 1}) {
+            CHECK(s.start_task("daily", false, at(mon + day, 18)));
+            s.tick(day == 0 ? 60 : 900, at(mon + day, 18, 15));
+            CHECK(s.complete_active(at(mon + day, 18, 15)));
+        }
+        const std::string tue = day_key(mon + 1);
+        const auto logs_of = [&](const std::string& day) { return d.list_session_logs({day}); };
+        const size_t monday = logs_of(today).size();
+        const auto first = s.mark_not_done("daily", today, at(mon + 1, 19));
+        CHECK(first && first->logs.size() == 1 && logs_of(today).size() == monday - 1 && done("daily", tue)); // Tuesday stays done
+        CHECK(d.list_task_completions(today, tue).count("daily|" + tue) == 1 && d.list_task_completions(today, tue).count("daily|" + today) == 0);
+        s.mark_done_again(*first, at(mon + 1, 19));
+        CHECK(logs_of(today).size() == monday && done("daily", tue) && d.list_task_completions(today, tue).count("daily|" + today) == 1);
+        const auto second = s.mark_not_done("daily", tue, at(mon + 1, 19));
+        CHECK(second && !done("daily", tue) && d.get_task("daily")->last_completed_day == today && logs_of(tue).size() == 1 && !logs_of(tue)[0].completed);
+        s.mark_done_again(*second, at(mon + 1, 19));
+        CHECK(done("daily", tue) && logs_of(tue).size() == 1 && logs_of(tue)[0].completed && logs_of(tue)[0].duration_sec == 900);
+
+        // Completed before its start: marked as not done, that start reminds again
+        CHECK(add("early", "20:00", true) && s.start_task("early", false, at(mon + 1, 19)) && s.complete_active(at(mon + 1, 19, 1)));
+        const auto fires = [&]() { return s.upcoming_clock_reminders(at(mon + 1, 19, 2)); };
+        const auto early_at = [&]() { for (const auto& r : fires()) if (r.source_id == "early") return r.fire_epoch_s; return int64_t{0}; };
+        CHECK(early_at() == at(mon + 2, 20));
+        const auto third = s.mark_not_done("early", tue, at(mon + 1, 19, 2));
+        CHECK(third && early_at() == at(mon + 1, 20));
+        s.mark_done_again(*third, at(mon + 1, 19, 2));
+        CHECK(early_at() == at(mon + 2, 20));
+
+        // Done on another day than its own, and a session from before they named their block
+        CHECK(add("other", "08:00", false) && d.mark_task_completed_for_day("other", tue));
+        SessionLog old{};
+        old.day_bucket = tue; old.duration_sec = 500; old.ended_epoch_s = at(mon + 1, 20); old.title = "other (5 min)";
+        CHECK(d.add_session_log(old));
+        const auto fourth = s.mark_not_done("other", today, at(mon + 1, 21));
+        CHECK(fourth && fourth->day == tue && fourth->logs.size() == 1 && !d.get_task("other")->completed && d.get_task("other")->last_completed_day.empty());
+        CHECK(!s.mark_not_done("gone", tue, at(mon + 1, 21)));
     }
 
     // The map behind the app: every line closes, none runs behind the title, and a larger window shows the same map

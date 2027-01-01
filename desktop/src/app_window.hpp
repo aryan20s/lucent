@@ -337,6 +337,9 @@ private:
     void start_item(const PlanItem& item, bool tiny);
     void start_next(const NextUp& n, bool tiny);
     void finish_block(bool done);
+    void undo_finish(); // completed by accident: it goes on
+    void mark_not_done(const TaskBlock& t, const std::string& day);
+    void count_shipped(int by);
     void cancel_block(); // it was started by accident
     void open_block_from(const ShelfItem& item); // New Block, filled in from a free-time suggestion
     void pause_for(int minutes);
@@ -779,6 +782,9 @@ private:
     void draw_button_dyn(D2D1_RECT_F r, std::wstring_view label, const std::string& id, int style, std::function<void()> on_click, bool enabled = true);
     float button_row(float l, float y, float r, std::vector<RowButton> left, std::vector<RowButton> right, bool draw = true);
     void draw_remove(float right, float mid, const std::string& id, std::function<void()> on_click);
+    void draw_undo(float right, float mid, const std::string& id, std::function<void()> on_click);
+    // Takes the clicks of a small icon, with its hover and focus; returns its color.
+    D2D1_COLOR_F icon_button(D2D1_RECT_F r, const std::string& id, std::function<void()> on_click);
     // `trail` keeps that much of the right end free for a control of its own.
     void draw_text_input(D2D1_RECT_F r, TextFieldId id, const std::wstring& value, std::wstring_view placeholder, float trail = 0.0f);
     void draw_switch(float right, float mid, bool on, const std::string& id, std::function<void()> on_click);
@@ -902,7 +908,7 @@ private:
     Microsoft::WRL::ComPtr<ID2D1StrokeStyle> dash_stroke_; // dashed outline of a block being added
     float backdrop_w_ = 0.0f;
     float backdrop_h_ = 0.0f;
-    Microsoft::WRL::ComPtr<ID2D1PathGeometry> map_lines_, map_strong_; // the map, for windows up to map_w_ by map_h_
+    Microsoft::WRL::ComPtr<ID2D1PathGeometry> undo_arrow_, map_lines_, map_strong_; // the map, for windows up to map_w_ by map_h_
     float map_w_ = 0.0f, map_h_ = 0.0f;
     terrain::Calm map_calm_{};
     bool backdrop_off_duty_ = false;
@@ -1370,6 +1376,8 @@ private:
     std::wstring toast_msg_;
     uint64_t toast_until_ms_ = 0;
     bool toast_has_undo_ = false;
+    bool toast_finish_ = false;               // it offers to undo the end of a block, as the card after it does
+    std::vector<std::string> after_finish_;   // the habits that end set off
     std::function<void()> undo_restore_; // restores the last deleted item; empty = nothing to undo
     int64_t utility_unlock_until_epoch_ = 0;
 

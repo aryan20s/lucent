@@ -707,16 +707,61 @@ void AppWindow::finish_block(bool done) {
         ask_next_at_ = now_s;
     }
     std::vector<ReminderEvent> after;
+    const std::wstring title = to_wide(sched_.session().title);
     if (done) {
         after = sched_.complete_block(now_s);
-        ++telemetry_.shipped_blocks_total;
-        telemetry_dirty_ = true;
-        persist_telemetry();
+        count_shipped(1);
     } else {
         sched_.stop_active(now_s, /*log_partial=*/true);
     }
     reload_cache();
     dispatch_reminders(after);
+    if (!done || !sched_.can_undo_complete()) return;
+    after_finish_.clear();
+    for (const auto& r : after) after_finish_.push_back(r.source_id);
+    undo_restore_ = [this]() { undo_finish(); };
+    show_toast(title + L" completed", /*with_undo=*/true);
+    toast_finish_ = true;
+}
+
+void AppWindow::count_shipped(int by) {
+    telemetry_.shipped_blocks_total = std::max(0, telemetry_.shipped_blocks_total + by);
+    telemetry_dirty_ = true;
+    persist_telemetry();
+}
+
+void AppWindow::undo_finish() {
+    if (toast_finish_) { // undone on the card: the toast has nothing left to offer
+        toast_until_ms_ = 0; toast_msg_.clear(); toast_has_undo_ = toast_finish_ = false;
+        undo_restore_ = nullptr;
+    }
+    if (!sched_.undo_complete(now_epoch())) return;
+    count_shipped(-1);
+    ask_next_ = false;
+    // What its end brought up goes too
+    const auto followed = [this](const ReminderEvent& r) {
+        return r.is_habit && std::find(after_finish_.begin(), after_finish_.end(), r.source_id) != after_finish_.end();
+    };
+    std::erase_if(pending_reminders_, followed);
+    if (reminder_win_.is_visible() && (reminder_win_.card().kind == "next" || (reminder_win_.card().kind.empty() && followed(reminder_win_.current())))) {
+        reminder_win_.hide_reminder();
+        show_next_queued_reminder();
+    }
+    reload_cache();
+    refresh_sightline();
+    request_redraw();
+}
+
+void AppWindow::mark_not_done(const TaskBlock& t, const std::string& day) {
+    const auto mark = sched_.mark_not_done(t.id, day, now_epoch());
+    if (!mark) return;
+    count_shipped(-1);
+    reload_cache();
+    undo_restore_ = [this, m = *mark]() {
+        if (sched_.mark_done_again(m, now_epoch())) count_shipped(1);
+        reload_cache();
+    };
+    show_toast(to_wide(t.title) + L" marked as not done", /*with_undo=*/true);
 }
 
 void AppWindow::cancel_block() {
@@ -830,6 +875,10 @@ void AppWindow::prompt_what_next() {
         b.emplace_back(L"Create Block…", [this, item = *idea]() { open_block_from(item); });
     }
     b.emplace_back(L"Free Time", [this]() { free_time(); });
+    if (sched_.can_undo_complete()) {
+        b.emplace_back(L"Undo", [this]() { undo_finish(); });
+        c.last_in_corner = true;
+    }
     show_prompt(std::move(c), std::move(b));
 }
 
