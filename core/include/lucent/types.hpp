@@ -346,6 +346,7 @@ struct ActivityItemTotal {
     std::string category;
     LifeBucket bucket = LifeBucket::Work;
     int64_t seconds = 0;
+    bool has_pages = false; // an app that showed websites: a browser
 };
 
 struct ActivityCategoryTotal {

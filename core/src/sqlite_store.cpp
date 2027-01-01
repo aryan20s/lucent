@@ -1861,7 +1861,17 @@ std::vector<ActivityEvent> SqliteStore::list_hour_totals(const std::vector<std::
 ActivitySummary SqliteStore::activity_summary(const std::vector<std::string>& day_buckets, const std::string& filter_query,
                                               size_t max_items) const {
     std::lock_guard<std::mutex> lock(mu_);
-    return files_.summary(day_buckets, filter_query, max_items);
+    ActivitySummary out = files_.summary(day_buckets, filter_query, max_items);
+    // A browser goes by its own rule, not by the site used most in it: the sites have theirs in top_domains
+    std::optional<std::vector<CategoryRule>> rules;
+    for (ActivityItemTotal& app : out.top_apps) {
+        if (!app.has_pages && !ActivityTracker::is_browser_exe(app.label)) continue;
+        if (!rules) rules = list_category_rules_locked();
+        const ClassifiedActivity own = ActivityTracker::classify(app.label, "", "", "", false, *rules);
+        app.category = own.category;
+        app.bucket = own.bucket;
+    }
+    return out;
 }
 
 std::vector<CategoryRule> SqliteStore::list_category_rules() const {

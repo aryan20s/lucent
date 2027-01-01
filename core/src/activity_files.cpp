@@ -927,7 +927,7 @@ ActivitySummary ActivityFiles::summary(const std::vector<std::string>& days, con
         }
     }
 
-    // The category with the most time names an app or site that is in several
+    // The category with the most time names an app or site that is in several. SqliteStore names browsers by their rule.
     std::vector<ActivityEvent> totals;
     for (const auto& [key, secs] : time) {
         if (secs <= 0) continue;

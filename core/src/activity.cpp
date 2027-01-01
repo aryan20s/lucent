@@ -419,6 +419,7 @@ ActivitySummary ActivityTracker::summarize(const std::vector<ActivityEvent>& eve
                 at.category = cat_key;
                 at.bucket = ev.bucket;
             }
+            at.has_pages |= !ev.domain.empty();
             at.seconds += dur;
         }
         if (!ev.domain.empty()) {

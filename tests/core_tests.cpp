@@ -662,6 +662,35 @@ int main() {
         auto reclass_evs = adb.list_activity_events({imported[0].day_bucket}, "blender");
         CHECK(!reclass_evs.empty() && reclass_evs[0].category == "3D Work" && reclass_evs[0].bucket == LifeBucket::Work);
 
+        {   // Top Apps names a browser by its own rule, not by the site used most in it
+            SqliteStore bdb;
+            CHECK(bdb.open(":memory:", /*seed_if_empty=*/false));
+            const auto add = [&](const char* id, MatchRules m, const char* cat, LifeBucket b) { bdb.upsert_category_rule(CategoryRule{id, std::move(m), cat, b}); };
+            add("x", MatchRules{"", "", "^https?://x\\.com/", "", "", "", "", ""}, "Mindless Drift", LifeBucket::Fun);
+            add("code", MatchRules{"Code.exe", "", "", "", "", "", "", ""}, "Work", LifeBucket::Work);
+            add("game", MatchRules{"", "Level 1", "", "", "", "", "", ""}, "Fun", LifeBucket::Fun);
+            const auto ev = [&](int64_t at, int64_t secs, const char* app, const char* title, const char* site) {
+                return ActivityEvent{0, day, t0 + at, t0 + at + secs, app, title, site, *site ? "https://" + std::string(site) + "/" : "", "", LifeBucket::Rest, false};
+            };
+            CHECK(bdb.insert_activity_events_bulk({ev(0, 700, "zen.exe", "Home / X", "x.com"), ev(700, 400, "zen.exe", "A page", "example.org"), ev(1100, 60, "zen.exe", "New Tab", ""),
+                                                   ev(2000, 300, "org.mozilla.firefox", "Home / X", "x.com"), ev(3000, 200, "Code.exe", "a.cpp", ""),
+                                                   ev(4000, 90, "godot.exe", "Level 1", ""), ev(4090, 10, "godot.exe", "Menu", "")}) == 7);
+            const auto named = [&](const char* label, const char* filter = "") -> std::string {
+                bdb.reclassify_activity_events(bdb.list_category_rules());
+                const ActivitySummary s = bdb.activity_summary({day}, filter);
+                if (*filter == 0 && s.drift_seconds != 1000) return "time moved"; // what it is called moves none
+                for (const auto& a : s.top_apps) if (a.label == label) return a.category;
+                return {};
+            };
+            CHECK(named("zen.exe") == "Uncategorized" && named("org.mozilla.firefox") == "Uncategorized");
+            add("zen", MatchRules{"zen.exe", "", "", "", "", "", "", ""}, "Browsing", LifeBucket::Fun);
+            add("fox", MatchRules{"", "", "", "^org\\.mozilla\\.firefox$", "", "", "", ""}, "Reading", LifeBucket::Hobby);
+            CHECK(named("zen.exe") == "Browsing" && named("zen.exe", "x.com") == "Browsing" && named("org.mozilla.firefox") == "Reading");
+            CHECK(named("Code.exe") == "Work" && named("godot.exe") == "Fun"); // any other app: what most of its time was
+            const ActivitySummary s = bdb.activity_summary({day});
+            CHECK(!s.top_domains.empty() && s.top_domains[0].label == "x.com" && s.top_domains[0].category == "Mindless Drift");
+        }
+
         // Session logs + Non-punitive Rolling Consistency, 5-min breakthroughs, Hobby inclusion, Quotas & Milestones
         const int64_t p_now = 1765800000;
         const std::string d0 = SqliteStore::compute_day_bucket(p_now, 4);

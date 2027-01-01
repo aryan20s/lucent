@@ -1638,6 +1638,18 @@ bool AppWindow::run_visual_qa(const std::wstring& out_dir) {
         no_toast();
         refresh_activity_summary();
         say("program_rule_is_the_exception", modal_ == ModalKind::None && cat("claude.exe in alacritty.exe") == "Work" && cat("nvim.exe in alacritty.exe") == "System");
+        // A browser goes by its own rule in Top Apps, though most of its time here is on a site that is drift
+        CategoryRule web{};
+        web.id = "qa_web"; web.name = "Zen"; web.category = "Browsing"; web.bucket = LifeBucket::Fun; web.rules.exe = "zen.exe";
+        db_.upsert_category_rule(web);
+        events.push_back(ActivityEvent{0, day, now_s - 15000, now_s - 10200, "zen.exe", "Home / X", "x.com", "https://x.com/home", "", LifeBucket::Rest, false});
+        db_.upsert_activity_event(events.back());
+        events.push_back(event("zen.exe", "New Tab", 10200, 60));
+        reclassify_and_refresh();
+        refresh_activity_summary();
+        const int64_t drift = activity_summary_.drift_seconds;
+        const auto x = std::find_if(activity_summary_.top_domains.begin(), activity_summary_.top_domains.end(), [](const ActivityItemTotal& t) { return t.label == "x.com"; });
+        say("browser_goes_by_its_own_rule", cat("zen.exe") == "Browsing" && drift >= 4800 && x != activity_summary_.top_domains.end() && x->category == "Mindless Drift");
         render(true);
         scroll_y_ = scroll_target_ = std::max(0.0f, content_height_ - viewport_height_);
         settle_and_snap(L"23e_top_apps_programs", /*reset_scroll=*/false);
